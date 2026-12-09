@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha1, sha256
+from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,15 +12,11 @@ import tempfile
 from typing import Iterable, Mapping
 
 from . import handlers
+from .source_selection import SourceSelection
 
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
-_GENERATED_DIRECTORIES = frozenset({
-    ".cache", ".gradle", ".m2", ".mypy_cache", ".pytest_cache", ".ruff_cache",
-    ".tox", ".venv", "__pycache__", "build", "dist", "node_modules", "out",
-    "target", "venv",
-})
 _CREDENTIAL_DIRECTORIES = frozenset({
     ".aws", ".azure", ".codex", ".docker", ".gnupg", ".kube", ".openai",
     ".ssh", "credentials", "gcloud", "secrets",
@@ -63,22 +59,23 @@ def _relative_path(value: str) -> str:
     return "/".join(parts)
 
 
-def _exclusion(relative: str, report_paths: frozenset[str]) -> str | None:
+def _exclusion(relative: str, report_paths: frozenset[str],
+               selection: SourceSelection | None = None, *, directory=False) -> str | None:
     parts = PurePosixPath(relative).parts
     lowered = tuple(part.lower() for part in parts)
     if ".git" in lowered:
         return "git_metadata"
+    if ".sdk-workspace-id" in lowered or ".agentappinfo" in lowered:
+        return "sdk_workspace_identity"
     if relative in report_paths or lowered[:2] == (".modport", "goal-reports"):
         return "agent_report"
-    if any(part in _GENERATED_DIRECTORIES for part in lowered):
-        return "generated_output"
     if any(part in _CREDENTIAL_DIRECTORIES for part in lowered):
         return "credential_storage"
     name = lowered[-1]
     if (name in _CREDENTIAL_FILES or name == ".env" or name.startswith(".env.")
             or name.endswith((".jks", ".key", ".pem", ".p12", ".pfx"))):
         return "credential_file"
-    return None
+    return (selection or SourceSelection("candidate")).exclusion(relative, directory=directory)
 
 
 def _git(command, repository: Path, *args: str, check: bool = True,
@@ -133,7 +130,8 @@ def _copy_regular(source: Path, destination: Path) -> int:
     return size
 
 
-def _workspace_files(workspace: Path, report_paths: frozenset[str]):
+def _workspace_files(workspace: Path, report_paths: frozenset[str], selection=None):
+    selection = selection or SourceSelection.from_workspace(workspace, purpose="candidate")
     files: dict[str, tuple[Path, str]] = {}
     exclusions: list[dict[str, str]] = []
     selected_bytes = 0
@@ -143,7 +141,7 @@ def _workspace_files(workspace: Path, report_paths: frozenset[str]):
         for name in sorted(directories):
             path = folder_path / name
             relative = path.relative_to(workspace).as_posix()
-            reason = _exclusion(relative, report_paths)
+            reason = _exclusion(relative, report_paths, selection, directory=True)
             try:
                 attributes = path.lstat()
             except OSError:
@@ -159,7 +157,7 @@ def _workspace_files(workspace: Path, report_paths: frozenset[str]):
         for name in sorted(names):
             path = folder_path / name
             relative = path.relative_to(workspace).as_posix()
-            reason = _exclusion(relative, report_paths)
+            reason = _exclusion(relative, report_paths, selection)
             try:
                 normalized = _relative_path(relative)
                 attributes = path.lstat()
@@ -197,7 +195,8 @@ def _contained_directory(path: Path, root: Path, label: str) -> Path:
     return path
 
 
-def _projection(command, repository: Path, head: str, report_paths: frozenset[str]):
+def _projection_entries(command, repository: Path, head: str, report_paths: frozenset[str],
+                        selection=None, paths=None):
     entries = []
     total_bytes = 0
     output = _git(command, repository, "ls-tree", "-r", "-l", "-z", head).stdout
@@ -210,7 +209,9 @@ def _projection(command, repository: Path, head: str, report_paths: frozenset[st
             relative = _relative_path(relative)
         except ValueError:
             continue
-        if _exclusion(relative, report_paths) is not None:
+        if paths is not None and relative not in paths:
+            continue
+        if _exclusion(relative, report_paths, selection) is not None:
             continue
         if kind == "blob" and mode in {"100644", "100755"} and _SHA.fullmatch(identity):
             size = int(size)
@@ -221,98 +222,13 @@ def _projection(command, repository: Path, head: str, report_paths: frozenset[st
                             "size": size})
             total_bytes += size
     entries.sort(key=lambda entry: entry["path"])
+    return entries
+
+
+def _projection(command, repository: Path, head: str, report_paths: frozenset[str], selection=None):
+    entries = _projection_entries(command, repository, head, report_paths, selection)
     data = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
     return entries, sha256(data).hexdigest()
-
-
-def _safe_blob_identity(source: Path, expected_size: int) -> str | None:
-    """Hash one stopped-workspace file using Git's blob identity format."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(source, flags)
-    except OSError:
-        return None
-    try:
-        attributes = os.fstat(descriptor)
-        if (not stat.S_ISREG(attributes.st_mode) or attributes.st_nlink != 1
-                or attributes.st_size != expected_size
-                or attributes.st_size > _MAX_FILE_BYTES):
-            return None
-        digest = sha1()
-        digest.update(f"blob {attributes.st_size}\0".encode("ascii"))
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-        final_attributes = os.fstat(descriptor)
-        if (final_attributes.st_mode != attributes.st_mode
-                or final_attributes.st_dev != attributes.st_dev
-                or final_attributes.st_ino != attributes.st_ino
-                or final_attributes.st_size != attributes.st_size
-                or final_attributes.st_mtime_ns != attributes.st_mtime_ns
-                or final_attributes.st_nlink != attributes.st_nlink):
-            return None
-        return digest.hexdigest()
-    except OSError:
-        return None
-    finally:
-        os.close(descriptor)
-
-
-def _cached_candidate_matches(command, root: Path, workspace: Path, start: str,
-                              task_id: str, reports: frozenset[str],
-                              candidate: HostCandidate) -> bool:
-    """Check whether a prior host candidate still names this stopped workspace."""
-    record = candidate.record
-    try:
-        if (record.get("start") != start or record.get("task_id") != task_id
-                or record.get("command_id", command.command_id) != command.command_id):
-            return False
-        repository_relative = record.get("repository")
-        expected_repository = (
-            Path("artifacts") / "executions" / command.command_id
-            / "host-candidate.git").as_posix()
-        if repository_relative != expected_repository:
-            return False
-        repository = Path(candidate.repository).absolute()
-        if (repository != root / repository_relative
-                or repository.is_symlink() or not repository.is_dir()):
-            return False
-        _contained_directory(repository, root, "cached host candidate repository")
-        head = record.get("head")
-        tree = record.get("tree")
-        if (not isinstance(head, str) or not _SHA.fullmatch(head)
-                or not isinstance(tree, str) or not _SHA.fullmatch(tree)):
-            return False
-        ref_identity = sha256((command.command_id + "\0" + task_id).encode()).hexdigest()
-        expected_ref = f"refs/modport/candidates/{ref_identity}/{head}"
-        if record.get("ref") != expected_ref:
-            return False
-        if not isinstance(record.get("paths"), list):
-            return False
-        actual_tree = _git(command, repository, "rev-parse", head + "^{tree}").stdout.strip()
-        if actual_tree != tree:
-            return False
-        entries, projection_sha256 = _projection(command, repository, head, reports)
-        if (record.get("safe_projection_sha256") != projection_sha256
-                or record.get("safe_projection_file_count") != len(entries)):
-            return False
-        actual_paths = sorted(filter(None, _git(
-            command, repository, "diff", "--name-only", "--no-renames", "-z",
-            start, head, "--").stdout.split("\0")))
-        if record.get("paths") != actual_paths:
-            return False
-        files, _exclusions = _workspace_files(workspace, reports)
-        if set(files) != {entry["path"] for entry in entries}:
-            return False
-        for entry in entries:
-            source, mode = files[entry["path"]]
-            if mode != entry["mode"] or _safe_blob_identity(source, entry["size"]) != entry["blob"]:
-                return False
-        return True
-    except (KeyError, OSError, TypeError, ValueError):
-        return False
 
 
 def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
@@ -321,7 +237,8 @@ def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
     """Snapshot safe edits into a deterministic commit after the producer stopped.
 
     The coder's index and HEAD are inputs only.  The candidate index, objects and
-    commit all live under this execution's host-owned artifact directory.
+    index is execution-local; current Runs share host-owned Git objects while
+    retaining a durable ref for every execution's immutable candidate.
     """
     if not _SHA.fullmatch(start):
         raise ValueError("host candidate start must be an exact commit")
@@ -333,30 +250,31 @@ def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
             or not workspace.is_dir() or not workspace.is_relative_to(root)):
         raise ValueError("host candidate workspace must be a contained regular directory")
     reports = frozenset(_relative_path(value) for value in report_paths)
-    if (cached_candidate is not None
-            and _cached_candidate_matches(command, root, workspace, start, task_id,
-                                          reports, cached_candidate)):
-        return cached_candidate
+    selection = SourceSelection.from_workspace(workspace, purpose="candidate")
     execution_parent = root / "artifacts" / "executions"
     execution_parent.mkdir(parents=True, exist_ok=True)
     _contained_directory(execution_parent, root, "host candidate execution parent")
     execution = execution_parent / command.command_id
     execution.mkdir(parents=True, exist_ok=True)
     _contained_directory(execution, root, "host candidate execution directory")
-    repository = execution / "host-candidate.git"
+    repository = root / 'artifacts' / 'host-candidates' / 'repository.git'
+    repository.parent.mkdir(parents=True, exist_ok=True)
+    _contained_directory(repository.parent, root, 'host candidate repository parent')
     if repository.is_symlink() or (repository.exists() and not repository.is_dir()):
         raise ValueError("unsafe host candidate repository")
     if repository.exists():
         _contained_directory(repository, root, "host candidate repository")
     # git init is intentionally idempotent: recovery may find a directory
     # created by an interrupted initialization but no usable object database.
-    result = handlers._exec(
-        ["git", "-c", "init.defaultBranch=modport", "init", "--bare", "--template=", str(repository)],
-        cwd=root, log=root / "logs" / f"development-{command.command_id}.log",
-        timeout=handlers._remaining_timeout(command, 120),
-        env={"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-             "GIT_TERMINAL_PROMPT": "0"},
-    )
+    from .platform_files import FileLock
+    with FileLock(repository.parent / 'initialize.lock'):
+        result = handlers._exec(
+            ["git", "-c", "init.defaultBranch=modport", "init", "--bare", "--template=", str(repository)],
+            cwd=root, log=root / "logs" / f"development-{command.command_id}.log",
+            timeout=handlers._remaining_timeout(command, 120),
+            env={"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                 "GIT_TERMINAL_PROMPT": "0"},
+        )
     if result.returncode:
         raise ValueError("could not create host candidate repository")
     _contained_directory(repository, root, "host candidate repository")
@@ -375,7 +293,7 @@ def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
                 # Existing input bytes remain in the base tree; unsafe names
                 # are never read from the live workspace or newly collected.
                 pass
-    files, exclusions = _workspace_files(workspace, reports)
+    files, exclusions = _workspace_files(workspace, reports, selection)
     excluded_paths = tuple(row["path"] for row in exclusions)
     index_descriptor, index_name = tempfile.mkstemp(prefix="host-candidate-index-", dir=execution)
     os.close(index_descriptor)
@@ -386,9 +304,34 @@ def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
     environment = {"GIT_INDEX_FILE": index_name}
     try:
         _git(command, repository, "read-tree", start, environment=environment)
+        # Both sides of the author diff use the same source-only projection.
+        # Otherwise deleting a tracked runtime blob can embed its old bytes in
+        # a binary patch and falsely report host filtering as authored work.
+        removed_runtime = [relative for relative in sorted(baseline)
+                           if selection.exclusion(relative) is not None]
+        if removed_runtime:
+            _git(command, repository, "update-index", "-z", "--index-info",
+                 environment=environment, input_text="".join(
+                     "0 " + ("0" * 40) + "\t" + relative + "\0"
+                     for relative in removed_runtime))
+        source_tree = _git(command, repository, "write-tree", environment=environment).stdout.strip()
+        commit_environment = {
+            **environment,
+            "GIT_AUTHOR_NAME": "ModPort Host Collector",
+            "GIT_AUTHOR_EMAIL": "modport@localhost",
+            "GIT_COMMITTER_NAME": "ModPort Host Collector",
+            "GIT_COMMITTER_EMAIL": "modport@localhost",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00",
+        }
+        patch_base = start
+        if source_tree != start_tree:
+            patch_base = _git(command, repository, "commit-tree", source_tree, "-p", start,
+                              "-m", "Project repair source inputs",
+                              environment=commit_environment).stdout.strip()
         index_updates: list[str] = []
         for relative in sorted(baseline - set(files)):
-            if (_exclusion(relative, reports) is None
+            if (_exclusion(relative, reports, selection) is None
                     and not _below_exclusion(relative, excluded_paths)):
                 index_updates.append("0 " + ("0" * 40) + "\t" + relative + "\0")
         total_bytes = 0
@@ -424,32 +367,23 @@ def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
         tree = _git(command, repository, "write-tree", environment=environment).stdout.strip()
         if not _SHA.fullmatch(tree):
             raise ValueError("invalid host candidate tree identity")
-        if tree == start_tree:
-            head = start
+        if tree == source_tree:
+            head = patch_base
         else:
-            commit_environment = {
-                **environment,
-                "GIT_AUTHOR_NAME": "ModPort Host Collector",
-                "GIT_AUTHOR_EMAIL": "modport@localhost",
-                "GIT_COMMITTER_NAME": "ModPort Host Collector",
-                "GIT_COMMITTER_EMAIL": "modport@localhost",
-                "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
-                "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00",
-            }
             message = json.dumps({"command_id": command.command_id, "start": start,
                                   "task_id": task_id}, sort_keys=True, separators=(",", ":"))
-            head = _git(command, repository, "commit-tree", tree, "-p", start, "-m",
+            head = _git(command, repository, "commit-tree", tree, "-p", patch_base, "-m",
                         "ModPort host candidate " + message,
                         environment=commit_environment).stdout.strip()
             if not _SHA.fullmatch(head):
                 raise ValueError("invalid host candidate commit identity")
         paths = sorted(filter(None, _git(
-            command, repository, "diff", "--name-only", "--no-renames", "-z", start, head,
+            command, repository, "diff", "--name-only", "--no-renames", "-z", patch_base, head,
             "--").stdout.split("\0")))
         ref_identity = sha256((command.command_id + "\0" + task_id).encode()).hexdigest()
         candidate_ref = "refs/modport/candidates/" + ref_identity + "/" + head
         _git(command, repository, "update-ref", candidate_ref, head)
-        projection, projection_sha256 = _projection(command, repository, head, reports)
+        projection, projection_sha256 = _projection(command, repository, head, reports, selection)
     finally:
         Path(index_name).unlink(missing_ok=True)
         for payload in payload_paths:
@@ -461,11 +395,13 @@ def collect_host_candidate(command, workspace: Path, start: str, task_id: str,
         "command_id": command.command_id,
         "task_id": task_id,
         "start": start,
+        "patch_base": patch_base,
         "head": head,
         "tree": tree,
         "paths": paths,
         "ref": candidate_ref,
         "repository": repository.relative_to(root).as_posix(),
+        "test_source_files": sorted(selection.test_source_files),
         "excluded": exclusions,
         "excluded_count": len(exclusions),
         "collected_file_count": len(files),
@@ -480,7 +416,8 @@ def export_host_candidate(command, candidate: HostCandidate, destination: Path) 
     """Create or verify the stable binary patch for a collected candidate."""
     root = Path(command.run_dir).resolve()
     repository_parent = _contained_directory(
-        candidate.repository.parent, root, "host candidate export directory")
+        root / 'artifacts' / 'executions' / command.command_id, root,
+        "host candidate export directory")
     destination = Path(destination).absolute()
     if destination.parent != repository_parent:
         raise ValueError("host candidate patch destination differs from its execution directory")
@@ -489,7 +426,8 @@ def export_host_candidate(command, candidate: HostCandidate, destination: Path) 
     try:
         _git(command, candidate.repository, "diff", "--binary", "--full-index",
              "--no-ext-diff", "--no-textconv", "--no-renames",
-             f"--output={temporary}", str(candidate.record["start"]), candidate.head, "--")
+             f"--output={temporary}", str(candidate.record.get("patch_base", candidate.record["start"])),
+             candidate.head, "--")
         data = temporary.read_bytes()
         if destination.exists() or destination.is_symlink():
             if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != data:
@@ -502,12 +440,14 @@ def export_host_candidate(command, candidate: HostCandidate, destination: Path) 
 
 
 def materialize_host_candidate_view(command, candidate: HostCandidate,
-                                    *, report_paths: Iterable[str] = ()) -> Path:
+                                    *, report_paths: Iterable[str] = (),
+                                    destination: Path | None = None,
+                                    selected_paths: Iterable[str] | None = None,
+                                    source_commit: str | None = None) -> Path:
     """Materialize an authenticated safe projection of ``candidate``.
 
     Generated output, reports and credential locations stay absent from host
-    checks.  A second deterministic collection around validation proves that
-    this view still names the exported commit.
+    checks. Source files come from the host-owned candidate commit.
     """
     root = Path(command.run_dir).resolve()
     reports = frozenset(_relative_path(value) for value in report_paths)
@@ -516,28 +456,36 @@ def materialize_host_candidate_view(command, candidate: HostCandidate,
             not isinstance(row, Mapping) or not isinstance(row.get("path"), str)
             for row in exclusions):
         raise ValueError("invalid host candidate exclusions")
-    entries, projection_sha256 = _projection(
-        command, candidate.repository, candidate.head, reports)
-    if (candidate.record.get("safe_projection_sha256") != projection_sha256
-            or candidate.record.get("safe_projection_file_count") != len(entries)):
-        raise ValueError("host candidate safe projection identity mismatch")
-    storage = root / "artifacts" / "host-candidate-views"
-    storage.mkdir(parents=True, exist_ok=True)
-    _contained_directory(storage, root, "host candidate view storage")
-    directory = Path(tempfile.mkdtemp(prefix=command.command_id + "-", dir=storage))
-    view = directory / "workspace"
+    selection = SourceSelection("candidate", frozenset(candidate.record.get("test_source_files", ())))
+    head = candidate.head if source_commit is None else source_commit
+    if not _SHA.fullmatch(head):
+        raise ValueError('invalid candidate view source commit')
+    paths = None if selected_paths is None else frozenset(_relative_path(path) for path in selected_paths)
+    entries = _projection_entries(
+        command, candidate.repository, head, reports, selection, paths)
+    if destination is None:
+        storage = root / "artifacts" / "host-candidate-views"
+        storage.mkdir(parents=True, exist_ok=True)
+        _contained_directory(storage, root, "host candidate view storage")
+        directory = Path(tempfile.mkdtemp(prefix=command.command_id + "-", dir=storage))
+        view = directory / "workspace"
+    else:
+        view = destination.absolute()
+        if view.resolve() != view or not view.is_relative_to(root / 'workspaces' / 'development'):
+            raise ValueError('unsafe destination for host candidate view')
+        view.parent.mkdir(parents=True, exist_ok=True)
     view.mkdir()
-    execution = candidate.repository.parent
+    execution = root / 'artifacts' / 'executions' / command.command_id
+    execution.mkdir(parents=True, exist_ok=True)
+    _contained_directory(execution, root, 'host candidate view execution')
     descriptor, index_name = tempfile.mkstemp(prefix="host-candidate-view-index-", dir=execution)
     os.close(descriptor)
     Path(index_name).unlink()
     environment = {"GIT_INDEX_FILE": index_name, "GIT_WORK_TREE": str(view)}
     try:
-        _git(command, candidate.repository, "read-tree", candidate.head,
+        _git(command, candidate.repository, "read-tree", head,
              environment=environment)
         # checkout-index gets exact blobs from the host-owned object database.
-        # Verify every resulting Git blob below so attributes or configuration
-        # can never silently change the authenticated projection.
         paths = "".join(entry["path"] + "\0" for entry in entries)
         if paths:
             _git(command, candidate.repository, "checkout-index", "--force", "-z", "--stdin",
@@ -555,13 +503,6 @@ def materialize_host_candidate_view(command, candidate: HostCandidate,
             observed_total += attributes.st_size
             if observed_total > _MAX_TOTAL_BYTES:
                 raise ValueError("host candidate materialization exceeds its size limit")
-            digest = sha1(f"blob {attributes.st_size}\0".encode())
-            with destination.open("rb") as source:
-                while chunk := source.read(1024 * 1024):
-                    digest.update(chunk)
-            actual_mode = "100755" if attributes.st_mode & 0o111 else "100644"
-            if digest.hexdigest() != entry["blob"] or actual_mode != entry["mode"]:
-                raise ValueError("host candidate materialization differs from candidate commit")
     finally:
         Path(index_name).unlink(missing_ok=True)
     return view

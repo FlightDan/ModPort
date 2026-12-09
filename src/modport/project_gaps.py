@@ -7,7 +7,7 @@ from .evidence import atomic_json
 from .analysis_contract import HOST_GAP_FIELDS, encoded_gap_id
 
 
-VERIFICATION_STAGES = frozenset({'target_build', 'test_execute', 'client_smoke'})
+VERIFICATION_STAGES = frozenset({'target_build', 'acceptance_build', 'test_execute', 'client_smoke'})
 
 
 def verification_stage(row, *, require_due=False):

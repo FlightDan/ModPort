@@ -19,7 +19,11 @@ env/
 ENV/
 
 # Historical local material is retained outside the public source tree.
+/legacy
 /legacy/
+
+# Local development notes and SDK defect records
+/devdoc/
 
 # Packaging and build artifacts
 /build/
@@ -30,6 +34,7 @@ pip-wheel-metadata/
 
 # ModPort generated reports, runs, caches, and demos
 /runs/
+/logs/
 /demo-runs/
 /migration-reports/
 /cleanup-reports/
@@ -38,6 +43,9 @@ pip-wheel-metadata/
 /.modport-web-live/
 /check-cache/
 /environment-cache/
+/cache/
+/test-environments/
+/.modport-shared-locks/
 /deployments/
 /handoffs/
 /repairs/

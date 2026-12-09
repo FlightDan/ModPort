@@ -70,16 +70,14 @@ def _workflow_version(root: str | Path, payload: Any) -> int | None:
                           if isinstance(definition, Mapping) else None)
         if isinstance(frozen_version, bool) or not isinstance(frozen_version, int):
             return None
-        if payload_version is not None and payload_version != frozen_version:
-            return None
+        # An upgraded or continued segment may carry a command from another
+        # workflow version; progress is still tracked for this Run.
         return frozen_version
     return payload_version
 
 
 def _tracks_progress(version: int | None) -> bool:
-    # v23/v24 Runs retain their frozen marker policy. v25 uses these records
-    # for process-isolated timeout reconciliation as well as monitoring.
-    return version == 22 or (version is not None and version >= 25)
+    return version is not None and version >= 1
 
 
 def progress_path(root: str | Path, execution_id: str) -> Path:

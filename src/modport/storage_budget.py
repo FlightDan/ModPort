@@ -26,10 +26,11 @@ DEFAULT_SDK_SAFETY_BYTES = 64 * MIB
 DEFAULT_RUN_SOFT_LIMIT_BYTES = 20 * GIB
 DEFAULT_MIN_FREE_BYTES = 2 * GIB
 
-_SDK_FILES = tuple(
-    name + suffix
-    for name in ("kernel.sqlite3", "orchestrator.sqlite3")
-    for suffix in ("", "-wal", "-journal")
+_SDK_FILES = (
+    ".modport/sdk/state.sqlite3",
+    ".modport/sdk/state.sqlite3-wal",
+    ".modport/sdk/state.sqlite3-shm",
+    ".modport/sdk/state.sqlite3-journal",
 )
 _FULL_SCAN_PHASES = frozenset({"submit", "continue", "recover", "execute", "maintenance"})
 _STATUS_RELATIVE = Path("artifacts/storage/status.json")
@@ -133,10 +134,11 @@ def _filesystem_probe(root: Path) -> Path:
         return probe
 
 
-def _category(relative: Path) -> str:
-    if len(relative.parts) == 1 and relative.name in _SDK_FILES:
+def _category(first: str, *, root_file: bool = False) -> str:
+    if root_file and first in _SDK_FILES:
         return "sdk"
-    first = relative.parts[0] if relative.parts else ""
+    if not root_file and first == ".modport":
+        return "sdk"
     if first == "audit-blobs":
         return "audit_blobs"
     if first in {"reports", "audit-report", "audit-logs"}:
@@ -165,25 +167,29 @@ def sample_storage_footprint(root: str | Path) -> dict[str, Any]:
         raise StorageBudgetError("Run storage root must be a real directory")
 
     files = 0
-    pending = [root_path]
+    # Descendants inherit their top-level storage category. Keep scandir's
+    # native string paths in the hot loop: Path parsing and relative_to for
+    # every entry are expensive in large retained agent dependency trees.
+    root_directory = str(root_path)
+    status_directory = os.path.normcase(os.path.join(root_directory, "artifacts", "storage"))
+    pending = [(root_directory, None)]
     try:
         while pending:
-            directory = pending.pop()
+            directory, category = pending.pop()
             try:
                 entries = os.scandir(directory)
             except FileNotFoundError:
-                if directory == root_path:
+                if directory == root_directory:
                     raise
                 # A child directory may be atomically retired after its parent
                 # was listed. It no longer contributes to the live footprint.
                 continue
             with entries:
+                in_status_directory = os.path.normcase(directory) == status_directory
                 for entry in entries:
-                    path = Path(entry.path)
-                    relative = path.relative_to(root_path)
-                    if relative == _STATUS_RELATIVE or (
-                            relative.parent == _STATUS_RELATIVE.parent
-                            and relative.name.startswith(".modport-")):
+                    if in_status_directory and (
+                            os.path.normcase(entry.name) == "status.json"
+                            or entry.name.startswith(".modport-")):
                         continue
                     try:
                         info = entry.stat(follow_symlinks=False)
@@ -193,9 +199,11 @@ def sample_storage_footprint(root: str | Path) -> dict[str, Any]:
                         # bytes in the live footprint represented by this pass.
                         continue
                     if stat.S_ISDIR(info.st_mode):
-                        pending.append(path)
+                        pending.append((entry.path, category if category is not None
+                                        else _category(entry.name)))
                     elif stat.S_ISREG(info.st_mode):
-                        categories[_category(relative)] += info.st_size
+                        selected = category if category is not None else _category(entry.name, root_file=True)
+                        categories[selected] += info.st_size
                         files += 1
     except OSError as error:
         raise StorageBudgetError(
@@ -256,8 +264,8 @@ def _message(report: Mapping[str, Any]) -> str:
                 report["free_bytes"], report["pending_bytes"],
                 report["policy"]["min_free_bytes"],
             ))
-    return "storage budget exceeded during phase=%s: %s; source storage was preserved" % (
-        report["phase"], "; ".join(details))
+    return "storage budget exceeded during phase=%s purpose=%s: %s; source storage was preserved" % (
+        report["phase"], report["purpose"], "; ".join(details))
 
 
 def check_storage_budget(
@@ -267,17 +275,23 @@ def check_storage_budget(
     phase: str = "observation",
     pending_bytes: int = 0,
     record: bool = True,
+    settlement: bool = False,
 ) -> dict[str, Any]:
     """Reject a prospective writer that would cross a host storage boundary.
 
     Frequent phases inspect only SDK database metadata and filesystem free space.
     Submit, continue, recover and maintenance phases additionally sample the full
-    Run footprint.  Callers must still arrange this check before opening writers.
+    Run footprint. Callers must still arrange this check before opening writers.
+    Explicit settlement may consume the SDK safety reserve to publish existing
+    work and recover its receipts. It does not admit new work or relax the
+    absolute SDK, Run or filesystem limits; callers own that distinction.
     """
     if not isinstance(phase, str) or not phase or len(phase) > 128:
         raise ValueError("phase must be a non-empty string of at most 128 characters")
     if type(pending_bytes) is not int or pending_bytes < 0:
         raise ValueError("pending_bytes must be a nonnegative integer")
+    if type(settlement) is not bool:
+        raise ValueError("settlement must be a boolean")
     selected = policy or StoragePolicy.from_env()
     if not isinstance(selected, StoragePolicy):
         raise TypeError("policy must be a StoragePolicy")
@@ -290,8 +304,12 @@ def check_storage_budget(
     free_bytes = usage.free
     run_bytes = None if complete is None else complete["total_bytes"]
 
+    sdk_projected_bytes = sdk_bytes + pending_bytes
+    sdk_admission_limit_bytes = selected.sdk_limit_bytes - selected.sdk_safety_bytes
+    sdk_remaining_bytes = max(0, selected.sdk_limit_bytes - sdk_projected_bytes)
+    sdk_limit_bytes = selected.sdk_limit_bytes if settlement else sdk_admission_limit_bytes
     violations = []
-    if sdk_bytes + pending_bytes + selected.sdk_safety_bytes > selected.sdk_limit_bytes:
+    if sdk_projected_bytes > sdk_limit_bytes:
         violations.append("sdk")
     if run_bytes is not None and run_bytes + pending_bytes > selected.run_soft_limit_bytes:
         violations.append("run")
@@ -301,10 +319,16 @@ def check_storage_budget(
     report: dict[str, Any] = {
         "schema_version": 1,
         "phase": phase,
+        "purpose": "settlement" if settlement else "admission",
         "status": "rejected" if violations else "ok",
         "full_scan": complete is not None,
         "sdk_bytes": sdk_bytes,
-        "sdk_projected_bytes": sdk_bytes + pending_bytes,
+        "sdk_projected_bytes": sdk_projected_bytes,
+        "sdk_admission_limit_bytes": sdk_admission_limit_bytes,
+        "sdk_remaining_bytes": sdk_remaining_bytes,
+        "sdk_safety_available_bytes": min(selected.sdk_safety_bytes, sdk_remaining_bytes),
+        "sdk_safety_used_bytes": min(selected.sdk_safety_bytes,
+            max(0, sdk_projected_bytes - sdk_admission_limit_bytes)),
         "run_bytes": run_bytes,
         "run_projected_bytes": None if run_bytes is None else run_bytes + pending_bytes,
         "pending_bytes": pending_bytes,

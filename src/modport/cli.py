@@ -113,6 +113,13 @@ def parser(language=None, manual_language=None):
     storage.add_argument("--run-dir", required=True)
     storage.add_argument("--archive-root", type=path_argument, default=str(archives_root()))
     storage.add_argument("--apply", action="store_true", help=cli_i18n.translate("help.storage_apply", language))
+    inventory = _subparser(sub, 'storage-inventory', language=language,
+        manual_language=manual_language, help='report source, runtime, evidence and derived-copy disk usage')
+    inventory.add_argument('--run-dir', required=True)
+    reclaim = _subparser(sub, 'storage-reclaim', language=language,
+        manual_language=manual_language, help='preview or reclaim unused generated snapshot caches')
+    reclaim.add_argument('--run-dir', required=True)
+    reclaim.add_argument('--apply', action='store_true', help='apply only after stopping and settling the Run driver')
     handoff = _subparser(sub, "handoff-create", language=language, manual_language=manual_language,
                          help=cli_i18n.translate("help.handoff_create", language))
     handoff.add_argument("--source-run-dir", required=True)
@@ -128,8 +135,6 @@ def parser(language=None, manual_language=None):
             item.add_argument("--handoff", help=cli_i18n.translate("help.run_handoff", language))
             item.add_argument("--verify-artifact", action="store_true",
                               help=cli_i18n.translate("help.run_verify_artifact", language))
-            item.add_argument("--inherit-harness", action="store_true",
-                              help=cli_i18n.translate("help.run_inherit_harness", language))
         item.add_argument("--mod-id", required=True)
         item.add_argument("--source-repository", required=True)
         item.add_argument("--source-revision", required=True)
@@ -152,9 +157,11 @@ def parser(language=None, manual_language=None):
         item.add_argument("--validation-scope", choices=("full", "compile_package"), default="full",
                           help=cli_i18n.translate("help.validation_scope", language))
         item.add_argument("--requirements", help=cli_i18n.translate("help.requirements", language))
+        item.add_argument('--reset-test-world', action='store_true',
+                          help='explicitly request world reset; default preserves reusable worlds')
         item.add_argument("--admin-wait-seconds", type=optional_limit, default=None)
         item.add_argument("--max-seconds", type=optional_limit, default=43200)
-        item.add_argument("--max-agent-assignments", type=optional_limit, default=40)
+        item.add_argument("--max-agent-assignments", type=optional_limit, default=None)
         item.add_argument("--max-rework-rounds", type=int, default=10)
         item.add_argument("--execution-max-attempts", type=int, default=3)
     skill = _subparser(sub, "skill-generate", language=language, manual_language=manual_language,
@@ -187,25 +194,29 @@ def parser(language=None, manual_language=None):
                                 help=cli_i18n.translate("help.status_detail", language))
             detail.add_argument("--task-id",
                                 help=cli_i18n.translate("help.status_task", language))
-    cleanup = _subparser(sub, "recover-cleanup", language=language, manual_language=manual_language,
-        help=cli_i18n.translate("help.recover_cleanup", language))
-    cleanup.add_argument("--run-dir", required=True)
-    cleanup.add_argument("--run-id", required=True)
-    cleanup.add_argument("--command-id", required=True,
-                         help=cli_i18n.translate("help.cleanup_command_id", language))
+    reevaluate = _subparser(sub, "watchdog-reevaluate", language=language, manual_language=manual_language,
+        help="Request fresh supervision of a restored external prerequisite")
+    reevaluate.add_argument("--run-dir", required=True)
+    reevaluate.add_argument("--run-id", required=True)
+    reevaluate.add_argument("--incident-id", required=True)
+    reevaluate.add_argument("--reason", required=True)
+    reevaluate.add_argument("--evidence-ref", action="append", default=[])
+    reevaluate.add_argument("--binding-file",
+        help="Queue using an observed supervisor binding JSON; current authority is checked by the driver")
+    runtime = reevaluate.add_mutually_exclusive_group()
+    runtime.add_argument("--runtime-recovery-file",
+        help="Host-selected retained runtime, journal, producer and scope for a recovery execution")
+    runtime.add_argument("--isolate-test-runtime", action="store_true",
+        help="Allocate a fresh target runtime for subsequent executions of the same Run")
+    from .workflow import STAGE_IDS
     reopen = _subparser(sub, "reopen", language=language, manual_language=manual_language,
                         help=cli_i18n.translate("help.reopen", language))
     reopen.add_argument("--run-dir", required=True)
     reopen.add_argument("--run-id", required=True)
     reopen.add_argument("--reason", required=True)
-    reopen.add_argument("--stage", choices=("contract_diagnose",), default="contract_diagnose")
-    reopen.add_argument("--additional-seconds", type=optional_limit, default=86400)
-    reopen.add_argument("--max-agent-assignments", type=optional_limit, default=80)
-    verify_reopen = _subparser(sub, 'reopen-verification', language=language,
-        manual_language=manual_language, help=cli_i18n.translate("help.reopen_verification", language))
-    verify_reopen.add_argument('--run-dir', required=True)
-    verify_reopen.add_argument('--run-id', required=True)
-    verify_reopen.add_argument('--reason', required=True)
+    reopen.add_argument("--stage", choices=("contract_diagnose", *STAGE_IDS), default=None)
+    reopen.add_argument("--additional-seconds", type=optional_limit, default=None)
+    reopen.add_argument("--max-agent-assignments", type=optional_limit, default=None)
     research_import = _subparser(sub, "research-import", language=language, manual_language=manual_language,
         help=cli_i18n.translate("help.research_import", language))
     research_import.add_argument("--run-dir", required=True)
@@ -260,29 +271,30 @@ def parser(language=None, manual_language=None):
     for name in ("max-rework-rounds", "execution-max-attempts"):
         retry.add_argument("--" + name, type=int, default=argparse.SUPPRESS)
     retry.add_argument("--budget-reason")
-    retry.add_argument("--inherit-harness", action="store_true")
     retry.add_argument("--dependency-cache", help=cli_i18n.translate("help.retry_dependency_cache", language))
     continuation = _subparser(sub, "continue", language=language, manual_language=manual_language,
         help=cli_i18n.translate("help.continue", language))
     continuation.add_argument("--run-dir", required=True)
     continuation.add_argument("--run-id", required=True)
-    continuation.add_argument("--next-run-id", required=True)
+    continuation.add_argument("--next-run-id", default=None)
     continuation.add_argument("--reason", required=True)
-    continuation.add_argument("--start-stage", choices=("target_contract_freeze", "artifact_test_design"),
+    continue_stage_choices = tuple(
+        stage for stage in STAGE_IDS if stage not in {"supervisor", "target_partial_build"}
+    )
+    continuation.add_argument("--start-stage", choices=continue_stage_choices,
                               help=cli_i18n.translate("help.continue_start_stage", language))
     continuation.add_argument("--additional-seconds", type=optional_limit, default=argparse.SUPPRESS,
                               help=cli_i18n.translate("help.continue_seconds", language))
     continuation.add_argument("--upgrade-workflow", action="store_true",
                               help=cli_i18n.translate("help.continue_upgrade", language))
+    continuation.add_argument("--isolate-test-runtime", action="store_true",
+                              help=cli_i18n.translate("help.continue_isolate_runtime", language))
     continuation.add_argument("--model-config", help=cli_i18n.translate("help.continue_model_config", language))
-    continuation.add_argument("--additional-agent-assignments", type=int, default=0,
+    assignments = continuation.add_mutually_exclusive_group()
+    assignments.add_argument("--additional-agent-assignments", type=int, default=0,
                               help=cli_i18n.translate("help.continue_assignments", language))
-    progress = _subparser(sub, "continue-progress", language=language, manual_language=manual_language,
-        help=cli_i18n.translate("help.continue_progress", language))
-    for name in ("run-dir", "run-id", "next-run-id", "reason"):
-        progress.add_argument("--" + name, required=True)
-    progress.add_argument("--initial-seconds", type=int, default=28800)
-    progress.add_argument("--maximum-seconds", type=int, default=43200)
+    assignments.add_argument("--no-agent-assignment-limit", action="store_true",
+                             help=cli_i18n.translate("help.continue_no_assignment_limit", language))
     return result
 
 
@@ -292,6 +304,7 @@ def _request(args):
         target_minecraft=args.target_minecraft, source_loader=args.source_loader, target_loader=args.target_loader,
         output_root=args.output_root,
         wiki_enabled=not args.no_wiki, wiki_revision=args.wiki_revision,
+        test_world_reset=args.reset_test_world,
         dependency_cache=None if args.no_dependency_cache else str(Path(
             args.dependency_cache or (Path(args.output_root).absolute().parent / "dependency-cache")).absolute()),
         **{field: getattr(args, field) for field in ("source_loader_version", "target_loader_version",
@@ -326,6 +339,13 @@ def _task_summary(snapshot):
         business_counts[business_status] = business_counts.get(business_status, 0) + 1
         if len(rows) >= 100:
             continue
+        outputs = mapping(value.get("outputs"))
+        review_decision = mapping(outputs.get("decision"))
+        decision_action = (
+            text(mapping(review_decision.get("decision")).get("action"))
+            if review_decision.get("kind") == "review"
+            else None
+        )
         rows.append({
             "task_id": text(task_id),
             "stage_id": text(payload.get("stage_id")) or text(value.get("stage_id")),
@@ -333,13 +353,15 @@ def _task_summary(snapshot):
             "business_status": business_status,
             "error_code": text(value.get("error_code")),
             "detail": text(value.get("detail")),
-            "review_verdict": text(mapping(value.get("outputs")).get("verdict")),
+            "review_verdict": text(outputs.get("verdict")) or decision_action,
         })
     return {"tasks": rows, "omitted_tasks": max(0, len(tasks) - len(rows)),
             "execution_state_counts": execution_counts, "business_status_counts": business_counts}
 
 
 def main(argv=None):
+    from .opencode_provider import load_provider_env_file
+    load_provider_env_file(override=False)
     command_line = list(sys.argv[1:] if argv is None else argv)
     manual_language = cli_i18n.language_from_arguments(command_line)
     language = cli_i18n.resolve_language(manual_language)
@@ -396,30 +418,43 @@ def main(argv=None):
                     result = fetch_artifact(Path(args.store), args.coordinate, args.url, args.sha256, **kwargs)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        if args.command == 'storage-inventory':
+            from .storage_inventory import inventory_run_storage
+            # A footprint-only observation cannot authorize reclamation.
+            report = inventory_run_storage(Path(args.run_dir).resolve())
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report.get('complete', True) else 2
+        if args.command == 'storage-reclaim':
+            from .storage_maintenance import reclaim_run_storage
+            report = reclaim_run_storage(Path(args.run_dir).absolute(), apply=args.apply)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report.get('status', 'completed') == 'completed' else 2
         if args.command == "sdk-inspect":
             from .sdk_compat import inspect_runtime
             print(json.dumps(inspect_runtime(args.run_dir), ensure_ascii=False, indent=2))
             return 0
-        if args.command == "recover-cleanup":
-            from dispatcher_sdk.orchestrator import Orchestrator
-            from .opencode_recovery import reconcile_opencode_cleanup
-            from .sdk_compat import require_compatible_storage
-            from .snapshot_storage import snapshot_databases
-            root = Path(args.run_dir).resolve()
-            operations._header(root, args.run_id)
-            require_compatible_storage(root)
-            with snapshot_databases((root / "orchestrator.sqlite3",),
-                                    prefix="modport-cleanup-read-") as snapshot_root:
-                sdk = Orchestrator(snapshot_root / "orchestrator.sqlite3", None,
-                                   clock=operations.clock)
-                try:
-                    outcome = reconcile_opencode_cleanup(
-                        root, sdk=sdk, run_id=args.run_id,
-                        command_id=args.command_id)
-                finally:
-                    sdk.close()
-            print(json.dumps(outcome, ensure_ascii=False, sort_keys=True, indent=2))
-            return 0 if outcome["cleanup_confirmed"] else 2
+        if args.command == "watchdog-reevaluate":
+            from .evidence import atomic_json
+            if args.binding_file:
+                with Path(args.binding_file).open("rb") as stream:
+                    if len(stream.read(64 * 1024 + 1)) > 64 * 1024:
+                        raise ValueError("watchdog binding file exceeds 64 KiB")
+            if args.runtime_recovery_file:
+                with Path(args.runtime_recovery_file).open("rb") as stream:
+                    if len(stream.read(64 * 1024 + 1)) > 64 * 1024:
+                        raise ValueError("runtime recovery file exceeds 64 KiB")
+            reopened = operations.reopen(args.run_dir, args.run_id, reason=args.reason)
+            report = {
+                "status": "reopened",
+                "run_id": reopened.run_id,
+                "incident_id": args.incident_id,
+                "reason": args.reason,
+                "evidence_refs": [{"path": path} for path in args.evidence_ref],
+            }
+            req_out = Path(args.run_dir).resolve() / "artifacts" / "watchdog" / "reevaluate-receipt.json"
+            atomic_json(req_out, report)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "audit":
             from .audit_export import export_isolated
             print(json.dumps({k: str(v) for k, v in export_isolated(
@@ -470,30 +505,24 @@ def main(argv=None):
             if args.kind == "platform" and not (args.source_minecraft and args.target_minecraft):
                 raise ValueError(cli_i18n.translate("error.platform_requires_versions", language))
             from .skill_runtime import resolve_skill_inputs
-            from .contracts import OperationInput
-            resolve_skill_inputs(OperationInput("validation", "validation", "skill_lookup", "validation",
-                                 str(Path(args.output_root).resolve()), payload={"request": request.to_dict()}))
+            resolve_skill_inputs(request.to_dict(), run_dir=Path(args.output_root).resolve())
             root = Path(args.output_root).resolve() / f"{args.kind}-skill-{uuid4().hex[:12]}"
             run = operations.run(request, run_dir=root)
         elif args.command == "storage-maintain":
             from .storage_lifecycle import retention_checkpoint
-            report = retention_checkpoint(args.run_dir, archive_root=args.archive_root, apply=args.apply)
+            report = retention_checkpoint(args.run_dir, archive_root=args.archive_root, apply=args.apply,
+                                          sdk=True)
             print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
             return 1 if report.get("errors") else 0
         elif args.command == "run":
             if args.verify_artifact and not args.handoff:
                 raise ValueError(cli_i18n.translate("error.verify_requires_handoff", language))
-            if args.verify_artifact and args.inherit_harness:
-                raise ValueError(cli_i18n.translate("error.verify_no_harness", language))
-            if args.inherit_harness and not args.handoff:
-                raise ValueError(cli_i18n.translate("error.inherit_requires_handoff", language))
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             root = Path(args.output_root).resolve() / f"{args.mod_id}-{stamp}-{uuid4().hex[:8]}"
             model_options = {"model_policy": load_model_config(args.model_config)} if args.model_config else {}
             if args.handoff:
                 run = operations.execute(operations.submit(
-                    _request(args), run_dir=root, artifact_handoff=args.handoff,
-                    inherit_harness=args.inherit_harness, **model_options))
+                    _request(args), run_dir=root, artifact_handoff=args.handoff, **model_options))
             else:
                 run = operations.run(_request(args), run_dir=root, **model_options)
         elif args.command == "retry":
@@ -502,21 +531,18 @@ def main(argv=None):
             overrides = {name: getattr(args, name) for name in BUDGET_FIELDS if hasattr(args, name)}
             run = operations.retry(parent, run_dir=args.run_dir, run_id=args.run_id,
                                    budget_overrides=overrides, budget_reason=args.budget_reason,
-                                   inherit_harness=args.inherit_harness, dependency_cache=args.dependency_cache)
-        elif args.command == "continue-progress":
-            from .progress_runner import continue_with_progress
-            run = continue_with_progress(operations, args.run_dir, args.run_id,
-                next_run_id=args.next_run_id, reason=args.reason,
-                initial_seconds=args.initial_seconds, maximum_seconds=args.maximum_seconds)
+                                   dependency_cache=args.dependency_cache)
         elif args.command == "continue":
             from .continuation import continue_from_planner
             model_options = {"model_policy": load_model_config(args.model_config)} if args.model_config else {}
             run = operations.execute(continue_from_planner(operations, args.run_dir, args.run_id,
-                next_run_id=args.next_run_id, reason=args.reason,
+                next_run_id=args.next_run_id or args.run_id, reason=args.reason,
                 **({'start_stage': args.start_stage} if args.start_stage else {}),
                 **({'additional_seconds': args.additional_seconds} if hasattr(args, 'additional_seconds') else {}),
                 additional_agent_assignments=args.additional_agent_assignments,
-                upgrade_workflow=args.upgrade_workflow, **model_options))
+                no_agent_assignment_limit=args.no_agent_assignment_limit,
+                upgrade_workflow=args.upgrade_workflow,
+                isolate_test_runtime=args.isolate_test_runtime, **model_options))
         elif args.command == "research-import":
             run = operations.execute(operations.import_research(args.run_dir, args.run_id, args.submission))
         elif args.command == "recover":
@@ -529,10 +555,6 @@ def main(argv=None):
             run = operations.execute(run)
         elif args.command in {"resume", "drive"}:
             run = operations.resume(args.run_dir, args.run_id)
-        elif args.command == 'reopen-verification':
-            from .verification_recovery import reopen_verification
-            run = operations.execute(reopen_verification(
-                operations, args.run_dir, args.run_id, reason=args.reason))
         elif args.command == "status":
             if args.detail:
                 run = operations.status(args.run_dir, args.run_id, detail=True)
@@ -542,22 +564,33 @@ def main(argv=None):
                 run = operations.status(args.run_dir, args.run_id)
         else:
             run = getattr(operations, args.command)(args.run_dir, args.run_id)
-        from .runner import read_driver_health
         try:
             import time
-            from .run_monitor import _runner_health, driver_namespace_match, process_alive
-            driver_snapshot = read_driver_health(run.run_dir)
+            from .lifecycle import read_driver_observation_readonly
+            from .run_monitor import _runner_health, driver_namespace_match, driver_snapshot_from_observation, process_alive
+
+            now = time.time()
+            obs = read_driver_observation_readonly(run.run_dir, run.run_id)
+            driver_snapshot = driver_snapshot_from_observation(obs, now=now)
             namespace_match = driver_namespace_match(driver_snapshot)
-            alive = bool(driver_snapshot and namespace_match is not False and process_alive(
-                driver_snapshot.get('pid'), driver_snapshot.get('birth')))
-            driver_health = _runner_health(driver_alive=alive, run_state=run.status,
-                                          now=time.time(), snapshot=driver_snapshot,
-                                          namespace_match=namespace_match)
+            alive = bool(
+                driver_snapshot
+                and namespace_match is not False
+                and (
+                    (driver_snapshot.get('birth') == 'lease-held' and driver_snapshot.get('status') == 'running')
+                    or process_alive(driver_snapshot.get('pid'), driver_snapshot.get('birth'))
+                )
+            )
+            driver_health = _runner_health(
+                driver_alive=alive, run_state=run.status,
+                now=now, snapshot=driver_snapshot, namespace_match=namespace_match,
+            )
             driver_health['snapshot'] = driver_snapshot
         except (OSError, ValueError, RuntimeError) as error:
             driver_health = {'status': 'unknown', 'detail': str(error)}
         if args.command == "status" and not args.detail:
             summary = run.snapshot.get("status_summary", {})
+            app_state = run.snapshot.get("application_state") or {}
             overall = summary.get("overall_status", run.status)
             if (run.status == "running"
                     and driver_health["status"] in {"interrupted", "unresponsive"}):
@@ -566,7 +599,7 @@ def main(argv=None):
                 "run_id": run.run_id, "run_dir": str(run.run_dir),
                 "status": run.status, "overall_status": overall,
                 "runner_health": driver_health,
-                "acceptance_status": "unknown",
+                "acceptance_status": app_state.get("acceptance_status", "unverified"),
                 "execution": {
                     "state": run.status,
                     "revision": summary.get("revision"),

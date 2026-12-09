@@ -32,7 +32,7 @@ Windows and Linux users can download the desktop bundle for their platform from 
 | Windows | Extract the package to a local folder and run `ModPort.exe` |
 | Linux | Extract the package to a local folder and run `./ModPort` |
 
-The desktop bundle includes Python, OpenCode, and Dispatcher SDK. You will also need **Git, a JDK suitable for your project version, and access to a model service**. Linux project execution requires bubblewrap; client tests also require Xvfb. The environment check will point out missing dependencies.
+The desktop bundle includes Python and Dispatcher SDK (using the embedded `BashHarnessAdapter` by default; OpenCode is optional). You will also need **Git, a JDK suitable for your project version, and access to a model service**. Linux project execution requires bubblewrap; client tests also require Xvfb. The environment check will point out missing dependencies.
 
 1. **Configure a model.** Open “Configure Models” in the top-right corner and enter the API address, key, and model. You can choose separate models for complex tasks and routine coding, or use one model for both.
 2. **Choose a project.** Provide the source repository and a branch, tag, or commit, or choose a local source directory. Confirm the source and target versions, then choose a development workspace.
@@ -44,9 +44,9 @@ Platform dependencies, background execution, and current verification limits are
 
 ### CLI: start from a terminal
 
-The CLI is suited to terminal users, remote development, and scripts, and it also supports English and Simplified Chinese. First install **Python 3.10+, Node.js/npm, Git, and a JDK suitable for your project**, then follow the instructions for your platform.
+The CLI is suited to terminal users, remote development, and scripts, and it also supports English and Simplified Chinese. First install **Python 3.10+, Git, and a JDK suitable for your project**, then follow the instructions for your platform.
 
-Install Dispatcher SDK `0.7.1` separately from its official Release. The commands below do not rely on the SDK being available from PyPI.
+Install Dispatcher SDK `0.9.0.dev1` separately. See the [build guide](docs/BUILDING.md) for the required inputs.
 
 <details>
 <summary><strong>Linux installation</strong></summary>
@@ -58,12 +58,12 @@ python3 -m venv .venv
 source .venv/bin/activate
 
 python -m pip install --upgrade pip "setuptools>=77" wheel
-python -m pip install --no-deps https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.7.1/dispatcher_sdk-0.7.1-py3-none-any.whl
+git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
+python -m pip wheel --no-deps ./dispatcher-sdk -w .
+python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
 python -m pip install --no-deps -e .
 python -m pip check
 
-npm install -g opencode-ai@1.18.32
-opencode auth login
 modport --lang en --help
 ```
 
@@ -80,12 +80,12 @@ cd ModPort
 py -3 -m venv .venv
 
 .\.venv\Scripts\python.exe -m pip install --upgrade pip "setuptools>=77" wheel
-.\.venv\Scripts\python.exe -m pip install --no-deps https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.7.1/dispatcher_sdk-0.7.1-py3-none-any.whl
+git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
+.\.venv\Scripts\python.exe -m pip wheel --no-deps ./dispatcher-sdk -w .
+.\.venv\Scripts\python.exe -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
 .\.venv\Scripts\python.exe -m pip install --no-deps -e .
 .\.venv\Scripts\python.exe -m pip check
 
-npm install -g opencode-ai@1.18.32
-opencode auth login
 .\.venv\Scripts\modport.exe --lang en --help
 ```
 
@@ -93,7 +93,7 @@ For the `modport` commands below, use `.\.venv\Scripts\modport.exe` on Windows. 
 
 </details>
 
-After configuring your model service through OpenCode, inspect or adjust ModPort's model settings:
+After configuring your model service and credentials (the embedded `BashHarnessAdapter` is used by default; `opencode-ai@1.19.6` is optional if you explicitly select the OpenCode adapter), inspect or adjust ModPort's model settings:
 
 ```bash
 modport models show
@@ -166,13 +166,13 @@ If you have used ModPort for a migration, you are welcome to share it here so mo
 
 A migration involves version research, dependency adaptation, code changes, and behavior verification. Some tasks are independent while others depend on earlier work. ModPort organizes these relationships into an executable workflow so agents can move forward within clearly defined scopes.
 
-**[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** manages execution and scheduling. ModPort handles the migration process, task context, and artifact handoffs; OpenCode runs the agent tasks. Each coding task has its own agent, which can use subagents within its permissions and budget.
+**[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** manages execution and scheduling. ModPort handles the migration process, task context, and artifact handoffs, running agent tasks via the embedded `BashHarnessAdapter` by default (with an optional OpenCode adapter). Each coding task has its own agent, which can use subagents within its permissions and budget.
 
 | Area | What it does |
 | --- | --- |
-| Research and planning | Read source code and version references, identify behavior requirements, and break the migration into dependent tasks |
+| Research and planning | Read source code and version references, extract static manifests, and break the migration into dependent tasks |
 | Parallel coding | Make changes in separate workspaces and deliver work for integration |
-| Integration and verification | Integrate changes, clean up code, build the project, and run tests on the target version |
+| Integration and hard gates | Integrate changes, clean up code, build and package, and run static manifest alignment plus generic NeoForge server/client probes |
 | Independent review and supervision | Review changes, investigate failures or stalled work, and request repairs or recovery through the workflow |
 
 The design aims to address three things: **less serial waiting, fewer manual handoffs, and managed model costs.** You can configure models and reasoning effort for planning, coding, supervision, review, and summaries. Use more capability for complex decisions and economical models for well-scoped tasks. Actual costs depend on project complexity, model pricing, and the number of repair attempts.
@@ -184,7 +184,7 @@ Budgets, progress, and recovery records are maintained throughout execution. Bac
 - **Local source and separate workspaces.** Start from a remote repository or a local directory. Choose a Git worktree, a directory copy, or direct editing in the original directory after explicit confirmation. Local source is also sent to the configured model service.
 - **Reusable migration knowledge.** Use migration rules, skills, and community Wiki research packs to provide version-specific context for new tasks. You can review research drafts and contribute them to the community. See [Wiki knowledge and contributions](docs/WIKI_KNOWLEDGE.md).
 - **Conflict repair and recovery.** When integration encounters an actual conflict, an agent works on it in an isolated workspace before returning to the original integration stage. Recovery after a driver or supervisor crash retains the original deadline and cumulative budget; the execution page shows scheduling state and observed process state separately.
-- **Build and test results you can review.** Map target tests back to source behavior requirements and distinguish a successful build from verified behavior. Required cases must actually run and pass; skipped or missing cases do not count as passed.
+- **Deterministic hard gates and pending verification.** Host executes compilation/packaging, static manifest alignment, and generic NeoForge server/client probes directly; passing all gates marks `hard_gates_status: passed` while keeping `acceptance_status: unverified` and `pending_verification` items for custom gameplay semantics that still require manual verification.
 - **A read-only progress page.** Use `modport web` to view saved Runs remotely. See the details below for configuration.
 
 <details>
@@ -212,7 +212,7 @@ The page does not start, cancel, or retry migrations and does not call a model. 
 
 </details>
 
-Learn more: [Desktop documentation](docs/DESKTOP.md) · [Workflow](docs/WORKFLOW.md) · [Agent rules](docs/AGENT_RULES.md) · [Run evidence](docs/EVIDENCE_PROTOCOL.md) · [Documentation index](docs/README.md)
+Learn more: [Desktop documentation](docs/DESKTOP.md) · [Workflow](docs/WORKFLOW.md) · [Run evidence](docs/EVIDENCE_PROTOCOL.md) · [Documentation index](docs/README.md)
 
 ## Roadmap
 

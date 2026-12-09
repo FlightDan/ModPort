@@ -61,7 +61,7 @@ MESSAGES = {
     '未读取到构建版本声明。仓库可能需要认证，或使用其他目录结构；请手动确认版本。': 'Build version declarations could not be read. The repository may require authentication or use another layout. Confirm the versions manually.',
     '未能可靠识别源 Minecraft 版本，请手动填写。': 'The source Minecraft version could not be reliably detected. Enter it manually.',
     '安装 Git 并加入 PATH；仓库识别只读取代码声明。': 'Install Git and add it to PATH. Repository inspection only reads code declarations.',
-    '需要 OpenCode 1.18.32，并在本机配置模型提供方凭据。': 'OpenCode 1.18.32 and locally configured model provider credentials are required.',
+    '需要 OpenCode 1.19.6，并在本机配置模型提供方凭据。': 'OpenCode 1.19.6 and locally configured model provider credentials are required.',
     '安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。': 'Install the JDK required for the migration versions. The exact version is resolved during instance preparation.',
     '{path} · {version} · 需要 {required}': '{path} · {version} · requires {required}',
     '版本未知': 'version unknown',

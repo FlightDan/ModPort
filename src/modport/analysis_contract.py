@@ -4,7 +4,7 @@ CANDIDATE_STATUSES = ("import_only", "confirmed", "candidate", "false_positive",
 GAP_STATUSES = ("resolved", "not_applicable", "unresolved")
 ANALYSIS_SCHEMA_VERSION = 2
 GAP_KINDS = ("knowledge", "verification")
-VERIFICATION_STAGES = ("target_build", "test_execute", "client_smoke")
+VERIFICATION_STAGES = ("target_build", "acceptance_build", "client_smoke", "test_execute")
 
 # Agent analysis cannot manufacture host decisions or their provenance.
 HOST_GAP_FIELDS = frozenset({"project_status", "verification_status", "review_execution_id",

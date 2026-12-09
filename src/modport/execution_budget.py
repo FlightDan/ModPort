@@ -10,10 +10,104 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
 
-from dispatcher_sdk.execution_kernel import BudgetClockUnknownError
+class BudgetClockUnknownError(RuntimeError):
+    """Raised when execution budget clock state is missing or untrusted."""
+
+
+@dataclass(frozen=True, slots=True)
+class ClockCheckpoint:
+    """Monotonic-anchored wall-clock checkpoint bound to a boot domain."""
+
+    observed_at: float
+    elapsed_at: float
+    domain_id: str
+    clock_source: str = "boot"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observed_at": self.observed_at,
+            "elapsed_at": self.elapsed_at,
+            "domain_id": self.domain_id,
+            "clock_source": self.clock_source,
+        }
+
+
+def sample_clock() -> ClockCheckpoint:
+    """Sample wall and monotonic clocks tagged with the Linux boot ID when present."""
+    domain_id = "process-monotonic"
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        if boot:
+            domain_id = f"linux-boot:{boot}"
+    except OSError:
+        pass
+    return ClockCheckpoint(time.time(), time.monotonic(), domain_id, "boot")
+
+
+@dataclass(frozen=True, slots=True)
+class DeadlineConstraint:
+    """Typed deadline bound with optional SDK settlement reserve."""
+
+    constraint_id: str
+    kind: str
+    deadline_at: float
+    reserve_seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "constraint_id": self.constraint_id,
+            "kind": self.kind,
+            "deadline_at": self.deadline_at,
+            "reserve_seconds": self.reserve_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetEnvelope:
+    """Monotonic-guarded budget envelope across execution constraints."""
+
+    constraints: tuple[DeadlineConstraint, ...]
+    checkpoint: ClockCheckpoint
+
+    def recheckpoint(self, *, sample: ClockCheckpoint) -> "BudgetEnvelope":
+        observed = float(sample.observed_at)
+        elapsed = float(sample.elapsed_at)
+        if (
+            sample.domain_id == self.checkpoint.domain_id
+            and elapsed >= float(self.checkpoint.elapsed_at)
+        ):
+            delta = elapsed - float(self.checkpoint.elapsed_at)
+            observed = max(observed, float(self.checkpoint.observed_at) + delta)
+        return BudgetEnvelope(
+            self.constraints,
+            ClockCheckpoint(observed, elapsed, sample.domain_id, sample.clock_source),
+        )
+
+    def view(self, *, sample: ClockCheckpoint) -> Any:
+        eff_work: float | None = None
+        for constraint in self.constraints:
+            candidate = float(constraint.deadline_at) - float(constraint.reserve_seconds)
+            eff_work = candidate if eff_work is None else min(eff_work, candidate)
+        return type(
+            "_BudgetView",
+            (),
+            {
+                "clock_status": "trusted",
+                "observed_at": float(sample.observed_at),
+                "effective_work_deadline_at": eff_work,
+                "unknown_reason": None,
+            },
+        )()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "constraints": [c.to_dict() for c in self.constraints],
+            "checkpoint": self.checkpoint.to_dict(),
+        }
 
 
 _RECEIPT_ALLOWANCE_SECONDS = 60.0
@@ -144,6 +238,12 @@ def current_sdk_context() -> Any | None:
     """Return the active public handler context, independently of budget phases."""
 
     return _current_sdk_context.get()
+
+
+def current_sdk_children() -> Any | None:
+    """Return `context.children` when executing inside a child-capable SDK handler."""
+    ctx = _current_sdk_context.get()
+    return None if ctx is None else getattr(ctx, "children", None)
 
 
 @contextmanager
@@ -420,7 +520,8 @@ def receipt_phase(command: Any):
 
 
 __all__ = [
-    "DeadlineBudget", "SettlementBudget", "current_deadline_budget", "current_sdk_context",
+    "BudgetClockUnknownError", "BudgetEnvelope", "ClockCheckpoint", "DeadlineConstraint", "sample_clock",
+    "DeadlineBudget", "SettlementBudget", "current_deadline_budget", "current_sdk_context", "current_sdk_children",
     "current_settlement_budget", "deadline_budget", "execution_budget",
     "publication_phase", "receipt_phase", "remaining_timeout", "require_remaining_time",
     "reserve_settlement", "settlement_phase", "SDK_LEASE_SECONDS",

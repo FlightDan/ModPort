@@ -187,27 +187,18 @@ class DesktopApplication:
         self.github = GitHubContributor(self.state.root)
 
     def environment(self):
-        from .sdk_compat import sdk_release
+        from .sdk_compat import SDK_VERSION, sdk_release
         checks = [{'id': 'python', 'label': 'Python 3.10+', 'ready': sys.version_info >= (3, 10), 'detail': sys.version.split()[0]}]
         try:
             checks.append({'id': 'sdk', 'label': 'Dispatcher SDK', 'ready': True, 'detail': sdk_release()})
         except (ValueError, RuntimeError) as error:
             checks.append({'id': 'sdk', 'label': 'Dispatcher SDK', 'ready': False, 'detail': str(error)})
-        for binary, label, guidance in [('git', 'Git', t('安装 Git 并加入 PATH；仓库识别只读取代码声明。')), ('opencode', 'OpenCode', t('需要 OpenCode 1.18.32，并在本机配置模型提供方凭据。')), ('java', 'Java', t('安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。'))]:
-            found = (os.environ.get('MODPORT_OPENCODE_BIN') or os.environ.get('OPENCODE_BIN') or shutil.which(binary)) if binary == 'opencode' else shutil.which(binary)
+        for binary, label, guidance in [('git', 'Git', t('安装 Git 并加入 PATH；仓库识别只读取代码声明。')), ('java', 'Java', t('安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。'))]:
+            found = shutil.which(binary)
             valid = bool(found)
             detail = found or guidance
-            if binary == 'opencode' and found:
-                from .opencode_runtime import EXPECTED_OPENCODE_VERSION
-                from .platform_runtime import capture_process
-                try:
-                    observed = capture_process([found, '--version'], cwd=self.state.root, timeout=5, max_output_bytes=2048)
-                    version = observed.stdout.decode('utf-8', errors='replace').strip()
-                    valid = observed.returncode == 0 and not observed.timed_out and version == EXPECTED_OPENCODE_VERSION
-                    detail = t('{path} · {version} · 需要 {required}', path=found, version=version or t('版本未知'), required=EXPECTED_OPENCODE_VERSION)
-                except (OSError, ValueError) as error:
-                    valid, detail = False, str(error)
             checks.append({'id': binary, 'label': label, 'ready': valid, 'detail': detail})
+        checks.append({'id': 'agent_runtime', 'label': t('内嵌 Agent 运行时'), 'ready': any(c['id'] == 'sdk' and c['ready'] for c in checks), 'detail': f'BashHarnessAdapter (dispatcher-sdk {SDK_VERSION})'})
         if platform.system() == 'Linux':
             sandbox = shutil.which('bwrap')
             checks.append({'id': 'sandbox', 'label': t('项目代码隔离执行'), 'ready': bool(sandbox), 'detail': sandbox or t('需要 bubblewrap；项目代码只能在无凭据沙箱中执行。')})
@@ -297,32 +288,28 @@ class DesktopApplication:
             instance_id = 'desktop-' + uuid.uuid4().hex
             root = self.state.run_dir(instance_id)
             source_details = None
-            if local is not None:
-                # Reserve originals before preparation so two desktop windows
-                # cannot submit writers for overlapping direct workspaces.
-                if workspace_mode == 'direct':
-                    self.state.reserve_workspace(instance_id, local['path'])
-                try:
+            try:
+                if local is not None:
+                    # Reserve originals before preparation so two desktop windows
+                    # cannot submit writers for overlapping direct workspaces.
+                    if workspace_mode == 'direct':
+                        self.state.reserve_workspace(instance_id, local['path'])
                     source_details = prepare_local_workspace(local['path'], application_root=self.state.root,
                         snapshot_id=instance_id, mode=workspace_mode, branch=branch)
                     self.state.reserve_workspace(instance_id, source_details['workspace']['path'])
-                except BaseException:
-                    self.state.release_workspace(instance_id)
-                    raise
-                request = replace(request, source_repository=source_details['source_repository'],
-                                  source_revision=source_details['source_revision'],
-                                  source_snapshot=source_details['source_snapshot'],
-                                  local_workspace=source_details['workspace'])
-                request.validate()
-                notices = [identity_notice, f"本地源码快照包含 {source_details['file_count']} 个文件，已排除 {source_details['excluded_count']} 项。", *source_details['warnings']]
-                identity_notice = '\n'.join(note for note in notices if note)
-            operations = self.operations or MigrationOperations()
-            try:
+                    request = replace(request, source_repository=source_details['source_repository'],
+                                      source_revision=source_details['source_revision'],
+                                      source_snapshot=source_details['source_snapshot'],
+                                      local_workspace=source_details['workspace'])
+                    request.validate()
+                    notices = [identity_notice, f"本地源码快照包含 {source_details['file_count']} 个文件，已排除 {source_details['excluded_count']} 项。", *source_details['warnings']]
+                    identity_notice = '\n'.join(note for note in notices if note)
+                operations = self.operations or MigrationOperations()
                 run = operations.submit(request, run_dir=root, run_id=instance_id, model_policy=selected)
+                self.state.register(instance_id, name.strip(), source_identity_notice=identity_notice, source_details=source_details)
             except BaseException:
                 self.state.release_workspace(instance_id)
                 raise
-            self.state.register(instance_id, name.strip(), source_identity_notice=identity_notice, source_details=source_details)
             header = read_json(root / 'run.json')
             publish_snapshot_safely(header, run.snapshot, force=True)
             try:
@@ -444,12 +431,20 @@ class DesktopApplication:
         if method == 'POST' and action == 'cancel' and set(body) == {'confirmed'} and body['confirmed'] is True:
             from .operations import MigrationOperations
             operations = self.operations or MigrationOperations()
-            root = self.state.run_dir(instance_id)
-            header = read_json(root / 'run.json')
-            self.supervisor.suppress_watchdog(instance_id, reason='user_cancelled')
-            run = operations.cancel(root, header['run_id'])
-            publish_snapshot_safely(header, run.snapshot, force=True)
-            return localize_run_display(self.state.status(instance_id))
+            with self._creation:
+                root = self.state.run_dir(instance_id)
+                header = read_json(root / 'run.json')
+                run = operations.cancel(root, header['run_id'])
+                snap_state = (run.snapshot or {}).get('state') if isinstance(run.snapshot, dict) else None
+                if snap_state != 'succeeded':
+                    self.supervisor.suppress_watchdog(instance_id, reason='user_cancelled')
+                    if callable(getattr(self.supervisor, 'stop_driver', None)):
+                        try:
+                            self.supervisor.stop_driver(instance_id)
+                        except Exception:
+                            pass
+                publish_snapshot_safely(header, run.snapshot, force=True)
+                return localize_run_display(self.state.status(instance_id))
         raise ValueError(t('Unsupported lifecycle request'))
 
 
@@ -461,11 +456,11 @@ class DesktopServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
+            super().server_close()
+        finally:
             github = getattr(self.application, 'github', None)
             if github is not None:
                 github.close()
-        finally:
-            super().server_close()
 
     def __init__(self, address, application, token):
         if address[0] != '127.0.0.1' or not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{64}', token):

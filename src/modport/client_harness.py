@@ -6,6 +6,7 @@ require a version-specific Java adapter; diagnostics never constitute evidence.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import io
 import json
 import re
 from pathlib import PurePosixPath
@@ -57,7 +58,7 @@ def validate_client_state(record: Mapping[str, Any], *, execution_id: str | None
     for key in ("world_present", "player_present"):
         if type(record.get(key)) is not bool:
             raise ValueError(f"invalid client diagnostic {key}")
-    if record["stage"] in {"world_ready", "characterization", "resource_reload"} and not (record["world_present"] and record["player_present"]):
+    if record["stage"] in {"world_ready", "characterization"} and not (record["world_present"] and record["player_present"]):
         raise ValueError("world milestone without world and player")
     return dict(record)
 
@@ -80,12 +81,121 @@ def parse_client_states(log_text: str, *, execution_id: str | None = None) -> li
     return states
 
 
-def preflight_command(script_path: str, *, game_directory: str = ".modport/run-client") -> tuple[str, ...]:
+def collect_client_diagnostics(log_text: str, *, execution_id: str | None,
+                               raw_log_refs: Sequence[Any] = ()) -> dict[str, Any]:
+    """Collect bounded, untrusted lifecycle observations from outer stdout.
+
+    Only horizontal Gradle indentation is accepted. Do not concatenate XML
+    system-out or other copies of this stream: duplicates are ordering errors.
+    Invalid lines do not discard valid partial observations or raise business
+    failures. Full original output remains in the caller's raw log references;
+    retained records are unchanged, with explicit counts for omitted summaries.
+    A startup reset before ``finished`` starts a provisional diagnostic segment,
+    with the previous segment explicitly incomplete. This cannot distinguish a
+    new process from replayed output and never authenticates invocation identity.
+    Neither a finished stage nor this report establishes target acceptance.
+    """
+    record_limit, error_limit, invocation_limit, line_limit = 256, 64, 64, 16384
+    records: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    invocations: list[dict[str, Any]] = []
+    marker_count = record_count = error_count = invocation_count = 0
+    prior: dict[str, Any] | None = None
+    current: dict[str, Any] | None = None
+    last_error: dict[str, Any] | None = None
+    for line_number, raw_line in enumerate(io.StringIO(log_text), 1):
+        line = raw_line.rstrip("\r\n").lstrip(" \t")
+        if not line.startswith(STATE_PREFIX):
+            continue
+        marker_count += 1
+        try:
+            if len(line) > line_limit:
+                raise ValueError("client diagnostic line exceeds summary limit")
+            record = validate_client_state(json.loads(line[len(STATE_PREFIX):]),
+                                           execution_id=execution_id)
+            startup_reset = (prior is not None
+                and record["execution_id"] == prior["execution_id"]
+                and record["sequence"] == 0 and record["stage"] == "startup")
+            new_invocation = prior is None or (startup_reset and prior["stage"] == "finished")
+            provisional_boundary = (startup_reset
+                and prior["stage"] != "finished" and record != prior)
+            if provisional_boundary:
+                # A crashed client cannot emit finished. Keeping its prior
+                # sequence here would reject the next client's early records,
+                # then silently merge its tail once its counters catch up.
+                # Preserve the uncertainty instead of inferring process exit.
+                assert current is not None
+                current.update(completion_status="unobserved",
+                               interrupted_by_startup=True)
+                error_count += 1
+                if len(errors) < error_limit:
+                    errors.append({"line_number": line_number,
+                        "error": "client startup reset before finished; invocation boundary unverified",
+                        "raw_line": line[:2048], "raw_line_truncated": len(line) > 2048})
+                new_invocation = True
+            if prior is not None and not new_invocation:
+                # Share the strict stream parser's execution, sequence and
+                # elapsed-time invariants without throwing away earlier lines.
+                parse_client_states("\n".join(STATE_PREFIX + json.dumps(value)
+                                              for value in (prior, record)),
+                                    execution_id=execution_id)
+                if record["stage"] == prior["stage"] and record["stage_elapsed_ms"] < prior["stage_elapsed_ms"]:
+                    raise ValueError("reordered client stage elapsed time")
+                if prior["stage"] == "finished":
+                    raise ValueError("client observation after finished invocation")
+            if new_invocation:
+                invocation_count += 1
+                current = {"invocation": invocation_count, "first_line": line_number,
+                           "record_count": 0,
+                           "boundary_status": "provisional" if provisional_boundary else "observed",
+                           "identity_authenticated": False}
+                if len(invocations) < invocation_limit:
+                    invocations.append(current)
+            assert current is not None
+            current.update(last_line=line_number, last_stage=record["stage"],
+                           terminal=record["stage"] == "finished" or bool(record["error_code"]),
+                           completion_status="finished_observed" if record["stage"] == "finished" else "unobserved",
+                           error_code=record["error_code"] or current.get("error_code", ""))
+            current["record_count"] += 1
+            record_count += 1
+            if len(records) < record_limit:
+                records.append(record)
+            if record["error_code"]:
+                last_error = record
+            prior = record
+        except (ValueError, TypeError, RecursionError) as exc:
+            error_count += 1
+            if len(errors) < error_limit:
+                errors.append({"line_number": line_number, "error": str(exc)[:1000],
+                               "raw_line": line[:2048], "raw_line_truncated": len(line) > 2048})
+    if last_error is not None:
+        status = "error"
+    elif error_count:
+        status = "partial" if record_count else "invalid"
+    elif prior is None:
+        status = "absent"
+    else:
+        status = "finished" if prior["stage"] == "finished" else "partial"
+    return {"schema_version": 1, "kind": "client_lifecycle_diagnostic",
+            "execution_id": execution_id, "acceptance_evidence": False,
+            "status": status, "records": records, "errors": errors,
+            "invocations": invocations, "last_record": prior, "last_error": last_error,
+            "terminal": prior is not None and (prior["stage"] == "finished" or bool(prior["error_code"])),
+            "marker_count": marker_count, "record_count": record_count,
+            "error_count": error_count, "invocation_count": invocation_count,
+            "records_truncated": record_count > len(records),
+            "errors_truncated": error_count > len(errors),
+            "invocations_truncated": invocation_count > len(invocations),
+            "raw_log_refs": list(raw_log_refs)}
+
+
+def preflight_command(script_path: str, *, game_directory: str | None = None) -> tuple[str, ...]:
     """Return argv for the sandbox executor (no shell, no host-side execution)."""
     path = PurePosixPath(script_path)
     if path.is_absolute() or ".." in path.parts or not path.parts:
         raise ValueError("preflight script must be sandbox-relative")
-    return ("python3", "./" + str(path), "--game-directory=" + game_directory)
+    command = ("python3", "./" + str(path))
+    return command if game_directory is None else (*command, "--game-directory=" + game_directory)
 
 
 _PREFLIGHT = r'''"""Run only via the host credential-free sandbox executor."""
@@ -109,7 +219,8 @@ def probe(argv):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--game-directory", required=True)
+    parser.add_argument("--game-directory", default=str(Path(os.environ['MODPORT_TARGET_RUNTIME_DIR']) / 'games' / 'client')
+                        if 'MODPORT_TARGET_RUNTIME_DIR' in os.environ else '.modport/run-client')
     args = parser.parse_args()
     directory = Path(args.game_directory)
     report = {"schema_version": 1, "kind": "client_environment_diagnostic",
@@ -249,7 +360,9 @@ _PROTOCOL = '''# Client harness diagnostic support (revision 1)
 Run launch.py only through the host credential-free sandbox:
 python3 /modport-support/launch.py --timeout 900 -- <Gradle argv...>
 Optional --display-timeout defaults to 10 seconds; --game-directory defaults to
-.modport/run-client. The wrapper preserves an existing DISPLAY. Otherwise it starts
+MODPORT_TARGET_RUNTIME_DIR/games/client when the host supplies that variable, otherwise
+.modport/run-client. An explicit --game-directory remains respected.
+The wrapper preserves an existing DISPLAY. Otherwise it starts
 its own Xvfb with -displayfd and -nolisten tcp, creates a private XDG runtime dir,
 and runs preflight.py in that same environment before launching the workload.
 It cleans only child process groups that it creates. Workload exit codes propagate;
@@ -284,7 +397,8 @@ API and already-onboarded TitleScreen path without writing options directly.
 Compile and verify against locked versions before use; other versions require a
 separate typed adapter. This is not a generic Python screen automation mechanism.
 Do not call the startup fragment after initiating world creation. The remaining
-harness must create a nonce-specific isolated world, wait for actual level AND
+harness must open the preserved host-provided world by default, creating it only
+on first use or an explicit reset request. Wait for actual level AND
 player, emit world_ready, run assertions with incrementally flushed evidence, and
 observe resource_reload completion. Record failed futures as resource_reload_failed.
 Unknown screens are terminal diagnostics; never close them automatically.
@@ -295,7 +409,15 @@ elapsed_ms and stage_elapsed_ms (nonnegative integers), stage, screen, overlay,
 world_present and player_present (booleans), last_test, error_code, detail (strings).
 Stages: startup, resource_loading, onboarding, title, world_creation, world_ready,
 characterization, resource_reload, finished. Optional onboarding may be skipped.
+world_ready and characterization require both a level and a player. A resource
+reload may run at the title screen without either; report the actual world/player
+state. A title-screen reload is startup diagnostics and does not verify gameplay.
 The host validates identity/order; the messages remain untrusted diagnostic data.
+Forward every original marker line to the outer process stdout, including from
+Gradle Test children (enable standard-stream forwarding). A private sidecar or
+only the final record cannot supply the host lifecycle history. The host reads
+the canonical captured process log on success, failure and timeout; missing or
+invalid lifecycle observations remain diagnostics and cannot gate gameplay.
 They cannot close obligations, authenticate tests, or substitute for runtime witness
 records. Flush actual evidence after EACH passed test under the CURRENT nonce,
 then call completedTest. Preserve successful partial evidence on failure but do
@@ -394,7 +516,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--display-timeout", type=float, default=10)
     parser.add_argument("--timeout", type=float, default=900)
-    parser.add_argument("--game-directory", default=".modport/run-client")
+    parser.add_argument("--game-directory", default=str(Path(os.environ['MODPORT_TARGET_RUNTIME_DIR']) / 'games' / 'client')
+                        if 'MODPORT_TARGET_RUNTIME_DIR' in os.environ else '.modport/run-client')
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -404,6 +527,14 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     deadline = time.monotonic() + args.timeout
     environment = dict(os.environ)
+    # Older authored session scripts invoke the client launcher with gradlew
+    # directly. Route that real consumer through the current host cache grant.
+    # The selected wrapper and test arguments remain the authored workload.
+    if environment.get('MODPORT_GRADLE_BUILD_CACHE') and environment.get('MODPORT_GRADLE_LAUNCHER'):
+        wrapper_at = 1 if command[:1] in (['bash'], ['sh']) else 0
+        if len(command) > wrapper_at and Path(command[wrapper_at]).name in ('gradlew', 'gradlew.bat'):
+            command = [environment['MODPORT_GRADLE_PYTHON'], environment['MODPORT_GRADLE_LAUNCHER'],
+                       '--', *command[wrapper_at:]]
     with tempfile.TemporaryDirectory(prefix="modport-xdg-") as runtime:
         os.chmod(runtime, 0o700)
         environment["XDG_RUNTIME_DIR"] = runtime
@@ -506,16 +637,18 @@ def parse_environment_report(log_text: str, execution_id: str | None = None) -> 
     return result
 
 
-def client_harness_support_files(*, workflow_version: int = 0) -> dict[str, str]:
+def client_harness_support_files(*, workflow_version: int = 0,
+                                 target_minecraft: str | None = None) -> dict[str, str]:
     """Relative paths and trusted text for host staging or an agent support bundle."""
+    del workflow_version
     files = {
         "preflight.py": _PREFLIGHT,
         "launch.py": _LAUNCH,
         "modport/harness/ClientDiagnostics.java": _JAVA,
-        "modport/harness/Minecraft1201Startup.java": _ADAPTER,
         "PROTOCOL.md": _PROTOCOL,
     }
-    if workflow_version >= 34:
-        from .target_session import target_session_support_files
-        files.update(target_session_support_files())
+    if target_minecraft == "1.20.1":
+        files["modport/harness/Minecraft1201Startup.java"] = _ADAPTER
+    from .target_session import target_session_support_files
+    files.update(target_session_support_files())
     return files

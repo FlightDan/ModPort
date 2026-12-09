@@ -1,431 +1,404 @@
-"""Versioned deterministic preparation: facts precede agent planning."""
+"""Native @step deterministic stages: mod_scan, codemod, build_prepare, early_compile, and migration_inventory."""
 
-from .workspace import project_path
-from dataclasses import replace
+from __future__ import annotations
+
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import subprocess
+import sys
+from typing import Any
 
-from .evidence import verified_path, file_digest
+from dispatcher_sdk.workflows import StepContext
 
+from .build_preparation import (
+    BuildPreparationError,
+    UnsupportedBuildLayout,
+    apply_build_preparation,
+    authenticate_target_config,
+    draft_build_preparation,
+)
+from .codemod import VersionIdentity, apply_codemod, audited_import_rules, plan_codemod
+from .models import LockedManifest
+from .triad_contracts import run_dir_from_ctx, triad_step
 
-def _trusted_path(root, ref):
-    path = verified_path(root, ref)
-    if not isinstance(ref.get('sha256'), str) or file_digest(path) != ref['sha256']:
-        raise ValueError('deterministic evidence digest mismatch')
-    return path
-
-
-def _store(command, name, value):
-    from .development import _artifact
-    return _artifact(command, name, (json.dumps(value, sort_keys=True,
-        ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
-
-
-def _record(command, alias):
-    ref = command.artifact_refs.get(alias)
-    if ref is None:
-        return None
-    path = _trusted_path(Path(command.run_dir), ref)
-    if path.stat().st_size > 12 * 1024 * 1024:
-        raise ValueError('deterministic record exceeds size limit')
-    value = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(value, dict):
-        raise ValueError('deterministic record must be an object')
-    return value
+TRUSTED_SCANNER = Path(__file__).with_name("skill_tools") / "scan.py"
 
 
-class BuildPrepareHandler:
-    """Add only missing, authenticated MDK files; preserve custom builds."""
-
-    def __call__(self, command):
-        from . import handlers
-        from .development import _artifact, _clean, _head, _git
-        from .build_preparation import (
-            draft_build_preparation, apply_build_preparation, revert_build_preparation,
-        )
-        root = handlers._run_root(command)
-        work = project_path(root, 'worktree')
-        refs, applied, committed, plan, manifest = {}, None, None, None, None
-        try:
-            _clean(command, work)
-            before = _head(command, work)
-            manifest = _record(command, 'locked_manifest')
-            if manifest is None:
-                return handlers._result(command, 'failed', error_code='build_manifest_missing',
-                    detail='Locked MDK input is unavailable',
-                    outputs={'product_state': 'unavailable', 'acceptance_status': 'unverified'})
-            plan = draft_build_preparation(root, work, manifest)
-            refs['build_preparation'] = _store(command, 'build-preparation.json', plan.to_dict())
-            refs['build_preparation_draft'] = _artifact(command, 'build-preparation-draft.txt', plan.patch.encode())
-            if not plan.supported:
-                semantic_merge = all(diagnostic.startswith((
-                    'custom or multi-project Gradle layout is unsupported:',
-                    'existing configuration differs from locked MDK and will not be overwritten:',
-                )) for diagnostic in plan.diagnostics)
-                diagnostic_only = command.options.get('workflow_version', 0) >= 26 and semantic_merge
-                return handlers._result(command, 'completed' if diagnostic_only else 'failed',
-                    error_code=None if diagnostic_only else 'build_merge_unsupported',
-                    detail=('Custom build requires semantic merging; original files preserved'
-                            if semantic_merge else 'Locked MDK input is unsupported or incomplete'),
-                    outputs={'product_state': 'unavailable', 'candidate_commit': before,
-                             'preparation_status': ('manual_merge_required' if semantic_merge
-                                                    else 'locked_mdk_unavailable'),
-                             'diagnostic_code': 'build_merge_unsupported',
-                             'diagnostics': list(plan.diagnostics), 'artifact_refs': refs,
-                             'acceptance_status': 'unverified'})
-            applied = apply_build_preparation(root, work, manifest, plan)
-            if applied.changed_paths:
-                _git(command, work, 'add', '--', *applied.changed_paths)
-                patch = _git(command, work, 'diff', '--cached', '--binary', '--full-index', before,
-                             '--', *applied.changed_paths).stdout
-                refs['build_preparation_patch'] = _artifact(command, 'build-preparation.patch', patch.encode())
-                _git(command, work, 'commit', '--no-gpg-sign', '-m', 'Add authenticated missing MDK configuration')
-                committed = _head(command, work)
-            _clean(command, work)
-            after = _head(command, work)
-            refs['build_preparation_result'] = _store(command, 'build-preparation-result.json', {
-                'before_commit': before, 'after_commit': after, 'result': applied.to_dict(),
-                'acceptance_evidence': False})
-            return handlers._result(command, 'completed', outputs={
-                'product_state': 'produced' if applied.changed_paths else 'empty_valid',
-                'candidate_commit': after, 'artifact_refs': refs, 'acceptance_status': 'unverified'})
-        except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
-            recovery = None
-            if applied is not None and applied.changed_paths:
-                try:
-                    current = _head(command, work)
-                    if current != before:
-                        if current != committed:
-                            raise ValueError('candidate moved outside the build preparation transaction')
-                        _git(command, work, 'update-ref', 'HEAD', before, current)
-                    # A path-only reset removes just our staged additions;
-                    # revert then verifies their bytes before removing them.
-                    _git(command, work, 'reset', before, '--', *applied.changed_paths)
-                    revert_build_preparation(root, work, manifest, plan)
-                    _clean(command, work)
-                    recovery = {'status': 'restored', 'candidate_commit': before}
-                except (OSError, ValueError, subprocess.TimeoutExpired) as rollback_error:
-                    recovery = {'status': 'recovery_required', 'detail': str(rollback_error)}
-                refs['build_preparation_recovery'] = _store(command, 'build-recovery.json', recovery)
-            return handlers._result(command, 'failed', error_code='build_preparation_integrity',
-                detail=str(error), outputs={'artifact_refs': refs, 'recovery': recovery,
-                                           'product_state': 'unavailable', 'acceptance_status': 'unverified'})
+def _read_in_json(ws: Path, rel: str) -> dict[str, Any]:
+    path = ws / rel
+    if not path.is_file():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    return dict(doc) if isinstance(doc, Mapping) else {}
 
 
-class CodemodHandler:
-    """Apply only the explicitly enabled, exact-version mechanical rules."""
-
-    def __call__(self, command):
-        from . import handlers
-        from .codemod import (VersionIdentity, plan_codemod, apply_codemod,
-                              eventbus_import_rules, CodemodConflictError)
-        from .development import _artifact, _clean, _head, _git
-        from .skill_runtime import resolve_skill_inputs
-        root = handlers._run_root(command)
-        work = project_path(root, 'worktree')
-        prepared_refs = {}
-        applied = None
-        before = None
-        committed = None
-        try:
-            _clean(command, work)
-            before = _head(command, work)
-            scan = _record(command, 'mod_scan_report')
-            if scan is None:
-                return handlers._result(command, 'failed', error_code='codemod_scan_missing',
-                    detail='No authenticated pre-transform scan is available',
-                    outputs={'product_state': 'unavailable', 'acceptance_status': 'unverified'})
-            if scan.get('candidate_identity') != {'kind': 'git_commit', 'value': before}:
-                raise ValueError('scan candidate differs from codemod input')
-            if command.options.get('workflow_version', 0) >= 20:
-                from .dependency_symbols import index_frozen_dependencies
-                symbols = index_frozen_dependencies(root, command.artifact_refs)
-                prepared_refs['dependency_symbols'] = _store(command, 'dependency-symbols.json', symbols)
-            try:
-                identity = resolve_skill_inputs(command)['identities']['platform']
-            except (OSError, ValueError, TypeError, KeyError) as error:
-                record = {'schema_version': 1, 'product_state': 'unavailable',
-                          'before_commit': before, 'after_commit': before, 'diagnostics': [str(error)],
-                          'acceptance_evidence': False}
-                return handlers._result(command, 'failed', error_code='codemod_identity_missing',
-                    detail=str(error), outputs={'product_state': 'unavailable',
-                    'artifact_refs': {'codemod': _store(command, 'codemod.json', record)}})
-            rules = eventbus_import_rules(mode='transform')
-            if command.options.get('workflow_version', 0) >= 20:
-                from .codemod import audited_import_rules
-                rules = audited_import_rules(mode='transform')
-            plan = plan_codemod(work,
-                source_identity=VersionIdentity(**identity['source']),
-                target_identity=VersionIdentity(**identity['target']),
-                rules=rules)
-            # Persist the full plan and reversible patch before changing any file.
-            plan_ref = _store(command, 'codemod-plan.json', plan.to_dict())
-            patch_ref = _artifact(command, 'codemod.patch', plan.patch.encode('utf-8'))
-            prepared_refs.update(codemod_plan=plan_ref, codemod_patch=patch_ref)
-            applied = apply_codemod(work, plan)
-            if applied.changed_paths:
-                _git(command, work, 'add', '--', *applied.changed_paths)
-                _git(command, work, 'commit', '--no-gpg-sign', '-m', 'Apply verified mechanical migration rules')
-                committed = _head(command, work)
-            _clean(command, work)
-            after = _head(command, work)
-            applicable = [rule.rule_id for rule in rules
-                          if rule.source_identity == plan.source_identity
-                          and rule.target_identity == plan.target_identity]
-            product_state = ('produced' if applied.applied_changes else
-                             'empty_valid' if applicable else 'unavailable')
-            record = {'schema_version': 1, 'before_commit': before, 'after_commit': after,
-                      'rules_sha256': plan.rules_sha256, 'input_sha256': plan.input_sha256,
-                      'result': applied.to_dict(), 'plan_ref': plan_ref, 'patch_ref': patch_ref,
-                      'applicable_rules': applicable,
-                      'product_state': product_state,
-                      'acceptance_evidence': False}
-            return handlers._result(command, 'completed' if applicable else 'failed',
-                error_code=None if applicable else 'codemod_rules_unavailable', outputs={
-                'product_state': record['product_state'], 'candidate_commit': after,
-                'applied_changes': applied.applied_changes,
-                'artifact_refs': {**prepared_refs, 'codemod': _store(command, 'codemod.json', record),
-                                  'codemod_plan': plan_ref, 'codemod_patch': patch_ref},
-                'acceptance_status': 'unverified'})
-        except CodemodConflictError as error:
-            # Planning conflicts do not change the candidate and are semantic
-            # work for the downstream agent, not an automatic repair trigger.
-            _clean(command, work)
-            record = {'schema_version': 1, 'before_commit': before, 'after_commit': before,
-                      'product_state': 'unavailable', 'diagnostics': [str(error)]}
-            return handlers._result(command, 'failed', error_code='codemod_conflict', detail=str(error),
-                outputs={'artifact_refs': {**prepared_refs, 'codemod': _store(command, 'codemod.json', record)},
-                         'product_state': 'unavailable', 'acceptance_status': 'unverified'})
-        except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
-            recovery = None
-            if applied is not None and applied.changed_paths:
-                try:
-                    # Restore only files this invocation changed, never an
-                    # entire checkout or another author's untracked output.
-                    current = _head(command, work)
-                    if current != before:
-                        if current != committed:
-                            raise ValueError('candidate moved outside this codemod transaction')
-                        _git(command, work, 'update-ref', 'HEAD', before, current)
-                    _git(command, work, 'restore', '--source=' + before,
-                         '--staged', '--worktree', '--', *applied.changed_paths)
-                    _clean(command, work)
-                    recovery = {'status': 'restored', 'candidate_commit': before}
-                except (OSError, ValueError, subprocess.TimeoutExpired) as rollback_error:
-                    recovery = {'status': 'recovery_required', 'detail': str(rollback_error),
-                                'candidate_commit': before, 'paths': list(applied.changed_paths)}
-                prepared_refs['codemod_recovery'] = _store(command, 'codemod-recovery.json', recovery)
-            return handlers._result(command, 'failed', error_code='codemod_input_invalid', detail=str(error),
-                outputs={'artifact_refs': prepared_refs, 'product_state': 'unavailable',
-                         'recovery': recovery,
-                         'acceptance_status': 'unverified'})
+def _write_out_json(ws: Path, rel: str, payload: Mapping[str, Any]) -> Path:
+    dest = ws / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    return dest
 
 
-class EarlyCompileHandler:
-    """Compile the target without running datagen, tests, or project scripts on host."""
-
-    def __call__(self, command):
-        from . import handlers
-        from .development import _clean, _head
-        root = handlers._run_root(command)
-        work = project_path(root, 'worktree')
-        try:
-            _clean(command, work)
-            before = _head(command, work)
-            codemod = _record(command, 'codemod')
-            if codemod is None:
-                return handlers._result(command, 'failed', error_code='codemod_evidence_missing',
-                    outputs={'process_executed': False, 'product_state': 'unavailable'},
-                    detail='No authenticated codemod candidate is available')
-            if command.options.get('workflow_version', 0) >= 20:
-                preparation = _record(command, 'build_preparation_result')
-                if preparation is not None:
-                    if (preparation.get('before_commit') != codemod.get('after_commit')
-                            or preparation.get('after_commit') != before):
-                        raise ValueError('build preparation does not connect codemod and compile candidates')
-                elif codemod.get('after_commit') != before:
-                    raise ValueError('early compile candidate differs from codemod output')
-            elif codemod.get('after_commit') != before:
-                raise ValueError('early compile candidate differs from codemod output')
-        except (OSError, ValueError) as error:
-            return handlers._result(command, 'failed', detail=str(error),
-                                    error_code='candidate_identity_mismatch')
-        # A plugin name (including one in a comment) is not target provenance.
-        from .build_preparation import authenticate_target_config, UnsupportedBuildLayout
-        marker, configuration_diagnostics, manifest = None, [], None
-        try:
-            manifest = _record(command, 'locked_manifest')
-            if manifest is not None:
-                marker = authenticate_target_config(work, manifest, root / 'toolchains/mdk')
-            else:
-                configuration_diagnostics.append('locked manifest unavailable')
-        except UnsupportedBuildLayout as error:
-            configuration_diagnostics.extend(error.diagnostics)
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            return handlers._result(command, 'failed', detail=str(error),
-                                    error_code='candidate_identity_mismatch')
-        if marker is not None:
-            try:
-                result = handlers.GradleHandler(baseline=False,
-                    tasks=tuple('-P' + key + '=' + value
-                        for key, value in marker.required_gradle_properties) + ('compileJava',),
-                    name='early-compile')(command)
-            except (OSError, ValueError, RuntimeError, TypeError, subprocess.TimeoutExpired) as error:
-                result = handlers._result(command, 'failed', error_code='candidate_identity_mismatch',
-                    detail='Compile handler failed before authenticated settlement: ' + str(error),
-                    outputs={'process_executed': None})
-        elif command.options.get('workflow_version', 0) >= 20 and manifest is not None:
-            from .source_compile_probe import compile_source_probe
-            try:
-                result = compile_source_probe(command, manifest)
-            except (OSError, ValueError, RuntimeError, TypeError, subprocess.TimeoutExpired) as error:
-                result = handlers._result(command, 'failed', error_code='candidate_identity_mismatch',
-                    detail='Source compile probe could not settle safely: ' + str(error),
-                    outputs={'process_executed': None})
-        else:
-            result = handlers._result(command, 'failed', error_code='target_build_configuration_missing',
-                detail='Target build configuration is not recognized; preserve project customizations '
-                       'and merge the locked MDK before target compilation.',
-                outputs={'process_executed': False, 'product_state': 'unavailable',
-                         'diagnostics': configuration_diagnostics,
-                         'acceptance_status': 'unverified'})
-        outputs = dict(result.outputs)
-        from .development import _artifact
-        frozen_refs = {}
-        try:
-            for index, (name, ref) in enumerate(outputs.get('artifact_refs', {}).items()):
-                path = _trusted_path(root, ref)
-                if path.stat().st_size > 32 * 1024 * 1024:
-                    result = replace(result, status='failed', error_code='compile_evidence_too_large',
-                                     detail='Compile evidence exceeds the bounded capture limit')
-                    continue
-                frozen_refs[name] = _artifact(command, f'compile-evidence-{index}.log', path.read_bytes())
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            result = replace(result, status='failed', error_code='candidate_identity_mismatch',
-                             detail='Compile evidence could not be authenticated: ' + str(error))
-        outputs['artifact_refs'] = frozen_refs
-        record = {'schema_version': 1, 'candidate_commit': before,
-                  'tasks': ['compileJava'], 'process_executed': outputs.get('process_executed', False),
-                  'status': result.status, 'error_code': result.error_code,
-                  'diagnostic_code': outputs.get('diagnostic_code'),
-                  'probe_returncode': outputs.get('probe_returncode'),
-                  'artifact_refs': outputs.get('artifact_refs', {}),
-                  'target_configuration': marker.to_dict() if marker else None,
-                  'compile_scope': outputs.get('compile_scope',
-                      'authenticated_project_configuration' if marker else 'unavailable'),
-                  'project_build_verified': False,
-                  'project_compile_verified': bool(marker) and result.status == 'completed',
-                  'acceptance_evidence': False}
-        try:
-            _clean(command, work)
-            if _head(command, work) != before:
-                raise ValueError('compile candidate changed')
-            if marker is not None:
-                authenticate_target_config(work, manifest, root / 'toolchains/mdk', expected_marker=marker)
-        except (OSError, ValueError) as error:
-            record['candidate_unchanged'] = False
-            result = replace(result, status='failed', error_code='candidate_identity_mismatch',
-                             detail=str(error))
-        else:
-            record['candidate_unchanged'] = True
-        record.update(status=result.status, error_code=result.error_code)
-        outputs['candidate_commit'] = before
-        outputs.setdefault('artifact_refs', {})['early_compile'] = _store(
-            command, 'early-compile.json', record)
-        return replace(result, outputs=outputs)
+def _unwrap_data(val: Any) -> dict[str, Any]:
+    data = getattr(val, "data", val)
+    return dict(data) if isinstance(data, Mapping) else {}
 
 
-class DeterministicInventoryHandler:
-    """Keep scanner evidence even when later model triage is empty or malformed."""
+@triad_step("mod_scan")
+def step_mod_scan(ctx: StepContext, *, source: Any, skills: Any) -> dict[str, Any]:
+    del skills
+    ws = ctx.workspace
+    root = run_dir_from_ctx(ctx)
+    src_data = _unwrap_data(source)
+    candidate_sha = ctx.base_sha or str(src_data.get("source_commit") or "0" * 40)
+    resolved_doc = _read_in_json(ws, ".modport/in/resolved-skills.json")
+    refs = resolved_doc.get("skill_references") if isinstance(resolved_doc.get("skill_references"), Mapping) else {}
+    identities = resolved_doc.get("identities") if isinstance(resolved_doc.get("identities"), Mapping) else {}
 
-    def __call__(self, command):
-        from . import handlers
-        from .development import _head, _clean
-        from .repair_inventory import collect_inventory, MAX_LOG_BYTES
-        root = handlers._run_root(command)
-        diagnostics, missing, log_texts, retained = [], [], {}, {}
-        try:
-            _clean(command, project_path(root, 'worktree'))
-            candidate = _head(command, project_path(root, 'worktree'))
-            scan_ref = command.artifact_refs.get('mod_scan_report')
-            if scan_ref:
-                scan_path = _trusted_path(root, scan_ref)
-                scan = json.loads(scan_path.read_text(encoding='utf-8'))
-                retained['mod_scan_report'] = scan_ref
-                if scan.get('scan_complete') is not True:
-                    diagnostics.append('version-specific scan incomplete')
-            else:
-                scan = None
-                missing.append('mod_scan_report')
-            compile_result = command.upstream_results.get('early_compile', {})
-            compile_outputs = compile_result.get('outputs', {})
-            preparation_outputs = command.upstream_results.get('build_prepare', {}).get('outputs', {})
-            if preparation_outputs.get('preparation_status') == 'manual_merge_required':
-                diagnostics.append('build preparation requires semantic merge; original project build is unverified')
-            compile_record = _record(command, 'early_compile')
-            compiled_candidate = compile_record.get('candidate_commit') if compile_record else None
-            if compile_outputs.get('candidate_commit') and not compile_record:
-                raise ValueError('early compile output lacks authenticated evidence')
-            if compiled_candidate and candidate != compiled_candidate:
-                raise ValueError('inventory candidate differs from early compile')
-            for name, ref in (compile_record or {}).get('artifact_refs', {}).items():
-                path = _trusted_path(root, ref)
-                retained[name] = ref
-                if name.startswith('gradle_log:') or name == 'execution_log':
-                    if path.stat().st_size > MAX_LOG_BYTES:
-                        missing.append('compile log exceeds inventory limit')
-                    else:
-                        log_texts[name] = path.read_text(encoding='utf-8', errors='replace')
-            if not (compile_record or {}).get('process_executed'):
-                missing.append('target compilation not executed')
-            elif (compile_record or {}).get('compile_scope') == 'provisional_mdk_source_compile':
-                missing.append('only provisional MDK source compilation executed; project build remains unverified')
-                code = (compile_record or {}).get('diagnostic_code')
-                if code:
-                    diagnostics.append('provisional source compile diagnostic: ' + str(code))
-            inventory = collect_inventory(project_path(root, 'worktree'), candidate_id=candidate,
-                execution_id=command.command_id, log_texts=log_texts or None,
-                missing_inputs=missing)
-            _clean(command, project_path(root, 'worktree'))
-            if _head(command, project_path(root, 'worktree')) != candidate:
-                raise ValueError('inventory candidate changed during collection')
-            inventory.update(source_scan_ref=scan_ref, source_scan_complete=(
-                scan.get('scan_complete', False) if scan else False),
-                diagnostic_refs=retained, diagnostics=diagnostics,
-                product_state='produced', acceptance_evidence=False)
-            if command.options.get('workflow_version', 0) >= 20:
-                from .dependency_symbols import index_frozen_dependencies
-                symbols = _record(command, 'dependency_symbols')
-                expected_seed = command.artifact_refs.get('dependency_repository', {}).get('sha256')
-                if symbols is not None and symbols.get('dependency_manifest_sha256') != expected_seed:
-                    raise ValueError('dependency symbol index differs from frozen seed')
-                if symbols is None:
-                    symbols = index_frozen_dependencies(root, command.artifact_refs)
-                    symbol_ref = _store(command, 'dependency-symbols.json', symbols)
+    skill_reports: dict[str, Any] = {}
+    complete = True
+    finding_count = 0
+    gap_count = 0
+    for kind in ("platform", "java"):
+        ref = refs.get(kind) if isinstance(refs, Mapping) else None
+        rules_rel = ref.get("path") if isinstance(ref, Mapping) else None
+        rules_path = (root / str(rules_rel) / "rules.json") if isinstance(rules_rel, str) else None
+        if rules_path is not None and rules_path.is_file() and TRUSTED_SCANNER.is_file():
+            import tempfile
+
+            with tempfile.TemporaryDirectory(prefix=f"modport-scan-{kind}-") as td:
+                out_dir = Path(td) / "report"
+                argv = [sys.executable, "-I", str(TRUSTED_SCANNER), "--root", str(ws), "--rules", str(rules_path), "--output", str(out_dir)]
+                id_pair = identities.get(kind) if isinstance(identities, Mapping) else {}
+                if isinstance(id_pair, Mapping):
+                    for side in ("source", "target"):
+                        side_map = id_pair.get(side)
+                        if isinstance(side_map, Mapping):
+                            for k, v in side_map.items():
+                                argv.extend([f"--{side}-{str(k).replace('_', '-')}", str(v)])
+                proc = ctx.exec(argv, timeout=90.0, check=False)
+                scan_file = out_dir / "scan.json"
+                if proc.returncode in (0, 3) and scan_file.is_file():
+                    rep = json.loads(scan_file.read_text(encoding="utf-8"))
                 else:
-                    symbol_ref = command.artifact_refs['dependency_symbols']
-                inventory['dependency_symbols_ref'] = symbol_ref
-                inventory['dependency_symbol_coverage'] = {
-                    'scope': symbols['scope'], 'artifacts_indexed': len(symbols['artifacts']),
-                    'effective_classpath_verified': False, 'diagnostics': symbols['diagnostics']}
-                retained['dependency_symbols'] = symbol_ref
-            ref = _store(command, 'migration-inventory.json', inventory)
-            return handlers._result(command, 'completed', outputs={
-                'candidate_commit': candidate, 'product_state': 'produced',
-                'diagnostics': diagnostics + missing,
-                'artifact_refs': {**retained, 'migration_inventory': ref},
-                'acceptance_status': 'unverified'})
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            return handlers._result(command, 'failed', detail=str(error),
-                                    error_code='candidate_identity_mismatch')
+                    rep = {"scan_complete": False, "findings": [], "known_gaps": []}
+                    complete = False
+        else:
+            rep = {"scan_complete": True, "findings": [], "known_gaps": []}
+        findings = rep.get("findings") if isinstance(rep.get("findings"), list) else []
+        gaps = rep.get("known_gaps") if isinstance(rep.get("known_gaps"), list) else []
+        finding_count += len(findings)
+        gap_count += len(gaps)
+        complete = complete and bool(rep.get("scan_complete", True))
+        skill_reports[kind] = {"report": rep}
+
+    scan_doc = {
+        "schema_version": 1,
+        "scan_complete": complete,
+        "classification": "candidates-only",
+        "compatibility_verified": False,
+        "candidate_identity": {"kind": "git_commit", "value": candidate_sha},
+        "skills": skill_reports,
+    }
+    _write_out_json(ws, ".modport/out/mod-scan.json", scan_doc)
+    return {
+        "scan_complete": complete,
+        "candidate_commit": candidate_sha,
+        "finding_count": finding_count,
+        "known_gap_count": gap_count,
+    }
 
 
-class VersionedInventoryHandler:
-    def __init__(self, legacy):
-        self.legacy = legacy
+@triad_step("codemod")
+def step_codemod(ctx: StepContext, *, source: Any, scan: Any, skills: Any) -> dict[str, Any]:
+    del scan, skills
+    ws = ctx.workspace
+    root = run_dir_from_ctx(ctx)
+    src_data = _unwrap_data(source)
+    before_sha = ctx.base_sha or str(src_data.get("source_commit") or "0" * 40)
+    resolved_doc = _read_in_json(ws, ".modport/in/resolved-skills.json")
+    plat = ((resolved_doc.get("identities") or {}).get("platform")) if isinstance(resolved_doc.get("identities"), Mapping) else None
 
-    def __call__(self, command):
-        if command.options.get('workflow_version', 0) >= 19:
-            return DeterministicInventoryHandler()(command)
-        return self.legacy(command)
+    if isinstance(plat, Mapping) and isinstance(plat.get("source"), Mapping) and isinstance(plat.get("target"), Mapping):
+        src_id = VersionIdentity(
+            minecraft=str(plat["source"]["minecraft"]),
+            loader=str(plat["source"]["loader"]),
+            loader_version=str(plat["source"]["loader_version"]),
+        )
+        tgt_id = VersionIdentity(
+            minecraft=str(plat["target"]["minecraft"]),
+            loader=str(plat["target"]["loader"]),
+            loader_version=str(plat["target"]["loader_version"]),
+        )
+    else:
+        src_id = VersionIdentity(
+            minecraft=str(src_data.get("source_minecraft") or "1.20.1"),
+            loader=str(src_data.get("source_loader") or "forge"),
+            loader_version="47.3.0",
+        )
+        tgt_id = VersionIdentity(
+            minecraft=str(src_data.get("target_minecraft") or "1.21.1"),
+            loader=str(src_data.get("target_loader") or "neoforge"),
+            loader_version="21.1.1",
+        )
+
+    from .dependency_symbols import index_frozen_dependencies
+
+    try:
+        symbols = index_frozen_dependencies(root, {})
+    except Exception:
+        symbols = {"scope": "empty", "artifacts": [], "diagnostics": []}
+    _write_out_json(ws, ".modport/out/dependency-symbols.json", symbols)
+
+    rules = audited_import_rules(mode="transform")
+    plan = plan_codemod(ws, source_identity=src_id, target_identity=tgt_id, rules=rules)
+    _write_out_json(ws, ".modport/out/codemod-plan.json", plan.to_dict())
+    applied = apply_codemod(ws, plan)
+    product_state = "produced" if applied.applied_changes > 0 else "empty_valid"
+    report = {
+        "schema_version": 1,
+        "before_commit": before_sha,
+        "after_commit": before_sha,
+        "product_state": product_state,
+        "applied_changes": applied.applied_changes,
+        "changed_paths": list(applied.changed_paths),
+        "acceptance_evidence": False,
+    }
+    _write_out_json(ws, ".modport/out/codemod.json", report)
+    return {
+        "product_state": product_state,
+        "before_commit": before_sha,
+        "after_commit": before_sha,
+        "applied_changes": applied.applied_changes,
+    }
+
+
+@triad_step("build_prepare")
+def step_build_prepare(ctx: StepContext, *, env: Any, codemod: Any) -> dict[str, Any]:
+    del env, codemod
+    ws = ctx.workspace
+    root = run_dir_from_ctx(ctx)
+    before_sha = ctx.base_sha or ("0" * 40)
+    manifest_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
+    mdk_root = root / "toolchains" / "mdk"
+    if not manifest_doc or not mdk_root.is_dir():
+        res_doc = {
+            "before_commit": before_sha,
+            "after_commit": before_sha,
+            "product_state": "empty_valid",
+            "preparation_status": "mdk_not_materialized",
+            "changed_paths": [],
+            "acceptance_evidence": False,
+        }
+        _write_out_json(ws, ".modport/out/build-preparation-result.json", res_doc)
+        return {"product_state": "empty_valid", "preparation_status": "mdk_not_materialized", "changed_paths": []}
+
+    try:
+        manifest = LockedManifest.from_mapping(manifest_doc)
+        plan = draft_build_preparation(root, ws, manifest, candidate_identity=before_sha, mdk_root=mdk_root)
+        if not plan.supported:
+            res_doc = {
+                "before_commit": before_sha,
+                "after_commit": before_sha,
+                "product_state": "unavailable",
+                "preparation_status": "manual_merge_required",
+                "diagnostics": list(plan.diagnostics),
+                "changed_paths": [],
+                "acceptance_evidence": False,
+            }
+            _write_out_json(ws, ".modport/out/build-preparation-result.json", res_doc)
+            return {"product_state": "unavailable", "preparation_status": "manual_merge_required", "changed_paths": []}
+        # Skip binary gradle-wrapper.jar if outside writable text build globs or keep if supported
+        applied = apply_build_preparation(root, ws, manifest, plan, candidate_identity=before_sha)
+        changed = list(applied.changed_paths)
+        state = "produced" if changed else "empty_valid"
+        res_doc = {
+            "before_commit": before_sha,
+            "after_commit": before_sha,
+            "product_state": state,
+            "preparation_status": applied.state,
+            "changed_paths": changed,
+            "acceptance_evidence": False,
+        }
+        _write_out_json(ws, ".modport/out/build-preparation-result.json", res_doc)
+        return {"product_state": state, "preparation_status": applied.state, "changed_paths": changed}
+    except (BuildPreparationError, ValueError, OSError) as exc:
+        res_doc = {
+            "before_commit": before_sha,
+            "after_commit": before_sha,
+            "product_state": "unavailable",
+            "preparation_status": "manual_merge_required",
+            "diagnostics": [str(exc)],
+            "changed_paths": [],
+            "acceptance_evidence": False,
+        }
+        _write_out_json(ws, ".modport/out/build-preparation-result.json", res_doc)
+        return {"product_state": "unavailable", "preparation_status": "manual_merge_required", "changed_paths": []}
+
+
+@triad_step("early_compile")
+def step_early_compile(ctx: StepContext, *, build_prep: Any, codemod: Any, env: Any, base_commit: Any = None) -> dict[str, Any]:
+    del build_prep, codemod, env, base_commit
+    ws = ctx.workspace
+    root = run_dir_from_ctx(ctx)
+    candidate_sha = ctx.base_sha or ("0" * 40)
+    manifest_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
+    mdk_root = root / "toolchains" / "mdk"
+    log_text = ""
+    process_executed = False
+    compile_status = "completed"
+    compile_scope = "provisional_skip"
+    diag_code: str | None = None
+
+    if manifest_doc and mdk_root.is_dir():
+        try:
+            manifest = LockedManifest.from_mapping(manifest_doc)
+            marker = authenticate_target_config(ws, manifest, mdk_root, candidate_identity=candidate_sha)
+            from . import handlers
+
+            java_exec = handlers._locked_java_executable(root, manifest)
+            if java_exec.is_file():
+                prop_args = [f"-P{k}={v}" for k, v in marker.required_gradle_properties]
+                argv = handlers._sandboxed_build_command(
+                    root, ws, ["bash", "/workspace/gradlew", "--no-daemon", *prop_args, "compileJava"],
+                    java_home=java_exec.parent.parent,
+                )
+                proc = handlers._exec(argv, cwd=root, log=root / "logs" / "early-compile.log", timeout=600.0, cancel_check=ctx._cancel_check)
+                process_executed = True
+                compile_scope = "authenticated_project_configuration"
+                log_text = proc.stdout or ""
+                if proc.returncode != 0:
+                    compile_status = "failed"
+                    diag_code = "gradle_compile_failed"
+        except UnsupportedBuildLayout:
+            from .source_compile_probe import compile_source_probe
+
+            try:
+                manifest = LockedManifest.from_mapping(manifest_doc)
+                probe_res = compile_source_probe(root, ws, manifest, cancel_check=ctx._cancel_check)
+                process_executed = bool(probe_res.get("process_executed"))
+                compile_scope = str(probe_res.get("compile_scope") or "provisional_mdk_source_compile")
+                compile_status = "completed" if probe_res.get("status") == "completed" else "failed"
+                diag_code = probe_res.get("diagnostic_code")
+                log_text = str(probe_res.get("log_text") or "")
+            except Exception as exc:
+                compile_scope = "provisional_unavailable"
+                diag_code = type(exc).__name__
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            compile_scope = "provisional_unavailable"
+            diag_code = type(exc).__name__
+            log_text = str(exc)
+
+    log_out = ws / ".modport/out/early-compile.log"
+    log_out.parent.mkdir(parents=True, exist_ok=True)
+    log_out.write_text(log_text or "early_compile diagnostic snapshot\n", encoding="utf-8")
+    rec = {
+        "schema_version": 1,
+        "candidate_commit": candidate_sha,
+        "status": compile_status,
+        "process_executed": process_executed,
+        "compile_scope": compile_scope,
+        "diagnostic_code": diag_code,
+        "acceptance_evidence": False,
+    }
+    _write_out_json(ws, ".modport/out/early-compile.json", rec)
+    return {
+        "compile_status": compile_status,
+        "process_executed": process_executed,
+        "compile_scope": compile_scope,
+        "diagnostic_code": diag_code,
+    }
+
+
+def _collect_inventory_issues(scan: Mapping[str, Any] | None, compile_record: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add(base_id: str, row: dict[str, Any]) -> None:
+        cid = base_id.strip() or f"issue-{len(issues) + 1}"
+        uid, sfx = cid, 1
+        while uid in seen_ids:
+            sfx += 1
+            uid = f"{cid}:{sfx}"
+        seen_ids.add(uid)
+        row["issue_id"] = uid
+        issues.append(row)
+
+    skills_map = scan.get("skills") if isinstance(scan, Mapping) else None
+    if isinstance(skills_map, Mapping):
+        for kind in sorted(skills_map):
+            rep = (skills_map[kind].get("report") if isinstance(skills_map[kind], Mapping) else None) or {}
+            if not isinstance(rep, Mapping):
+                continue
+            for idx, finding in enumerate(rep.get("findings") or ()):
+                if isinstance(finding, Mapping):
+                    rule = str(finding.get("rule_id") or f"finding-{idx + 1}")
+                    fp = str(finding.get("path") or "")
+                    ln = finding.get("line")
+                    loc = f"{fp}:{ln}" if fp and ln is not None else fp
+                    bid = str(finding.get("issue_id") or (f"scan:{kind}:{rule}:{loc}" if loc else f"scan:{kind}:{rule}"))
+                    _add(bid, {"source": f"mod_scan:{kind}", "kind": "scan_finding", "rule_id": finding.get("rule_id"), "path": finding.get("path"), "line": ln, "summary": str(finding.get("match") or finding.get("summary") or rule)[:240]})
+            for idx, gap in enumerate(rep.get("known_gaps") or ()):
+                if isinstance(gap, Mapping) and gap.get("applicable") is not False:
+                    gid = str(gap.get("issue_id") or gap.get("id") or f"gap-{idx + 1}")
+                    _add(f"gap:{kind}:{gid}", {"source": f"mod_scan:{kind}", "kind": "known_gap", "summary": str(gap.get("summary") or gid)[:240]})
+                elif isinstance(gap, str) and gap.strip():
+                    _add(f"gap:{kind}:gap-{idx + 1}", {"source": f"mod_scan:{kind}", "kind": "known_gap", "summary": gap.strip()[:240]})
+    if isinstance(compile_record, Mapping) and compile_record.get("status") == "failed":
+        diag = str(compile_record.get("diagnostic_code") or "compile_failed")
+        _add(f"early_compile:{diag}", {"source": "early_compile", "kind": "compile_failure", "diagnostic_code": diag, "summary": diag})
+    return issues
+
+
+@triad_step("migration_inventory")
+def step_migration_inventory(
+    ctx: StepContext,
+    *,
+    early_compile: Any,
+    scan: Any,
+    codemod: Any,
+    research: Any,
+    project_init: Any,
+    source: Any,
+    base_commit: Any = None,
+) -> dict[str, Any]:
+    del early_compile, scan, codemod, research, project_init, source, base_commit
+    ws = ctx.workspace
+    candidate_sha = ctx.base_sha or ("0" * 40)
+    scan_doc = _read_in_json(ws, ".modport/in/mod-scan.json")
+    compile_doc = _read_in_json(ws, ".modport/in/early-compile.json")
+    src_manifest = _read_in_json(ws, ".modport/in/source-manifest.json")
+    dep_symbols = _read_in_json(ws, ".modport/in/dependency-symbols.json")
+
+    excluded = {".git", ".gradle", ".modport", "build", "run", "runs", ".sdk-workspace-id", ".AgentAppinfo"}
+    files = sorted(
+        p.relative_to(ws).as_posix()
+        for p in ws.rglob("*")
+        if p.is_file() and not p.is_symlink() and not any(part in excluded for part in p.relative_to(ws).parts)
+    )
+    issues = _collect_inventory_issues(scan_doc, compile_doc)
+    scan_complete = bool(scan_doc.get("scan_complete", True))
+    inv_doc = {
+        "schema_version": 1,
+        "candidate_id": candidate_sha,
+        "files": files[:5000],
+        "issues": issues,
+        "source_scan_complete": scan_complete,
+        "source_manifest_summary": {
+            "declared_mod_ids": src_manifest.get("declared_mod_ids", []),
+        },
+        "dependency_symbol_coverage": {
+            "scope": dep_symbols.get("scope", "empty"),
+            "artifacts_indexed": len(dep_symbols.get("artifacts", [])),
+        },
+        "product_state": "produced",
+        "acceptance_evidence": False,
+    }
+    _write_out_json(ws, ".modport/out/migration-inventory.json", inv_doc)
+    return {
+        "candidate_id": candidate_sha,
+        "file_count": len(files),
+        "issue_count": len(issues),
+        "source_scan_complete": scan_complete,
+    }

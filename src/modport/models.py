@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from .sdk_compat import SDK_VERSION
+
 
 def _freeze(value: Any) -> Any:
     """Recursively turn common containers into immutable equivalents."""
@@ -34,7 +36,7 @@ class Budget:
     """
 
     max_seconds: int | None = 43_200
-    max_agent_assignments: int | None = 40
+    max_agent_assignments: int | None = None
     max_rework_rounds: int = 10
     execution_max_attempts: int = 3
     max_tokens: int | None = None
@@ -127,8 +129,11 @@ class MigrationRequest:
     wiki_revision: str | None = None
     source_snapshot: bool = False
     local_workspace: Mapping[str, Any] | None = None
+    test_world_reset: bool = False
 
     def __post_init__(self):
+        if type(self.test_world_reset) is not bool:
+            raise ValueError('test_world_reset must be a boolean')
         if self.local_workspace is not None:
             object.__setattr__(self, 'local_workspace', _freeze(self.local_workspace))
 
@@ -253,8 +258,10 @@ class MigrationRequest:
         for name in ("source_loader_version", "target_loader_version", "source_java", "target_java",
                      "mdk_revision", "skill_store", "platform_skill_revision", "java_skill_revision",
                      "max_parallel_coders", "workflow_mode", "skill_kind", "admin_wait_seconds", "dependency_cache",
-                     "validation_scope", "requirements", "wiki_enabled", "wiki_revision"):
+                     "validation_scope", "requirements", "wiki_enabled", "wiki_revision", "test_world_reset"):
             value = getattr(self, name)
+            if name == 'test_world_reset' and value is False:
+                continue
             if value is not None and not (name == "validation_scope" and value == "full"):
                 result[name] = value
         return result
@@ -280,7 +287,7 @@ class MigrationRequest:
                 "source_java", "target_java", "mdk_revision", "skill_store", "platform_skill_revision",
                 "java_skill_revision", "max_parallel_coders", "workflow_mode", "skill_kind", "admin_wait_seconds",
                 "dependency_cache", "validation_scope", "requirements", "source_snapshot", "local_workspace",
-                "wiki_enabled", "wiki_revision") if name in value},
+                "wiki_enabled", "wiki_revision", "test_world_reset") if name in value},
         )
 
     from_dict = from_mapping
@@ -412,8 +419,8 @@ class LockedManifest:
     gradle_version: str | None = None
     mdk_repository: str | None = None
     mdk_commit: str | None = None
-    sdk_version: str = "0.7.1"
-    workflow_version: int = 12
+    sdk_version: str = SDK_VERSION
+    workflow_version: int = 1
     checksums: Mapping[str, str] = field(default_factory=dict)
     mappings_version: str | None = None
     dependencies: tuple[Mapping[str, Any], ...] = ()
@@ -448,7 +455,7 @@ class LockedManifest:
             raise ValueError("java_toolchain must be a string mapping")
         if not isinstance(self.sdk_version, str) or not self.sdk_version.strip():
             raise ValueError("sdk_version must be a non-empty string")
-        if not isinstance(self.workflow_version, int) or self.workflow_version < 1:
+        if not isinstance(self.workflow_version, int) or not (0 < self.workflow_version):
             raise ValueError("workflow_version must be a positive integer")
         if not isinstance(self.checksums, Mapping) or any(
             not isinstance(key, str) or not isinstance(value, str)
@@ -532,7 +539,7 @@ class LockedManifest:
             mdk_repository=value.get("mdk_repository"),
             mdk_commit=value.get("mdk_commit"),
             sdk_version=value["sdk_version"],
-            workflow_version=int(value.get("workflow_version", 2)),
+            workflow_version=int(value.get("workflow_version", 1)),
             checksums=dict(value.get("checksums", {})),
             mappings_version=value.get("mappings_version"),
             dependencies=tuple(value.get("dependencies", ())),

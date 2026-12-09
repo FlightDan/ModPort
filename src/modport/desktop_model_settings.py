@@ -8,7 +8,8 @@ import re
 import threading
 from urllib.parse import urlsplit
 
-from .model_policy import load_model_config, validate_model_config
+from .model_policy import (CONTEXT_POLICY_ENV, context_policy_environment,
+                          load_model_config, validate_model_config)
 from .platform_files import (FileLock, assert_host_owned, atomic_write,
                              make_private_directory, safe_open)
 
@@ -29,7 +30,7 @@ def provider_key_environment(provider_id):
 
 
 def provider_environment_key(key):
-    return key == PROVIDER_CONFIG_ENV or bool(_KEY_ENV.fullmatch(key))
+    return key in {PROVIDER_CONFIG_ENV, CONTEXT_POLICY_ENV} or bool(_KEY_ENV.fullmatch(key))
 
 
 def _literal(value, label, maximum):
@@ -121,15 +122,14 @@ def _validate_policy(value):
 
 
 def _validate_selections(policy, providers):
+    from .opencode_provider import resolve_model_id
     catalog = {provider['id']: {model['id']: set(model['reasoning_efforts'] or ['none'])
                                for model in provider['models']} for provider in providers}
     for selection in [policy['default'], *policy['roles'].values(), *policy['stages'].values()]:
         for item in (selection, selection.get('fallback')):
             if item is None:
                 continue
-            provider, separator, model = item['model'].partition('/')
-            if not separator:
-                provider, model = 'openai', provider
+            provider, _, model = resolve_model_id(item['model']).partition('/')
             efforts = catalog.get(provider, {}).get(model)
             if efforts is None:
                 raise ValueError(f'选择的模型 {provider}/{model} 不在已配置的模型列表中，请添加该模型或修改角色选择。')
@@ -148,10 +148,14 @@ def _defaults():
                    'max_output_tokens': model['limit']['output'],
                    'reasoning_efforts': list(model.get('variants', {}))}
                   for model_id, model in settings.get('models', {}).items()]
-        providers.append({'id': identifier, 'name': settings.get('name', identifier.title()),
-                          'api_type': 'openai-compatible' if settings.get('npm') == '@ai-sdk/openai-compatible' else 'openai',
-                          'base_url': settings['options']['baseURL'], 'models': models})
-    return {'providers': validate_providers(providers), 'model_config': _validate_policy(load_model_config())}
+        row = {'id': identifier, 'name': settings.get('name', identifier.title()),
+               'api_type': 'openai-compatible' if settings.get('npm') == '@ai-sdk/openai-compatible' else 'openai',
+               'base_url': settings['options']['baseURL'], 'models': models}
+        api_key = settings['options'].get('apiKey')
+        if isinstance(api_key, str) and api_key.strip() and not (api_key.startswith('{env:') and api_key.endswith('}')):
+            row['api_key'] = api_key.strip()
+        providers.append(row)
+    return {'providers': validate_providers(providers, allow_keys=True), 'model_config': _validate_policy(load_model_config())}
 
 
 class ModelSettingsStore:
@@ -226,4 +230,5 @@ class ModelSettingsStore:
                 if item.get('api_key'):
                     environment[provider_key_environment(item['id'])] = item['api_key']
             environment[PROVIDER_CONFIG_ENV] = json.dumps(providers, ensure_ascii=False, allow_nan=False)
+            environment.update(context_policy_environment(settings['model_config']))
             return environment

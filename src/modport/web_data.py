@@ -11,18 +11,27 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import threading
 import time
 
-from dispatcher_sdk.orchestrator import Orchestrator
-from dispatcher_sdk.storage import inspect_storage
-
 from .contracts import FORMAT_VERSION
-from .sdk_compat import SDK_VERSION, sdk_release
-from .snapshot_storage import SnapshotLimitError, snapshot_databases
+from .native_projection import read_run_snapshot_readonly
+from .operations import header_matches_sdk_input
+from .sdk_compat import COMPATIBLE_RUN_SDK_VERSIONS, SDK_VERSION, inspect_storage, open_sdk_state_readonly, sdk_release, sdk_state_db_path
+from .telemetry import NO_FINAL_AGENT_MESSAGE
 from .workflow import MAIN_STAGES, REVIEW_STAGES, stage_routes
-from .application_state_storage import hydrate_run_snapshot
+
+_MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
+
+_DISPLAY_REVIEW_STAGES = frozenset(REVIEW_STAGES) | {
+    'behavior_review',
+    'test_review',
+    'target_fixture_review',
+    'gap_review',
+    'contract_review',
+}
 
 _LABELS = {
     'skill_resolve': '解析现有迁移规则',
@@ -67,19 +76,37 @@ _LABELS.update(platform_diff='平台差异研究', java_diff='Java 差异研究'
     contract_restore='恢复行为契约', contract_revise='修订行为契约', target_revise='修订目标实现',
     contract_repair_integrate='集成契约修复', target_repair_integrate='集成目标修复',
     gap_plan='缺口研究计划', gap_plan_review='缺口计划审查', research_review='研究结果审查',
-    admin_review='管理员审查', knowledge_publish='发布知识', supervisor='监督检查')
+    admin_review='管理员审查', knowledge_publish='发布知识', supervisor='监督检查',
+    research_cleanup='整理源码与材料索引', behavior_extract='提取源模组行为',
+    behavior_review='审查行为需求', behavior_freeze='冻结行为契约',
+    code_cleanup='代码清理与规范化', target_fixture_smoke='目标测试夹具冒烟',
+    target_fixture_review='审查目标测试夹具', target_contract_freeze='冻结目标测试契约',
+    test_prepare='准备独立测试底座', test_prepare_check='校验独立测试底座',
+    independent_fixture_smoke='独立测试夹具冒烟', test_assemble='组装独立测试候选',
+    final_cleanup='交付前最终清理', artifact_test_design='设计产物验证测试',
+    artifact_test_execute='执行产物验证测试', artifact_test_report='生成产物验证报告',
+    target_partial_build='局部目标编译诊断')
 for _scope, _name in [('contract', '契约'), ('target', '目标')]:
     for _suffix, _action in [('diagnose', '诊断'), ('repair_plan', '修复计划'),
                               ('repair_tasks', '修复任务'), ('repair_review', '修复审查')]:
         _LABELS[_scope + '_' + _suffix] = _name + _action
-_GROUPS = [('prepare', '源码与环境准备', ('source', 'background', 'preparation', 'environment',
-                                      'project_init', 'baseline_build', 'skill_lookup', 'skill_publish',
-                                      'skill_resolve', 'build_prepare', 'codemod', 'early_compile')),
-           ('analysis', '分析与契约', MAIN_STAGES[8:14]),
-           ('planning', '迁移规划', MAIN_STAGES[14:18]),
-           ('implementation', '迁移执行', MAIN_STAGES[18:20]),
-           ('validation', '构建与验证', MAIN_STAGES[20:-1]),
-           ('delivery', '交付', ('delivery',)), ('support', '研究、返工与支持', ())]
+_GROUPS = [('prepare', '源码与环境准备', ('source', 'skill_resolve', 'mod_scan', 'codemod',
+                                      'background', 'preparation', 'environment', 'project_init',
+                                      'build_prepare', 'early_compile', 'baseline_build',
+                                      'skill_lookup', 'skill_publish', 'test_prepare', 'test_prepare_check')),
+           ('analysis', '源码梳理与行为契约', ('research_cleanup', 'behavior_extract', 'behavior_review',
+                                         'behavior_freeze', 'mod_analysis', 'contract_draft',
+                                         'contract_verify', 'contract_review', 'contract_freeze')),
+           ('planning', '迁移规划', ('migration_inventory', 'migration_plan', 'migration_tasks', 'parallel_review')),
+           ('implementation', '编码迁移与集成', ('implementation', 'goal_prepare', 'coder',
+                                           'development_integrate', 'code_cleanup')),
+           ('validation', '独立测试与目标验证', ('target_fixture_smoke', 'target_fixture_review',
+                                           'target_contract_freeze', 'target_build', 'code_review',
+                                           'test_design', 'independent_fixture_smoke', 'test_review',
+                                           'test_assemble', 'test_execute', 'acceptance_preflight',
+                                           'acceptance_build', 'client_smoke', 'gap_review', 'final_cleanup',
+                                           'artifact_test_design', 'artifact_test_execute', 'artifact_test_report')),
+           ('delivery', '交付', ('delivery',)), ('support', '监督、返工与支持', ())]
 _ACTIVE = {'running', 'leased', 'queued', 'pending_dispatch', 'recovery_required'}
 _TERMINAL = {'succeeded', 'failed', 'cancelled'}
 _LIST_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
@@ -120,22 +147,38 @@ _PURPOSES = {
     'parallel_review': '审查任务能否安全并行执行。',
     'implementation': '按审定的任务与契约实施迁移。',
     'development_integrate': '集成各开发任务的修改并检查兼容性。',
-    'target_build': '使用目标加载器和工具链构建迁移结果。',
-    'code_review': '独立审查代码改动及行为保持情况。',
+    'target_build': '构建迁移 JAR 并执行静态清单对齐硬门禁（注册项、数据包与资产路径、neoforge.mods.toml）。',
+    'code_review': '独立审查代码改动，确认实现未被占位或省略。',
     'test_design': '设计覆盖行为契约的测试。',
     'test_review': '独立审查测试断言、候选、范围与静态覆盖。',
     'test_execute': '执行测试并记录结果证据。',
-    'acceptance_preflight': '检查验收环境、材料和证据是否齐备。',
-    'acceptance_build': '执行交付前的验收构建。',
-    'client_smoke': '启动客户端并验证基本交互与运行行为。',
+    'acceptance_preflight': '检查无 Forge 残留、锁定工具链与静态清单对齐通过状态。',
+    'acceptance_build': '运行通用无头 NeoForge 服务端探针并核对实时注册表、方块/实体置入与存档。',
+    'client_smoke': '在 Xvfb 虚拟显示中运行通用 NeoForge 客户端探针至主界面并核对物品与创造模式标签页。',
     'gap_review': '审查未解决缺口是否影响交付。',
-    'delivery': '整理迁移产物、验证证据与交付说明。',
+    'delivery': '校验所有确定性硬门禁通过并整理 JAR、硬门禁报告与待验证清单。',
 }
 _PURPOSES.update(coder='完成分配的编码任务并记录自检与回归验证结果。',
     goal_prepare='为编码任务准备经过校验的目标、依赖与上下文。',
     platform_diff='研究源平台与目标平台之间的 API 和行为差异。',
     java_diff='研究 Java 版本变化对模组的影响。',
-    supervisor='检查迁移进展与证据，记录必要的协调建议。')
+    supervisor='检查迁移进展与证据，记录必要的协调建议。',
+    research_cleanup='只读梳理源仓库结构、资源与参考材料索引。',
+    behavior_extract='从源模组代码与文档只读提取可观察行为需求。',
+    behavior_review='独立审查行为需求覆盖度与准确性。',
+    behavior_freeze='锁定经审查的行为需求与功能契约作为验收基准。',
+    code_cleanup='在目标契约验证前整理集成后的目标源码。',
+    target_fixture_smoke='在无凭据沙箱中验证目标测试底座与夹具可运行。',
+    target_fixture_review='独立审查目标测试夹具与契约边界。',
+    target_contract_freeze='锁定目标测试契约以供构建与验收执行。',
+    test_prepare='在隔离工作区构建目标独立测试基础设施。',
+    test_prepare_check='宿主验证独立测试底座编译与隔离约束。',
+    independent_fixture_smoke='验证单个行为作用域独立测试套件的基础运行。',
+    test_assemble='将通过审查的独立测试套件与目标构建产物组装就绪。',
+    final_cleanup='在缺口审查通过后执行最终代码清理并触发复验。',
+    artifact_test_design='根据冻结契约设计产物验证测试。',
+    artifact_test_execute='运行产物验证测试并校验目标行为完整性。',
+    artifact_test_report='汇总结论并生成产物验证报告。')
 
 
 def _safe(value, limit=800):
@@ -147,7 +190,7 @@ def _safe(value, limit=800):
     value = re.sub(r'(?i)(https?://)[^\s/@]+:[^\s/@]+@', r'\1[已隐藏]@', value)
     value = re.sub(r'(?i)\b(Bearer\s+)\S+', r'\1[已隐藏]', value)
     value = re.sub(r'(?i)((?:password|passwd|token|api[_-]?key|secret|authorization)\s*["\']?\s*[:=]\s*["\']?)[^\s,;"\']+', r'\1[已隐藏]', value)
-    value = re.sub(r'\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,})\b', '[已隐藏]', value)
+    value = re.sub(r'\b(?:sk-[A-Za-z0-9_-]{12,}|cpa-local-[A-Za-z0-9_-]{12,}|oc_sk_[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,})\b', '[已隐藏]', value)
     return value[:limit] + ('…' if len(value) > limit else '')
 
 
@@ -159,6 +202,34 @@ def _oid(value):
     return hashlib.sha256(str(value).encode()).hexdigest()
 
 
+_GENERIC_RESULTS = {'暂无结果', 'completed', 'agent completed', 'agent assignment completed',
+                    'coding agent completed', 'fixture result', NO_FINAL_AGENT_MESSAGE}
+
+
+def _review_verdict(outputs):
+    """Return (verdict_or_action, reason) across verdict and protocol-v2 review outputs."""
+    if not isinstance(outputs, dict):
+        return None, None
+    verdict = outputs.get('verdict')
+    if isinstance(verdict, str) and verdict.strip():
+        return verdict.strip(), None
+    if outputs.get('fixture_review_status') == 'failed':
+        return 'failed', (outputs.get('fixture_review_error')
+                          or outputs.get('fixture_review_detail'))
+    for key in ('decision', 'agent_decision'):
+        raw = outputs.get(key)
+        if not isinstance(raw, dict):
+            continue
+        inner = raw.get('decision') if isinstance(raw.get('decision'), dict) else raw
+        action = inner.get('action')
+        if isinstance(action, str) and action.strip():
+            reason = inner.get('reason')
+            return action.strip(), reason if isinstance(reason, str) else None
+    if outputs.get('fixture_smoke_reviewed') is True and outputs.get('fixture_review_status') == 'completed':
+        return 'ok', None
+    return None, None
+
+
 def _step(stage, task=None):
     attempts = (task or {}).get('attempts', [])
     last = attempts[-1] if attempts else {}
@@ -166,10 +237,12 @@ def _step(stage, task=None):
     result = (last.get('result') or {}).get('value') or {}
     if not isinstance(result, dict):
         result = {}
+    outputs = result.get('outputs') if isinstance(result.get('outputs'), dict) else {}
+    verdict, reason = _review_verdict(outputs) if stage in _DISPLAY_REVIEW_STAGES else (None, None)
     state = last.get('state', 'pending')
     if state == 'succeeded' and result.get('status') in {'failed', 'blocked'}:
         state = result['status']
-    if state == 'succeeded' and stage in REVIEW_STAGES and result.get('outputs', {}).get('verdict') != 'approved':
+    if state == 'succeeded' and stage in _DISPLAY_REVIEW_STAGES and verdict not in {'approved', 'ok'}:
         state = 'failed'
     name = _LABELS.get(stage, _safe(stage, 100))
     task_id = (task or {}).get('task_id', stage)
@@ -181,19 +254,29 @@ def _step(stage, task=None):
         if not isinstance(value, dict):
             value = {}
         kernel = attempt.get('kernel_snapshot') or {}
+        attempt_outputs = value.get('outputs') if isinstance(value.get('outputs'), dict) else {}
+        attempt_verdict, attempt_reason = _review_verdict(attempt_outputs) if stage in _DISPLAY_REVIEW_STAGES else (None, None)
         business_state = value.get('status')
-        if business_state == 'completed' and stage in REVIEW_STAGES and value.get('outputs', {}).get('verdict') != 'approved':
+        if business_state == 'completed' and stage in _DISPLAY_REVIEW_STAGES and attempt_verdict not in {'approved', 'ok'}:
             business_state = 'failed'
+        attempt_detail = _safe(value.get('detail'))
+        if (not attempt_detail or attempt_detail in _GENERIC_RESULTS) and attempt_reason:
+            attempt_detail = _safe(attempt_reason)
         rows.append({'label': '业务执行 %d%s' % (index, '（返工）' if index > 1 else ''),
                      'state': business_state if business_state in {'failed', 'blocked'} else attempt.get('state', 'pending'),
-                     'detail': _safe(value.get('detail')) or '暂无结果',
+                     'detail': attempt_detail or '暂无结果',
                      'execution_attempt': kernel.get('attempt', 0),
                      'execution_retries': max(0, int(kernel.get('attempt', 0)) - 1)})
-    outputs = result.get('outputs') or {}
     execution_error = (last.get('result') or {}).get('error') or {}
-    brief = [_safe(result.get('detail')) or _safe(execution_error.get('message'))]
+    detail_text = _safe(result.get('detail'))
+    if (not detail_text or detail_text in _GENERIC_RESULTS) and reason:
+        detail_text = _safe(reason)
+    brief = [detail_text or _safe(execution_error.get('message'))]
     if isinstance(outputs, dict):
-        for key, title in [('verdict', '审查结论'), ('parallel_decision', '执行方式'),
+        shown_verdict = outputs.get('verdict') if outputs.get('verdict') is not None else verdict
+        if shown_verdict is not None:
+            brief.append('审查结论：' + _safe(shown_verdict, 300))
+        for key, title in [('parallel_decision', '执行方式'),
                            ('summary', '摘要'), ('source_commit', '源码提交')]:
             if outputs.get(key) is not None:
                 brief.append(title + '：' + _safe(outputs[key], 300))
@@ -206,7 +289,8 @@ def _step(stage, task=None):
     # Keep SDK task references intact across grouping and generation projection.
     # Missing nodes remain opaque refs; stage placeholders have no observed edges.
     dependencies = [_oid(dependency) for dependency in task.get('dependencies', [])] if task is not None else []
-    return {'id': _oid(task_id), 'label': name, 'state': state,
+    return {'id': _oid(task_id), 'task_id': _safe(task_id, 120), 'stage_id': _safe(stage, 80),
+            'label': name, 'state': state,
             'scheduled': task is not None, 'dependencies': dependencies,
             'purpose': _PURPOSES.get(stage, '根据已有证据处理当前研究或修复任务，并产出供独立审查的结果。'),
             'inputs': inputs, 'progress': (_PROGRESS.get(state, '状态：' + _safe(state, 50)) +
@@ -227,6 +311,8 @@ class ProgressStore:
         self._large_read_gate = threading.Lock()
         self._discovery_truncated = False
         self._evidence_cache = {}
+        self._live_cache = {}
+        self._sidecar_stage = threading.local()
 
     def _contained(self, path):
         path = Path(path)
@@ -269,8 +355,13 @@ class ProgressStore:
 
     def _fingerprint(self, path):
         records = []
-        for name in ('run.json', 'orchestrator.sqlite3', 'orchestrator.sqlite3-wal',
-                     'orchestrator.sqlite3-shm', 'orchestrator.sqlite3-journal'):
+        for name in (
+            'run.json',
+            '.modport/sdk/state.sqlite3',
+            '.modport/sdk/state.sqlite3-wal',
+            '.modport/sdk/state.sqlite3-shm',
+            '.modport/sdk/state.sqlite3-journal',
+        ):
             file = self._contained(path / name)
             try:
                 stat = file.stat()
@@ -284,16 +375,13 @@ class ProgressStore:
         return tuple(records)
 
     def _database_footprint(self, path):
-        """Return the SQLite files that an online snapshot would have to read.
-
-        The main database is not the whole consistency boundary: a non-empty
-        WAL or journal can contain committed data too.  Resolve every sidecar
-        through ``_contained`` before looking at its size so the fast list path
-        cannot bypass the symlink boundary checks used by normal reads.
-        """
+        """Return the SQLite files that a read-only inspection reads."""
         total = 0
-        for name in ('orchestrator.sqlite3', 'orchestrator.sqlite3-wal',
-                     'orchestrator.sqlite3-journal'):
+        for name in (
+            '.modport/sdk/state.sqlite3',
+            '.modport/sdk/state.sqlite3-wal',
+            '.modport/sdk/state.sqlite3-journal',
+        ):
             file = self._contained(path / name)
             try:
                 total += file.stat().st_size
@@ -311,7 +399,7 @@ class ProgressStore:
         header = json.loads(marker.read_text(encoding='utf-8'))
         if (path / 'control.sqlite3').exists() or header.get('format_version') != FORMAT_VERSION:
             raise ProgressReadError('不支持旧版运行格式')
-        if header.get('sdk_identity', {}).get('source_version') != SDK_VERSION:
+        if header.get('sdk_identity', {}).get('source_version') not in COMPATIBLE_RUN_SDK_VERSIONS:
             raise ProgressReadError(f'运行未声明受支持的 SDK {SDK_VERSION} 身份')
         if header.get('run_dir') != str(path):
             raise ProgressReadError('运行目录与冻结输入不一致')
@@ -332,12 +420,67 @@ class ProgressStore:
             return value if math.isfinite(value) else None
         return None
 
+    def _monitor_from_desktop_status(self, path, run_id):
+        ds = self._read_bounded_json(path / 'desktop-status.json', max_bytes=_MAX_MONITOR_STATUS_BYTES)
+        if not isinstance(ds, dict) or ds.get('execution_run_id', ds.get('id')) != run_id:
+            return None
+        stages = ds.get('stages') if isinstance(ds.get('stages'), dict) else {}
+        task_count = 0
+        active_leases = 0
+        queued_ready = 0
+        active_samples = []
+        for grp in stages.values():
+            if not isinstance(grp, dict):
+                continue
+            for item in (grp.get('items') or ()):
+                if not isinstance(item, dict):
+                    continue
+                task_count += 1
+                sdk_st = item.get('sdk_state') or item.get('state')
+                if sdk_st in {'running', 'leased'}:
+                    active_leases += 1
+                    if len(active_samples) < _MAX_WEB_SAMPLES:
+                        active_samples.append({
+                            'task_id': _safe(item.get('id'), 256),
+                            'execution_id': _safe(item.get('execution_id'), 128),
+                            'state': _safe(sdk_st, 64),
+                        })
+                elif sdk_st in {'queued', 'planned', 'pending_dispatch'}:
+                    queued_ready += 1
+        sdk_state = ds.get('sdk_state') or ds.get('status') or 'unknown'
+        acc = ds.get('acceptance_status')
+        return {
+            'run_id': run_id,
+            'revision': ds.get('sdk_revision'),
+            'run_state': sdk_state,
+            'overall_status': ds.get('status') or sdk_state,
+            'observed_at': ds.get('observed_at'),
+            'complete': True,
+            'snapshot_consistency': 'consistent',
+            'acceptance': {
+                'status': acc if acc in {'unverified', 'verified', 'failed'} else 'unverified',
+                'source': 'desktop_status',
+            },
+            'counts': {
+                'task_count': task_count,
+                'active_leases': active_leases,
+                'queued_ready': queued_ready,
+                'open_waits': 1 if ds.get('status') == 'waiting' else 0,
+            },
+            'active_samples': active_samples,
+            'execution_progress': [],
+            **({'error': ds.get('notice')} if isinstance(ds.get('notice'), str) and ds.get('notice') else {}),
+        }
+
     def _read_monitor_status(self, path, run_id):
         """Read the already-projected host status without opening an SDK store."""
         marker = self._contained(path / 'artifacts' / 'monitor' / 'monitor-status.json')
         try:
             descriptor = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         except FileNotFoundError:
+            fallback = self._monitor_from_desktop_status(path, run_id)
+            if fallback is not None:
+                return fallback, None
             return None, '尚无监控状态记录。'
         except OSError as error:
             raise ProgressReadError('监控状态文件不可读取。') from error
@@ -573,14 +716,14 @@ class ProgressStore:
 
     @contextmanager
     def _snapshot(self, identifier, path):
-        """Keep only bounded disposable backups, never a cache of whole stores."""
-        self._database_footprint(path)  # Validate every source sidecar boundary.
-        try:
-            with snapshot_databases((path / 'orchestrator.sqlite3',),
-                                    prefix='modport-web-') as temporary:
-                yield temporary / 'orchestrator.sqlite3'
-        except SnapshotLimitError as error:
-            raise ProgressReadError('状态读取超出资源限制，已停止复制运行数据库。') from error
+        """Validate read-only single-DB bounds without copying or creating writers."""
+        del identifier
+        if self._database_footprint(path) > _MAX_SNAPSHOT_BYTES:
+            raise ProgressReadError('状态读取超出资源限制，已停止复制运行数据库。')
+        state_db = self._contained(sdk_state_db_path(path))
+        if not state_db.is_file():
+            raise ProgressReadError('运行数据库不存在或已损坏')
+        yield path
 
     def _large_read_error(self, error):
         return (_safe(str(error)) if isinstance(error, ProgressReadError)
@@ -588,11 +731,16 @@ class ProgressStore:
 
     def _load_large(self, identifier, path, fingerprint):
         """Populate the normal projection without blocking an HTTP worker."""
+        staged = {}
         try:
             # Keep one background observation per store; the shared snapshot
             # budget also covers CLI readers and other web processes.
             with self._large_read_gate:
-                value = self._read(identifier, path)
+                self._sidecar_stage.pending = staged
+                try:
+                    value = self._read(identifier, path)
+                finally:
+                    self._sidecar_stage.pending = None
                 current_fingerprint = self._fingerprint(path)
                 if current_fingerprint != fingerprint:
                     raise ProgressReadError('读取期间运行数据发生变化，请刷新后重试。')
@@ -611,6 +759,10 @@ class ProgressStore:
                 self._large_retry_at[identifier] = time.monotonic() + 30
                 return
             self._cache[identifier] = (time.monotonic(), current_fingerprint, value)
+            if 'summary_refs' in staged:
+                self._summary_refs[identifier] = staged['summary_refs']
+            if staged.get('ev_entry') is not None:
+                self._evidence_cache[identifier] = staged['ev_entry']
             self._large_loads[identifier] = (fingerprint, 'ready', None)
 
     def _large_detail(self, identifier, path):
@@ -631,7 +783,7 @@ class ProgressStore:
                                      '正在读取大型运行详情；完成后会自动显示。')
             row['detail_pending'] = True
             return row
-        if status is None or status[0] != fingerprint:
+        if status is None or status[0] != fingerprint or status[1] == 'ready':
             status = (fingerprint, 'running', None)
             self._large_loads[identifier] = status
             self._large_retry_at.pop(identifier, None)
@@ -648,21 +800,36 @@ class ProgressStore:
         return row
 
     def _read(self, identifier, path):
+        value, summary_refs, ev_entry = self._read_with_sidecars(identifier, path)
+        staged = getattr(self._sidecar_stage, 'pending', None)
+        if staged is not None:
+            staged['summary_refs'] = summary_refs
+            staged['ev_entry'] = ev_entry
+        else:
+            with self._lock:
+                self._summary_refs[identifier] = summary_refs
+                if ev_entry is not None:
+                    self._evidence_cache[identifier] = ev_entry
+        return value
+
+    def _read_with_sidecars(self, identifier, path):
         header = self._read_header(path)
         if not self._sdk_checked:
             sdk_release()
             self._sdk_checked = True
-        with self._snapshot(identifier, path) as snapshot_path:
-            report = inspect_storage(snapshot_path)
-            if not report['compatible'] or report['orchestrator_schema'] != 4:
+        with self._snapshot(identifier, path) as run_root:
+            report = inspect_storage(run_root)
+            if not report['compatible']:
                 raise ProgressReadError('运行数据库格式不兼容或已损坏')
-            sdk = Orchestrator(snapshot_path, None)
-            try:
-                snapshot = hydrate_run_snapshot(path, sdk.get_run(header['run_id']))
-            finally:
-                sdk.close()
-        if snapshot.get('input') != header:
+            snapshot = read_run_snapshot_readonly(run_root, header['run_id'])
+        if not header_matches_sdk_input(snapshot.get('input'), header, generation=int(snapshot.get('generation', 0) or 0)):
             raise ProgressReadError('运行头文件与数据库不一致，状态同步中')
+        ev_entry = None
+        try:
+            ev_val = self._project_evidence_from_snapshot(path, header, snapshot)
+            ev_entry = (time.monotonic(), str(path), ev_val)
+        except Exception:
+            ev_entry = None
         request = header.get('request', {})
         tasks = deepcopy(snapshot.get('tasks', {}))
         app = snapshot.get('application_state') or {}
@@ -685,7 +852,8 @@ class ProgressStore:
             outputs = value.get('outputs', {}) if isinstance(value, dict) else {}
             refs = outputs.get('artifact_refs', {})
             candidates = [ref for alias, ref in refs.items()
-                          if alias.startswith('planning_summary:') and isinstance(ref, dict)]
+                          if (alias.startswith(('planning_summary:', 'stage_output:'))
+                              or alias.endswith(':last_message')) and isinstance(ref, dict)]
             if isinstance(outputs.get('last_message'), str):
                 message_path = outputs['last_message']
                 authenticated = next((ref for ref in refs.values() if isinstance(ref, dict)
@@ -700,8 +868,10 @@ class ProgressStore:
             stage = attempts[-1].get('command', {}).get('payload', {}).get('stage_id') if attempts else None
             stage = stage or task['task_id'].split('.')[0]
             stages.setdefault(stage, []).append(task)
-        effective_commands = {outcome.get('command_id') for outcome in effective.values()
-                              if isinstance(outcome, dict)}
+        effective_commands = ({outcome.get('command_id') for outcome in effective.values()
+                               if isinstance(outcome, dict)}
+                              | {val for val in (app.get('effective_tasks') or {}).values()
+                                 if isinstance(val, str)})
         processed = set(app.get('processed', []))
 
         def generation(task):
@@ -755,19 +925,35 @@ class ProgressStore:
         for task in tasks.values():
             timestamps.extend((a.get('kernel_snapshot') or {}).get('updated_at') or 0
                               for a in task.get('attempts', []))
-        self._summary_refs[identifier] = summary_refs
         acceptance_status = app.get('acceptance_status', 'unverified')
         if (not isinstance(acceptance_status, str)
                 or acceptance_status not in {'unverified', 'verified', 'failed'}):
             acceptance_status = 'unknown'
-        return {'id': identifier, 'run_id': _safe(header['run_id'], 150),
-                'mod_id': _safe(request.get('mod_id'), 150),
-                'source_version': _safe(request.get('source_minecraft'), 100),
-                'target_version': _safe(request.get('target_minecraft'), 100),
-                'state': state, 'acceptance_status': acceptance_status,
-                'created_at': header.get('started_at', 0),
-                'updated_at': max(timestamps), 'observed_at': time.time(), 'stale': False,
-                'error': _safe(app.get('stop_reason') or app.get('terminal_reason')) or None, 'active_steps': active, 'groups': groups}
+        flat_steps = [s for g in groups for s in g['steps']]
+        step_counts = {
+            'total': len(flat_steps),
+            'scheduled': sum(1 for s in flat_steps if s.get('scheduled')),
+            'succeeded': sum(1 for s in flat_steps if s['state'] == 'succeeded'),
+            'running': sum(1 for s in flat_steps if s['state'] in _ACTIVE),
+            'failed': sum(1 for s in flat_steps if s['state'] in {'failed', 'blocked', 'dead', 'timed_out'}),
+            'planned': sum(1 for s in flat_steps if s['state'] in {'planned', 'pending'}),
+        }
+        value = {'id': identifier, 'run_id': _safe(header['run_id'], 150),
+                 'mod_id': _safe(request.get('mod_id'), 150),
+                 'source_version': _safe(request.get('source_minecraft'), 100),
+                 'target_version': _safe(request.get('target_minecraft'), 100),
+                 'workflow_version': self._metric(header.get('definition', {}).get('workflow_version', 1)),
+                 'deadline_epoch': self._finite_number(header.get('deadline_epoch')),
+                 'generation': self._metric(snapshot.get('generation')),
+                 'revision': self._metric(snapshot.get('revision')),
+                 'agent_assignments': self._metric(app.get('agent_assignments')),
+                 'state': state, 'acceptance_status': acceptance_status,
+                 'created_at': header.get('started_at', 0),
+                 'updated_at': max(timestamps), 'observed_at': time.time(), 'stale': False,
+                 'error': _safe(app.get('stop_reason') or app.get('terminal_reason')) or None,
+                 'active_steps': active, 'step_counts': step_counts, 'groups': groups,
+                 'watchdog_health': self._read_watchdog_health(path)}
+        return value, summary_refs, ev_entry
 
     def _get(self, identifier, path):
         now = time.monotonic()
@@ -794,11 +980,134 @@ class ProgressStore:
         self._cache[identifier] = (now, fingerprint, value)
         return deepcopy(value)
 
+    def _read_bounded_json(self, path, *, max_bytes=262144):
+        try:
+            checked = self._contained(path)
+            descriptor = os.open(checked, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except (OSError, ValueError, ProgressReadError):
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                return None
+            with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+                content = stream.read(max_bytes + 1)
+        finally:
+            os.close(descriptor)
+        if len(content) > max_bytes:
+            return None
+        try:
+            value = json.loads(content)
+            return value if isinstance(value, dict) else None
+        except (UnicodeError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _read_raw_bounded_json(candidate, *, max_bytes=65536):
+        candidate = Path(candidate)
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return None
+            descriptor = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                return None
+            with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+                content = stream.read(max_bytes + 1)
+        finally:
+            os.close(descriptor)
+        if len(content) > max_bytes:
+            return None
+        try:
+            raw = json.loads(content)
+            return raw if isinstance(raw, dict) else None
+        except (UnicodeError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _read_raw_watchdog_control(path):
+        candidate = Path(path) / 'desktop-watchdog-control.json'
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return None
+            descriptor = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+                return None
+            with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+                content = stream.read(16385)
+        finally:
+            os.close(descriptor)
+        if len(content) > 16384:
+            return None
+        try:
+            raw = json.loads(content)
+        except (UnicodeError, ValueError, TypeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return {
+            'suppressed': bool(raw.get('suppressed')),
+            'reason': _safe(raw.get('reason'), 160) or None,
+            'at': ProgressStore._finite_number(raw.get('at')),
+        }
+
+    def _read_watchdog_health(self, path):
+        raw = self._read_bounded_json(path / 'desktop-watchdog-state.json', max_bytes=65536)
+        if not raw:
+            return None
+        at = self._finite_number(raw.get('at'))
+        ctrl = self._read_raw_watchdog_control(path)
+        result = {
+            'state': _safe(raw.get('state'), 32) or 'unknown',
+            'mode': _safe(raw.get('mode'), 32) or 'unknown',
+            'driver_identity': _safe(raw.get('driver_identity'), 32) or 'unknown',
+            'observed_at': at,
+            'age_seconds': (max(0.0, time.time() - at) if at is not None else None),
+            'notifications_delivered': self._metric(raw.get('notifications_delivered')),
+            'reason': _safe(raw.get('reason'), 160) or None,
+        }
+        if ctrl is not None:
+            result['suppressed'] = bool(ctrl.get('suppressed'))
+            if ctrl.get('reason'):
+                result['suppress_reason'] = ctrl['reason']
+        return result
+
+    @staticmethod
+    def _has_driver_marker(path):
+        from .lifecycle import read_driver_observation_readonly
+        from .runner import is_driver_lease_held
+
+        try:
+            if is_driver_lease_held(path):
+                return True
+            obs = read_driver_observation_readonly(path)
+            return bool(obs.get('driver_history') or obs.get('driver_epoch', 0))
+        except Exception:
+            return False
+
     def list_runs(self):
         with self._lock:
             paths = self._discover()
-            runs = [self._with_driver_health(self._status_row(identifier, path), path)
-                    for identifier, path in paths.items()]
+            runs = []
+            for identifier, path in paths.items():
+                row = self._status_row(identifier, path)
+                row['watchdog_health'] = self._read_watchdog_health(path)
+                if (row['state'] == 'unknown' and self._has_driver_marker(path)
+                        and self._database_footprint(path) <= _LIST_SNAPSHOT_MAX_BYTES):
+                    detail = self._get(identifier, path)
+                    for key in ('state', 'acceptance_status', 'active_steps', 'step_counts',
+                                'updated_at', 'observed_at', 'stale', 'error', 'deadline_epoch',
+                                'agent_assignments', 'workflow_version', 'generation', 'revision'):
+                        if key in detail:
+                            row[key] = detail[key]
+                runs.append(self._with_driver_health(row, path))
             return sorted(runs, key=lambda row: (row['state'] in {'running', 'waiting'}, row['created_at']), reverse=True)
 
     def get_run(self, identifier):
@@ -806,10 +1115,24 @@ class ProgressStore:
             path = self._discover().get(identifier)
             if path is None:
                 raise KeyError(identifier)
-            return self._with_driver_health(self._status_row(identifier, path), path)
+            status_row = self._status_row(identifier, path)
+            large = False
+            try:
+                large = self._database_footprint(path) > _LIST_SNAPSHOT_MAX_BYTES
+            except Exception:
+                large = False
+            detail = self._large_detail(identifier, path) if large else self._get(identifier, path)
+            merged = dict(status_row)
+            merged.update(detail)
+            for key in ('execution', 'availability', 'current_wait', 'last_code_change',
+                        'last_successful_authenticated_verification', 'active_tasks', 'recovery'):
+                if key not in detail and key in status_row:
+                    merged[key] = status_row[key]
+            merged['watchdog_health'] = detail.get('watchdog_health') or self._read_watchdog_health(path)
+            return self._with_driver_health(merged, path)
 
     def get_evidence(self, identifier):
-        """Read one selected Run's bounded SDK evidence at most once per minute."""
+        """Read one selected Run's bounded SDK evidence cleanly without opening RW runtime."""
         with self._lock:
             path = self._discover().get(identifier)
             if path is None:
@@ -818,25 +1141,282 @@ class ProgressStore:
             cached = self._evidence_cache.get(identifier)
             if (cached is not None and cached[1] == str(path)
                     and cached[2].get('run_id') == header['run_id']
-                    and time.monotonic() - cached[0] < 60):
+                    and time.monotonic() - cached[0] < 30):
                 return deepcopy(cached[2])
-        from .operations import MigrationOperations
-        observed = MigrationOperations().status(path, header['run_id'])
-        summary = observed.snapshot.get('status_summary', {})
-        value = {
-            'run_id': _safe(observed.run_id, 150),
-            'source': 'dispatcher-sdk bounded status',
-            'revision': summary.get('revision'),
-            'observed_at': summary.get('observed_at'),
-            'stale': summary.get('stale', True),
-            'last_code_change': summary.get('last_code_change'),
-            'last_successful_authenticated_verification': summary.get(
-                'last_successful_authenticated_verification'),
-            'current_wait': summary.get('current_wait'),
-        }
+            if not self._sdk_checked:
+                sdk_release()
+                self._sdk_checked = True
+            with self._snapshot(identifier, path) as run_root:
+                report = inspect_storage(run_root)
+                if not report['compatible']:
+                    raise ProgressReadError('运行数据库格式不兼容或已损坏。')
+                snapshot = read_run_snapshot_readonly(run_root, header['run_id'])
+        value = self._project_evidence_from_snapshot(path, header, snapshot)
         with self._lock:
             self._evidence_cache[identifier] = (time.monotonic(), str(path), value)
         return deepcopy(value)
+
+    def _project_evidence_from_snapshot(self, path, header, snapshot):
+        now = time.time()
+        tasks = snapshot.get('tasks') or {}
+        waits = snapshot.get('waits') or {}
+
+        def _latest_match(stage_names):
+            best_ts = -1.0
+            best_stage = None
+            for task in tasks.values():
+                for att in task.get('attempts') or ():
+                    if att.get('state') != 'succeeded':
+                        continue
+                    val = (att.get('result') or {}).get('value') or {}
+                    if not isinstance(val, dict) or val.get('status', 'completed') != 'completed':
+                        continue
+                    stage = (att.get('command') or {}).get('payload', {}).get('stage_id') or val.get('stage_id')
+                    if stage in stage_names:
+                        ts = self._finite_number((att.get('kernel_snapshot') or {}).get('updated_at')) or now
+                        if ts >= best_ts:
+                            best_ts = ts
+                            best_stage = stage
+            if best_stage is None:
+                return {'status': 'none', 'selection_complete': True, 'stale': False,
+                        'source': 'dispatcher-sdk snapshot', 'observed_at': now}
+            return {'status': 'observed', 'selection_complete': True, 'stale': False,
+                    'source': f'dispatcher-sdk ({_LABELS.get(best_stage, _safe(best_stage, 40))})',
+                    'observed_at': best_ts}
+
+        open_waits = [w for w in waits.values() if isinstance(w, dict) and w.get('state') == 'open']
+        ctrl = self._read_raw_watchdog_control(path)
+        from .lifecycle import read_driver_observation_readonly
+        obs = read_driver_observation_readonly(path, header.get('run_id'))
+        hist = obs.get('driver_history') if isinstance(obs.get('driver_history'), dict) else {}
+        latest_task_ts = None
+        for t_row in tasks.values():
+            for a_row in (t_row.get('attempts') or ()):
+                t_up = self._finite_number((a_row.get('kernel_snapshot') or {}).get('updated_at'))
+                if t_up is not None and (latest_task_ts is None or t_up > latest_task_ts):
+                    latest_task_ts = t_up
+        is_stopped_or_terminal = (
+            snapshot.get('state') in _TERMINAL
+            or bool(ctrl and ctrl.get('suppressed'))
+            or (not obs.get('lease_held') and bool(hist.get('released_at')))
+        )
+        wait_ts = (
+            (
+                self._finite_number(hist.get('released_at'))
+                or self._finite_number((ctrl or {}).get('at'))
+                or latest_task_ts
+                or self._finite_number(header.get('started_at'))
+                or now
+            )
+            if is_stopped_or_terminal
+            else now
+        )
+        wait_samples = [
+            {
+                'reason': _safe((w.get('payload') or {}).get('reason') or w.get('kind') or '等待中', 200),
+                'stage': _safe((w.get('payload') or {}).get('scope_key') or '', 80),
+                'source': 'dispatcher-sdk waits',
+                'observed_at': wait_ts,
+                'stale': bool(is_stopped_or_terminal),
+            }
+            for w in open_waits[:_MAX_WEB_SAMPLES]
+        ]
+        wait_status = ('historical_open' if (open_waits and is_stopped_or_terminal)
+                       else 'open' if open_waits else 'none')
+        return {
+            'run_id': _safe(header['run_id'], 150),
+            'source': 'dispatcher-sdk snapshot',
+            'revision': self._metric(snapshot.get('revision')),
+            'observed_at': now,
+            'stale': False,
+            'last_code_change': _latest_match({'codemod', 'coder', 'development_integrate', 'code_cleanup', 'final_cleanup'}),
+            'last_successful_authenticated_verification': _latest_match({
+                'early_compile', 'test_prepare_check', 'independent_fixture_smoke', 'target_fixture_smoke',
+                'target_build', 'test_execute', 'acceptance_build', 'client_smoke', 'artifact_test_execute',
+            }),
+            'current_wait': {
+                'status': wait_status,
+                'source': 'dispatcher-sdk waits',
+                'observed_at': wait_ts,
+                'stale': bool(open_waits and is_stopped_or_terminal),
+                'samples': wait_samples,
+                **({
+                    'detail': '实例已停止或封存，此为停止前未释放的历史等待记录（非当前活跃等待）。',
+                } if (open_waits and is_stopped_or_terminal) else {}),
+            },
+        }
+
+    def _inspect_opencode_db(self, run_root, state_dir, instance_id, session_id):
+        if not instance_id:
+            return None
+        inst_dir = state_dir / 'instances' / instance_id / 'runtime'
+        try:
+            self._contained(inst_dir)
+        except ProgressReadError:
+            return None
+        if not inst_dir.is_dir():
+            return None
+        scope_dirs = [d for d in sorted(inst_dir.iterdir()) if d.is_dir() and not d.is_symlink()]
+        oc_db = None
+        for sd in scope_dirs:
+            candidate = sd / 'data' / 'opencode' / 'opencode.db'
+            if candidate.is_file() and not candidate.is_symlink():
+                oc_db = candidate
+                break
+        if oc_db is None:
+            return None
+        try:
+            self._contained(oc_db)
+            conn = sqlite3.connect(oc_db.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.5)
+        except Exception:
+            return None
+        try:
+            tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            msgs = int(conn.execute('SELECT count(*) FROM message').fetchone()[0]) if 'message' in tbls else 0
+            parts = int(conn.execute('SELECT count(*) FROM part').fetchone()[0]) if 'part' in tbls else 0
+            recent_events = []
+            last_updated = None
+            if 'part' in tbls:
+                pcols = [c[1] for c in conn.execute('PRAGMA table_info(part)').fetchall()]
+                rows = conn.execute('SELECT * FROM part ORDER BY rowid DESC LIMIT 10').fetchall()
+                for row in reversed(rows):
+                    pd = dict(zip(pcols, row))
+                    ts_ms = self._finite_number(pd.get('time_updated'))
+                    if ts_ms is not None:
+                        ts_sec = ts_ms / 1000.0 if ts_ms > 1e12 else ts_ms
+                        if last_updated is None or ts_sec > last_updated:
+                            last_updated = ts_sec
+                    raw_data = pd.get('data')
+                    if not isinstance(raw_data, str):
+                        continue
+                    try:
+                        d = json.loads(raw_data)
+                    except Exception:
+                        continue
+                    tp = d.get('type')
+                    if tp == 'tool':
+                        st = d.get('state') or {}
+                        inp = st.get('input') if isinstance(st.get('input'), dict) else {}
+                        raw_target = inp.get('path') or inp.get('command') or ''
+                        if isinstance(raw_target, str) and raw_target.startswith(str(run_root) + '/'):
+                            raw_target = raw_target[len(str(run_root)) + 1:]
+                        recent_events.append({
+                            'kind': 'tool',
+                            'tool': _safe(d.get('tool'), 60),
+                            'status': _safe(st.get('status'), 24) or 'unknown',
+                            'target': _safe(raw_target, 120) or None,
+                            'at': (ts_ms / 1000.0 if ts_ms and ts_ms > 1e12 else ts_ms),
+                        })
+                    elif tp == 'reasoning':
+                        recent_events.append({'kind': 'reasoning', 'tool': '推理思考', 'status': 'active', 'target': None,
+                                              'at': (ts_ms / 1000.0 if ts_ms and ts_ms > 1e12 else ts_ms)})
+                    elif tp == 'step-finish':
+                        recent_events.append({'kind': 'step', 'tool': '回合完成', 'status': _safe(d.get('reason'), 24) or 'done',
+                                              'target': None, 'at': (ts_ms / 1000.0 if ts_ms and ts_ms > 1e12 else ts_ms)})
+            return {'messages': msgs, 'parts': parts, 'last_updated': last_updated,
+                    'recent_events': recent_events[-6:], 'session_id': _safe(session_id, 64)}
+        except Exception:
+            return None
+        finally:
+            conn.close()
+
+    def _scan_agent_db(self, run_root, db_path):
+        try:
+            self._contained(db_path)
+            if not db_path.is_file():
+                return []
+            conn = open_sdk_state_readonly(db_path)
+        except Exception:
+            return []
+        entries = []
+        state_dir = db_path.parent
+        try:
+            tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if 'sdk_invocations' not in tbls:
+                return []
+            rows = conn.execute(
+                'SELECT invocation_id, request_id, agent, state, session_id, created_at '
+                'FROM sdk_invocations ORDER BY created_at DESC LIMIT 32'
+            ).fetchall()
+            for inv_id, req_id, agent, st, sess_id, created_at in rows:
+                req_id = req_id or ''
+                oc = self._inspect_opencode_db(run_root, state_dir, None, sess_id)
+                entries.append({
+                    'request_id': _safe(req_id, 180),
+                    'invocation_id': _safe(inv_id, 64),
+                    'agent': _safe(agent, 64),
+                    'label': _LABELS.get(agent, _safe(agent, 64)),
+                    'state': _safe(st, 32) or 'unknown',
+                    'created_at': self._finite_number(created_at),
+                    'session_id': _safe(sess_id, 64) or None,
+                    'working_goal': None,
+                    'opencode': oc,
+                })
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        return entries
+
+    def get_live_agents(self, identifier):
+        """Read-only snapshot of MountedAgents, OpenCode tool activity, and watchdog supervision."""
+        with self._lock:
+            path = self._discover().get(identifier)
+            if path is None:
+                raise KeyError(identifier)
+            header = self._read_header(path, max_bytes=_MAX_STATUS_HEADER_BYTES)
+            cached = self._live_cache.get(identifier)
+            if cached is not None and time.monotonic() - cached[0] < 2.0:
+                return deepcopy(cached[1])
+        state_db = sdk_state_db_path(path)
+        all_agents = self._scan_agent_db(path, state_db) if state_db.is_file() else []
+        all_agents.sort(key=lambda item: float(
+            (item.get('opencode') or {}).get('last_updated') or item.get('created_at') or 0.0
+        ), reverse=True)
+        terminal = {'succeeded', 'failed', 'cancelled', 'dead'}
+        active_agents = [a for a in all_agents if a['state'] not in terminal]
+        recent_agents = [a for a in all_agents if a['state'] in terminal][:8]
+        wd_health = self._read_watchdog_health(path)
+        is_suppressed = bool(wd_health and wd_health.get('suppressed'))
+        wd_raw = self._read_bounded_json(path / 'artifacts' / 'watchdog' / 'state.json', max_bytes=131072) or {}
+        raw_incidents = []
+        for iid, ep in (wd_raw.get('episodes') or {}).items():
+            if not isinstance(ep, dict):
+                continue
+            req = ep.get('request') or {}
+            custody_open = bool(ep.get('custody_open'))
+            effective_open = custody_open and not is_suppressed
+            started_at = self._finite_number(ep.get('started_at')) or 0.0
+            raw_incidents.append((
+                (1 if effective_open else 0, 1 if custody_open else 0, started_at, str(iid)),
+                {
+                    'incident_id': _safe(iid, 120),
+                    'status': _safe(ep.get('status'), 32) or 'unknown',
+                    'scope_key': _safe(ep.get('scope_key'), 80) or 'global',
+                    'target_task_id': _safe(req.get('target_task_id'), 120) or None,
+                    'reason': _safe(req.get('reason'), 200) or None,
+                    'supervisor_task_id': _safe(ep.get('supervisor_task_id'), 80) or None,
+                    'custody_open': effective_open,
+                    'raw_custody_open': custody_open,
+                    'historical': not effective_open,
+                    'started_at': started_at or None,
+                },
+            ))
+        raw_incidents.sort(key=lambda pair: pair[0], reverse=True)
+        incidents = [item for _, item in raw_incidents]
+        result = {
+            'run_id': _safe(header['run_id'], 150),
+            'observed_at': time.time(),
+            'watchdog': wd_health,
+            'active_agents': active_agents,
+            'recent_agents': recent_agents,
+            'incidents': incidents[:16],
+            'open_incident_count': sum(1 for item in incidents if item['custody_open']),
+            'historical_incident_count': sum(1 for item in incidents if item['historical']),
+        }
+        with self._lock:
+            self._live_cache[identifier] = (time.monotonic(), result)
+        return deepcopy(result)
 
     @staticmethod
     def _task_view(task):
@@ -885,23 +1465,16 @@ class ProgressStore:
             if not self._sdk_checked:
                 sdk_release()
                 self._sdk_checked = True
-            with self._snapshot(identifier, path) as snapshot_path:
-                report = inspect_storage(snapshot_path)
-                if not report['compatible'] or report['orchestrator_schema'] != 4:
+            with self._snapshot(identifier, path) as run_root:
+                report = inspect_storage(run_root)
+                if not report['compatible']:
                     raise ProgressReadError('运行数据库格式不兼容或已损坏。')
-                sdk = Orchestrator(snapshot_path, None)
-                try:
-                    summary = sdk.get_run_summary(header['run_id'])
-                    if summary.get('run_id') != header['run_id']:
-                        raise ProgressReadError('SDK 任务详情身份不匹配。')
-                    try:
-                        task = sdk.get_task(header['run_id'], task_id)
-                    except Exception as error:
-                        if 'unknown task' in str(error).lower():
-                            raise KeyError(task_id) from error
-                        raise
-                finally:
-                    sdk.close()
+                snapshot = read_run_snapshot_readonly(run_root, header['run_id'])
+                if snapshot.get('run_id') != header['run_id']:
+                    raise ProgressReadError('SDK 任务详情身份不匹配。')
+                task = (snapshot.get('tasks') or {}).get(task_id)
+                if task is None:
+                    raise KeyError(task_id)
             return {
                 'run_id': _safe(header['run_id'], 150),
                 'task': self._task_view(task),
@@ -912,31 +1485,62 @@ class ProgressStore:
 
     @staticmethod
     def _with_driver_health(row, path):
-        # Health must be refreshed even when the SDK fingerprint is unchanged:
-        # a dead driver cannot update the database to invalidate its cache.
-        from .runner import read_driver_health
-        from .run_monitor import _runner_health, driver_namespace_match, process_alive
+        from .lifecycle import read_driver_observation_readonly
+        from .run_monitor import _runner_health, driver_namespace_match, driver_snapshot_from_observation, process_alive
+
         row = deepcopy(row)
         row['execution_state'] = row['state']
+        obs = {}
         try:
-            snapshot = read_driver_health(path)
+            now = time.time()
+            obs = read_driver_observation_readonly(path)
+            snapshot = driver_snapshot_from_observation(obs, now=now)
             if snapshot is None:
-                row['runner_health'] = (_runner_health(
-                    driver_alive=False, run_state=row['state'], now=time.time())
+                row['runner_health'] = (
+                    _runner_health(driver_alive=False, run_state=row['state'], now=now)
                     if row['state'] in _TERMINAL
-                    else {'status': 'unknown', 'reason': 'heartbeat_missing'})
-                return row
-            namespace_match = driver_namespace_match(snapshot)
-            row['runner_health'] = _runner_health(
-                driver_alive=(namespace_match is not False and process_alive(
-                    snapshot['pid'], snapshot['birth'])),
-                run_state=row['state'], now=time.time(), snapshot=snapshot,
-                namespace_match=namespace_match)
-            if row['state'] in {'running', 'waiting'} and row['runner_health']['status'] in {'interrupted', 'unresponsive'}:
-                row['state'] = 'interrupted'
-                row['active_steps'] = ['执行驱动失联；需核对恢复状态，不能直接重跑任务。']
+                    else {'status': 'unknown', 'reason': 'heartbeat_missing'}
+                )
+            else:
+                namespace_match = driver_namespace_match(snapshot)
+                alive = namespace_match is not False and (
+                    (snapshot.get('birth') == 'lease-held' and snapshot.get('status') == 'running')
+                    or process_alive(snapshot.get('pid'), snapshot.get('birth'))
+                )
+                row['runner_health'] = _runner_health(
+                    driver_alive=alive, run_state=row['state'], now=now,
+                    snapshot=snapshot, namespace_match=namespace_match,
+                )
+                if row['state'] in {'running', 'waiting'} and row['runner_health']['status'] in {'interrupted', 'unresponsive'}:
+                    row['state'] = 'interrupted'
+                    row['active_steps'] = ['执行驱动失联；需核对恢复状态，不能直接重跑任务。']
         except (OSError, ValueError, RuntimeError):
             row['runner_health'] = {'status': 'unknown', 'reason': 'heartbeat_unavailable'}
+        ctrl = ProgressStore._read_raw_watchdog_control(path)
+        if (
+            ctrl is not None
+            and ctrl.get('suppressed') is True
+            and row.get('state') not in _TERMINAL
+            and (row.get('runner_health') or {}).get('status') in {'interrupted', 'unresponsive', 'stopped', 'unknown'}
+        ):
+            reason = ctrl.get('reason')
+            row['state'] = 'superseded' if str(reason or '').startswith('superseded') else 'stopped'
+            row['active_steps'] = []
+            row['runner_health'] = {
+                **(row.get('runner_health') or {}),
+                'status': 'stopped',
+                **({'reason': reason} if reason else {}),
+            }
+        wd_marker = ProgressStore._read_raw_bounded_json(Path(path) / 'desktop-watchdog-state.json', max_bytes=65536)
+        obs_err = obs.get('error') if isinstance(obs, dict) else None
+        underlying_err = (obs_err.get('message') if isinstance(obs_err, dict) else None) or (wd_marker.get('error') if isinstance(wd_marker, dict) else None)
+        if underlying_err:
+            safe_underlying = _safe(underlying_err, 300)
+            row['underlying_error'] = safe_underlying
+            if not row.get('error') or row.get('error') == '尚无监控状态记录。':
+                row['error'] = safe_underlying
+            elif safe_underlying and safe_underlying not in str(row.get('error')):
+                row['error'] = _safe(f"{row['error']} · 底层异常：{safe_underlying}", 300)
         return row
 
     def _summary(self, root, ref):
@@ -970,8 +1574,7 @@ class ProgressStore:
                         continue
                     # Existing public final messages supplement only absent or
                     # generic summaries. Logs, prompts and arbitrary refs are excluded.
-                    generic = step['result'] in {'暂无结果', 'completed', 'agent completed',
-                                                  'agent assignment completed', 'coding agent completed', 'fixture result'}
+                    generic = step['result'] in _GENERIC_RESULTS
                     if generic:
                         root = self._discover().get(identifier)
                         if root is None:
@@ -982,9 +1585,11 @@ class ProgressStore:
                             except (OSError, ValueError, UnicodeError):
                                 step['summary_error'] = '已有摘要不可用（引用无效、校验失败或文件过大）'
                                 continue
-                            if summary:
+                            if summary and summary.strip() != NO_FINAL_AGENT_MESSAGE:
                                 step['result'] = summary
                                 step.pop('summary_error', None)
                                 break
+                        if step['result'] == NO_FINAL_AGENT_MESSAGE:
+                            step['result'] = '暂无结果'
                     return step
             raise KeyError(step_id)

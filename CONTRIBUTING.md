@@ -14,7 +14,9 @@ ModPort 接受针对代码和文档的改进。提交前请确认你有权提供
 
 实现位于 `src/modport/`，测试位于 `tests/`，Electron 壳位于 `desktop/`。
 当前文档见 [docs/README.md](docs/README.md)；不要从 `legacy/` 引入旧部署
-代码或将历史证据当作当前验证结果。运行时规则与 `docs/` 的对应文件需同步。
+代码或将历史证据当作当前验证结果。运行时规则位于 `src/modport/rules/`；
+修改用户可见行为时同步 `docs/` 中的使用说明。内部计划、复盘与验证记录
+放入本地 `devdoc/`，不提交到公开仓库。
 
 先按 README 安装依赖，再运行受影响的测试，例如：
 

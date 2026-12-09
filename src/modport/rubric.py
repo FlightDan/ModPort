@@ -59,17 +59,16 @@ def acceptance_rubric(*, workflow_version: int = 0) -> dict[str, Any]:
                 "statement": "A failed test or rejected review must be fixed without deleting discovered behavior, weakening assertions, inventing evidence, or granting a waiver.",
             },
         ],
-        "test_evidence_schema": characterization_evidence_schema(),
     }
-    if workflow_version >= 34:
-        payload["rubric_version"] = 5
-        payload["test_evidence_schema"] = characterization_evidence_schema(workflow_version=workflow_version)
-        for rule in payload["rules"]:
-            if rule["id"] == "tests-are-executable-and-falsifiable":
-                rule["statement"] = ("Declared target tasks must exercise the source-derived behavior requirements "
-                    "and fail when an assertion is violated. Source functionality is user-confirmed; "
-                    "source runtime tests are not required. Missing, skipped, NO-SOURCE or reporting-only "
-                    "target cases do not establish runtime acceptance.")
+    payload["rubric_version"] = 5
+    payload["test_evidence_schema"] = characterization_evidence_schema()
+    for rule in payload["rules"]:
+        if rule["id"] == "tests-are-executable-and-falsifiable":
+            rule["statement"] = ("Declared target tasks must exercise the source-derived behavior requirements "
+                "and fail when an assertion is violated. Source functionality is user-confirmed; "
+                "source runtime tests are not required. Missing, skipped, NO-SOURCE or reporting-only "
+                "target cases do not establish runtime acceptance.")
+    del workflow_version
     payload["rubric_sha256"] = sha256(canonical_json(payload).encode("utf-8")).hexdigest()
     return payload
 

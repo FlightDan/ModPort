@@ -15,7 +15,9 @@ from .platform_files import file_os as os
 from pathlib import Path
 import stat
 from typing import Any
+import threading
 import uuid
+from collections import OrderedDict
 
 
 INLINE_LIMIT = 64 * 1024
@@ -346,7 +348,47 @@ def store_raw(root: str | os.PathLike[str], raw_bytes: bytes) -> str:
     return _write_blob(root_path, chunks, identity=_identity(document))
 
 
-def load_data(root: str | os.PathLike[str], serialized: str) -> dict[str, Any]:
+_CACHE_ENTRIES = 256
+_CACHE_BYTES = 128 * 1024 * 1024
+_cache: "OrderedDict[tuple, bytes]" = OrderedDict()
+_cache_bytes = 0
+_cache_lock = threading.Lock()
+
+
+def _blob_stat(root_path: Path, name: str):
+    try:
+        info = (root_path / _BLOB_DIRECTORY / name).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _cache_get(key):
+    with _cache_lock:
+        raw = _cache.get(key)
+        if raw is not None:
+            _cache.move_to_end(key)
+        return raw
+
+
+def _cache_put(key, raw: bytes) -> None:
+    global _cache_bytes
+    if len(raw) > _CACHE_BYTES // 4:
+        return
+    with _cache_lock:
+        previous = _cache.pop(key, None)
+        if previous is not None:
+            _cache_bytes -= len(previous)
+        _cache[key] = raw
+        _cache_bytes += len(raw)
+        while _cache and (len(_cache) > _CACHE_ENTRIES or _cache_bytes > _CACHE_BYTES):
+            _, evicted = _cache.popitem(last=False)
+            _cache_bytes -= len(evicted)
+
+
+def load_data(root: str | os.PathLike[str], serialized: str, *, cache: bool = True) -> dict[str, Any]:
     """Load inline audit data or verify and restore an external blob reference."""
     document = _parse_serialized(serialized)
     reference = _inspect_document(document)
@@ -356,19 +398,30 @@ def load_data(root: str | os.PathLike[str], serialized: str) -> dict[str, Any]:
         return document
 
     root_path = _checked_root(root, create=False)
-    try:
-        root_fd, blob_fd = _directory_descriptors(root_path, create=False)
-    except OSError as exc:
-        raise AuditStorageError("audit blob directory is missing or unsafe") from exc
-    try:
-        raw, _ = _verify_blob(
-            blob_fd, f"{reference['sha256']}.json.gz",
-            checksum=reference["sha256"], raw_size=reference["raw_size"],
-            gzip_size=reference["gzip_size"], collect=True,
-        )
-    finally:
-        os.close(blob_fd)
-        os.close(root_fd)
+    name = f"{reference['sha256']}.json.gz"
+    # Blobs are immutable and content addressed. A previously verified blob is
+    # reused only while the same filesystem object is still present.
+    info = _blob_stat(root_path, name)
+    key = (str(root_path), reference["sha256"], reference["raw_size"],
+           reference["gzip_size"], info)
+    raw = _cache_get(key) if cache and info is not None else None
+    if raw is None:
+        try:
+            root_fd, blob_fd = _directory_descriptors(root_path, create=False)
+        except OSError as exc:
+            raise AuditStorageError("audit blob directory is missing or unsafe") from exc
+        try:
+            collected, _ = _verify_blob(
+                blob_fd, name,
+                checksum=reference["sha256"], raw_size=reference["raw_size"],
+                gzip_size=reference["gzip_size"], collect=True,
+            )
+        finally:
+            os.close(blob_fd)
+            os.close(root_fd)
+        raw = bytes(collected)
+        if cache and info is not None:
+            _cache_put(key, raw)
     try:
         restored = json.loads(raw)
     except (UnicodeDecodeError, ValueError) as exc:

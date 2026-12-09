@@ -32,7 +32,7 @@ Windows 和 Linux 用户可以直接从 **[GitHub Releases](https://github.com/F
 | Windows | 解压到本地目录，运行 `ModPort.exe` |
 | Linux | 解压到本地目录，运行 `./ModPort` |
 
-桌面包已包含 Python、OpenCode 和 Dispatcher SDK，无需另行安装这些运行时。你还需要准备 **Git、适合项目版本的 JDK，以及可用的模型服务**。Linux 项目执行需要 bubblewrap，客户端测试还需要 Xvfb；环境检查会提示缺少的依赖。
+桌面包已包含 Python 和 Dispatcher SDK（默认使用内嵌 `BashHarnessAdapter`，无需另装 OpenCode），无需另行安装这些运行时。你还需要准备 **Git、适合项目版本的 JDK，以及可用的模型服务**。Linux 项目执行需要 bubblewrap，客户端测试还需要 Xvfb；环境检查会提示缺少的依赖。
 
 1. **配置模型。** 打开右上角的“配置模型”，填写 API 地址、密钥和模型。可以分别指定困难任务与常规编码使用的模型，也可以共用一个模型。
 2. **选择项目。** 填写源码仓库与分支、标签或提交，也可以选择本地源码目录。确认源版本与目标版本，选择开发工作区。
@@ -44,9 +44,9 @@ Windows 和 Linux 用户可以直接从 **[GitHub Releases](https://github.com/F
 
 ### CLI：从终端开始
 
-CLI 适合习惯终端、远程开发或脚本调用的用户，同样支持中英文。先安装 **Python 3.10+、Node.js/npm、Git 和适合项目的 JDK**，然后按平台安装。
+CLI 适合习惯终端、远程开发或脚本调用的用户，同样支持中英文。先安装 **Python 3.10+、Git 和适合项目的 JDK**，然后按平台安装。
 
-Dispatcher SDK `0.7.1` 从其官方 Release 单独安装；下面的命令不依赖 PyPI 提供 SDK。
+单独安装 Dispatcher SDK `0.9.0.dev1`。构建输入见 [构建指南](docs/BUILDING.md)。
 
 <details>
 <summary><strong>Linux 安装命令</strong></summary>
@@ -58,12 +58,12 @@ python3 -m venv .venv
 source .venv/bin/activate
 
 python -m pip install --upgrade pip "setuptools>=77" wheel
-python -m pip install --no-deps https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.7.1/dispatcher_sdk-0.7.1-py3-none-any.whl
+git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
+python -m pip wheel --no-deps ./dispatcher-sdk -w .
+python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
 python -m pip install --no-deps -e .
 python -m pip check
 
-npm install -g opencode-ai@1.18.32
-opencode auth login
 modport --lang zh-CN --help
 ```
 
@@ -80,12 +80,12 @@ cd ModPort
 py -3 -m venv .venv
 
 .\.venv\Scripts\python.exe -m pip install --upgrade pip "setuptools>=77" wheel
-.\.venv\Scripts\python.exe -m pip install --no-deps https://github.com/FlightDan/dispatcher-sdk/releases/download/v0.7.1/dispatcher_sdk-0.7.1-py3-none-any.whl
+git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
+.\.venv\Scripts\python.exe -m pip wheel --no-deps ./dispatcher-sdk -w .
+.\.venv\Scripts\python.exe -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
 .\.venv\Scripts\python.exe -m pip install --no-deps -e .
 .\.venv\Scripts\python.exe -m pip check
 
-npm install -g opencode-ai@1.18.32
-opencode auth login
 .\.venv\Scripts\modport.exe --lang zh-CN --help
 ```
 
@@ -93,7 +93,7 @@ opencode auth login
 
 </details>
 
-通过 OpenCode 配置所选模型服务后，查看并调整 ModPort 的模型设置：
+配置所选模型服务与凭据后（默认使用内嵌 `BashHarnessAdapter`，如显式选用 OpenCode 适配器可另行安装 `opencode-ai@1.19.6`），查看并调整 ModPort 的模型设置：
 
 ```bash
 modport models show
@@ -166,13 +166,13 @@ modport status --run-dir /path/to/run --run-id RUN_ID --detail
 
 迁移涉及版本研究、依赖适配、代码修改和行为验证，任务之间既有独立工作，也有先后依赖。ModPort 将这些关系组织成可执行的工作流，让 Agent 在各自明确的任务范围内推进工作。
 
-底层由 **[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** 管理执行与调度，ModPort 负责迁移流程、任务上下文与产物交接，OpenCode 承载具体 Agent 任务。每个编码任务由自己的 Agent 承担，并可在权限和预算范围内使用子 Agent。
+底层由 **[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** 管理执行与调度，ModPort 负责迁移流程、任务上下文与产物交接，默认通过内嵌 `BashHarnessAdapter`（亦可选配 OpenCode 适配器）承载具体 Agent 任务。每个编码任务由自己的 Agent 承担，并可在权限和预算范围内使用子 Agent。
 
 | 分工 | 做什么 |
 | --- | --- |
-| 研究与规划 | 阅读源码与版本资料，梳理行为需求，把迁移拆成带依赖关系的任务 |
+| 研究与规划 | 阅读源码与版本资料，生成静态清单并把迁移拆成带依赖关系的任务 |
 | 并行编码 | 在各自工作区完成修改，交付可集成的改动与任务结果 |
-| 集成与验证 | 合并改动、整理代码、构建项目，并执行目标版本测试 |
+| 集成与硬门禁 | 合并改动、整理代码、编译打包，并通过静态清单对齐与通用 NeoForge 双端探针 |
 | 独立审查与监督 | 检查改动、调查失败原因与停滞，按工作流发起修复或恢复 |
 
 这套设计希望同时解决三件事：**缩短串行等待、减少人工接管、控制模型成本。** 你可以为规划、编码、监督、审查和摘要配置不同模型与思考强度，在复杂决策上投入更多能力，让范围明确的工作由经济模型承担。实际费用取决于项目复杂度、模型价格与修复次数。
@@ -184,7 +184,7 @@ modport status --run-dir /path/to/run --run-id RUN_ID --detail
 - **本地源码与独立工作区。** 可以从远程仓库或本地目录开始，选择 Git worktree、目录副本或明确确认后直接在原目录开发。本地源码同样会发送给所配置的模型服务。
 - **迁移知识复用。** 使用迁移规则、skill 和社区 Wiki 研究包，为新任务提供版本资料；也可以审阅研究草稿，贡献回社区。详见[迁移知识库与贡献](docs/WIKI_KNOWLEDGE.md)。
 - **冲突修复与异常恢复。** 集成遇到实际冲突时，在隔离工作区交给 Agent 修复，再回到原集成阶段合并。驱动或主管意外退出后，恢复流程保留原时限与累计预算；执行页分别显示任务调度状态和实际进程状态。
-- **保留构建与测试结果。** 将目标测试映射回源码行为需求，区分构建成功和行为验证通过。必需用例须实际执行并通过；跳过或缺失的用例不会算作通过。
+- **硬门禁与待验证清单。** 由宿主直接执行编译打包、静态清单对齐与通用 NeoForge 服务端/客户端探针硬门禁；通过后将 `hard_gates_status` 标记为 `passed`，同时以 `acceptance_status: unverified` 和 `pending_verification` 如实保留待人工验证的定制游戏语义。
 - **只读进度页面。** 使用 `modport web` 查看已保存的运行，方便远程了解进度。配置方式见下方说明。
 
 <details>
@@ -212,7 +212,7 @@ modport web --host 127.0.0.1 --password-file /path/to/password-file
 
 </details>
 
-进一步了解：[桌面版说明](docs/DESKTOP.md) · [工作流](docs/WORKFLOW.md) · [Agent 规则](docs/AGENT_RULES.md) · [运行证据](docs/EVIDENCE_PROTOCOL.md) · [完整文档索引](docs/README.md)
+进一步了解：[桌面版说明](docs/DESKTOP.md) · [工作流](docs/WORKFLOW.md) · [运行证据](docs/EVIDENCE_PROTOCOL.md) · [完整文档索引](docs/README.md)
 
 ## Roadmap
 

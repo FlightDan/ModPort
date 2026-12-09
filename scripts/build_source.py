@@ -20,9 +20,8 @@ PROJECT_FILES = (
     'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
     'desktop/package.json', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/i18n.cjs', 'desktop/updates.cjs',
     'scripts/build_source.py', 'scripts/build_desktop.py',
-    'docs/README.md', 'docs/WORKFLOW.md', 'docs/AGENT_RULES.md', 'docs/EVIDENCE_PROTOCOL.md',
-    'docs/DESKTOP.md', 'docs/DESKTOP_API.md', 'docs/DRIVER_LEASE.md',
-    'docs/RELEASING.md', 'docs/WIKI_KNOWLEDGE.md',
+    'docs/README.md', 'docs/WORKFLOW.md', 'docs/EVIDENCE_PROTOCOL.md',
+    'docs/DESKTOP.md', 'docs/BUILDING.md', 'docs/WIKI_KNOWLEDGE.md',
 )
 SOURCE_SUFFIXES = {'.py', '.md', '.json', '.js', '.cjs', '.css', '.html', '.ts', '.sh', '.java', '.typed'}
 EXCLUDED_DIRECTORIES = {'__pycache__', '.git', '.aws', '.ssh', '.codex', 'node_modules'}

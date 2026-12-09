@@ -26,6 +26,7 @@ SENSITIVE_NAMES = frozenset({
     'host-runtime', 'model-settings', 'source-snapshots',
     'kernel.sqlite3', 'kernel.sqlite3-wal', 'kernel.sqlite3-shm',
     'orchestrator.sqlite3', 'orchestrator.sqlite3-wal', 'orchestrator.sqlite3-shm',
+    'state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm',
     'desktop.sqlite3', 'desktop.sqlite3-wal', 'desktop.sqlite3-shm',
 })
 ENV_EXAMPLES = frozenset({'.env.example', '.env.sample', '.env.template'})
@@ -68,7 +69,7 @@ def _directory(path):
         file_os.close(descriptor)
 
 
-def workspace_inventory(workspace: Path) -> tuple[dict[Path, bool], dict[Path, bool]]:
+def workspace_inventory(workspace: Path, *, source_selection=None) -> tuple[dict[Path, bool], dict[Path, bool]]:
     """Return visible/excluded relative paths with their directory flag.
 
     Reject links, special objects and visible hard links; never list excluded
@@ -94,12 +95,19 @@ def workspace_inventory(workspace: Path) -> tuple[dict[Path, bool], dict[Path, b
                     if any(ord(char) < 32 for char in name):
                         raise ValueError('workspace filename contains control characters')
                     child = relative / name
+                    if child.parts[:2] == ('.modport', 'caches'):
+                        excluded[child] = True
+                        continue
                     info = file_os.stat(name, dir_fd=directory, follow_symlinks=False)
                     is_directory = stat.S_ISDIR(info.st_mode)
                     if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
                             or not (is_directory or stat.S_ISREG(info.st_mode))):
                         raise ValueError(f'unsafe workspace object: {child.as_posix()}')
                     if sensitive_name(name):
+                        excluded[child] = is_directory
+                        continue
+                    if (source_selection is not None
+                            and source_selection.exclusion(child.as_posix(), directory=is_directory)):
                         excluded[child] = is_directory
                         continue
                     if not is_directory:
@@ -264,7 +272,9 @@ def create_build_stage(source: Path, private: Path) -> tuple[Path, Path]:
     stage, baseline = private / 'workspace', private / 'baseline'
     stage.mkdir(mode=0o700)
     baseline.mkdir(mode=0o700)
-    visible, _ = workspace_inventory(source)
+    from .source_selection import SourceSelection
+    selection = SourceSelection.from_workspace(source, purpose='build_staging')
+    visible, _ = workspace_inventory(source, source_selection=selection)
     deadline = time.monotonic() + INVENTORY_SECONDS
     total = 0
     for relative, directory in visible.items():
@@ -382,6 +392,8 @@ def sync_build_stage(source: Path, stage: Path, baseline: Path) -> None:
     """
     before, _ = workspace_inventory(baseline)
     after, _ = workspace_inventory(stage)
+    from .source_selection import SourceSelection
+    selection = SourceSelection.from_workspace(baseline, purpose='build_staging')
     changes, directories = [], []
     for relative in sorted(set(before) | set(after)):
         old_directory, new_directory = before.get(relative), after.get(relative)
@@ -396,12 +408,37 @@ def sync_build_stage(source: Path, stage: Path, baseline: Path) -> None:
             changes.append((relative, existed, exists))
     # Preflight every conflict before applying any change. Recheck under native
     # exclusive handles during each write so a later user edit is preserved.
+    generated_replacements = {}
     for relative, existed, _ in changes:
+        if not existed and selection.exclusion(relative.as_posix()) == 'generated_output':
+            try:
+                descriptor = safe_open(source, relative)
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    info = os.fstat(descriptor)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError('unsafe original generated output: ' + relative.as_posix())
+                    generated_replacements[relative] = info
+                finally:
+                    os.close(descriptor)
+                continue
         if not _matches_baseline(source, baseline, relative, existed):
             raise ValueError(f'concurrent workspace edit prevents build output synchronization: {relative}')
-    current, excluded = workspace_inventory(source)
+    current, excluded = workspace_inventory(source, source_selection=selection)
+    retained_directories = set()
     for relative, existed in directories:
         if not existed:
+            if selection.exclusion(relative.as_posix(), directory=True) == 'generated_output':
+                try:
+                    with _directory(source / relative):
+                        pass
+                except FileNotFoundError:
+                    pass
+                else:
+                    retained_directories.add(relative)
+                    continue
             if relative in current or relative in excluded:
                 raise ValueError(f'concurrent directory creation prevents synchronization: {relative}')
         else:
@@ -411,7 +448,7 @@ def sync_build_stage(source: Path, stage: Path, baseline: Path) -> None:
             if actual != expected or current.get(relative) is not True:
                 raise ValueError(f'concurrent or retained directory entries prevent synchronization: {relative}')
     for relative, existed in sorted(directories, key=lambda item: len(item[0].parts)):
-        if not existed:
+        if not existed and relative not in retained_directories:
             with _directory(source / relative.parent) as parent:
                 # No exist_ok: a directory created since preflight is a user
                 # change, so do not merge into or overwrite it.
@@ -421,7 +458,14 @@ def sync_build_stage(source: Path, stage: Path, baseline: Path) -> None:
         # Read potentially large stage output first. Original comparison and
         # binding checks then sit immediately before its final write/delete.
         new = _read_file(stage, relative) if exists else None
-        with _exclusive_output(source, relative, create=not existed, delete=not exists) as descriptor:
+        replacement = generated_replacements.get(relative)
+        with _exclusive_output(source, relative, create=not existed and replacement is None,
+                               delete=not exists) as descriptor:
+            if replacement is not None:
+                current_output = os.fstat(descriptor)
+                fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_mode')
+                if any(getattr(current_output, field) != getattr(replacement, field) for field in fields):
+                    raise ValueError('concurrent generated output edit prevents synchronization: ' + relative.as_posix())
             if existed and not _descriptor_matches_baseline(descriptor, baseline, relative):
                 raise ValueError(f'concurrent workspace edit prevents build output synchronization: {relative}')
             if os.name != 'nt':
@@ -587,6 +631,9 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
     git_directory = _synthetic_build_git(root, Path(worktree), stage, private)
     destination = stage if windows else '/workspace'
     options = dict(sandbox_kwargs)
+    # The caller holds one environment lease around staging, execution and
+    # output synchronization. A nested wrapper here would wait on its parent.
+    options['_defer_shared_lease'] = True
     if windows and git_directory is not None:
         options['_project_git'] = git_directory
     values = [convert_workspace_paths(value, worktree, destination, windows=windows) for value in args]
@@ -608,14 +655,9 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
     if windows:
         timeout = float(native[native.index('--timeout') + 1])
     elif timeout is None:
-        operation = options.get('operation')
-        if operation is None:
-            raise ValueError('external workspace build requires an active deadline')
-        from .execution_budget import remaining_timeout
-        deadline = operation.options.get('deadline_epoch')
-        if not isinstance(deadline, (float, int)):
-            raise ValueError('external workspace build requires a finite overall deadline')
-        timeout = remaining_timeout(operation, max(0, deadline - time.time()))
+        op_opts = getattr(options.get('operation'), 'options', None)
+        deadline = op_opts.get('deadline_epoch') if isinstance(op_opts, dict) else None
+        timeout = max(0.05, float(deadline) - time.time()) if isinstance(deadline, (float, int)) else 1800.0
     if timeout <= 0:
         raise TimeoutError('build deadline exhausted before isolated execution')
     request = {'root': str(Path(root).absolute()), 'source': str(Path(worktree).absolute()),

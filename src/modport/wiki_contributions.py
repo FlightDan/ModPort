@@ -36,7 +36,7 @@ CREDENTIAL_NOTICE = ('GitHub CLI uses the system credential store when available
     'credential store is available, GitHub CLI may save credentials in the private '
     'app authentication directory. Credentials are never included in drafts or exports.')
 _LOGIN = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z')
-_TOKEN = re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})\b')
+_TOKEN = re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|cpa-local-[A-Za-z0-9_-]{16,}|oc_sk_[A-Za-z0-9_-]{16,})\b')
 _LOCAL = re.compile(r'(?:file://|\\\\[A-Za-z0-9]|(?<![A-Za-z0-9:])//[A-Za-z0-9]|(?<![A-Za-z0-9:/])/(?![/*\s"\'`<>()])[^\s"\'`<>()]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/])')
 _SECRET_FIELD = re.compile(r'(?i)(?:authorization\s*[:=]\s*(?:bearer\s+|token\s+)?|(?:gh_token|github_token|oauth_token|access_token|api_key|password)\s*["\']?\s*[:=]\s*["\']?)[^\s,"\'}]+')
 
@@ -243,6 +243,7 @@ class GitHubContributor:
         self.auth_directory = make_private_directory(self.store.root / 'github-auth')
         self.executable = executable or shutil.which('gh')
         self._login_lock = threading.RLock()
+        self._process_cleanup_lock = threading.Lock()
         self._login = {'state': 'idle', 'verification_url': None, 'user_code': None}
         self._login_process = None
         self._login_thread = None
@@ -306,14 +307,17 @@ class GitHubContributor:
                 self._credentials.token = previous
 
     def _cleanup(self, process):
-        if os.name == 'nt':
-            process.close()
-            return
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=5)
+        with self._process_cleanup_lock:
+            if os.name == 'nt':
+                process.close()
+                return
+            if process.poll() is not None:
+                return
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
 
     def _capture(self, process, *, on_output=None):
         buffers = [bytearray(), bytearray()]
@@ -471,47 +475,58 @@ class GitHubContributor:
                 output.extend(block)
                 if len(output) > 16000:
                     del output[:-16000]
+                if self._login.get('state') == 'cancelled':
+                    return
                 text = bytes(output).decode('utf-8', errors='replace')
                 code = re.search(r'\b[A-Z0-9]{4}-[A-Z0-9]{4}\b', text)
                 if code:
                     self._login.update(state='waiting', user_code=code[0],
                                        verification_url='https://github.com/login/device')
-        buffers, threads, overflow = self._capture(process, on_output=observe)
-        timeout = False
-        error = None
         try:
-            process.wait(timeout=LOGIN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            timeout = True
-        except Exception as exception:
-            error = _redact(exception)
-        finally:
+            buffers, threads, overflow = self._capture(process, on_output=observe)
+            timeout = False
+            error = None
             try:
-                self._cleanup(process)
-                for thread in threads:
-                    thread.join(timeout=2)
-                for stream in (process.stdout, process.stderr):
-                    if not stream.closed:
-                        stream.close()
+                process.wait(timeout=LOGIN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                timeout = True
             except Exception as exception:
-                error = 'GitHub sign-in cleanup is unconfirmed: ' + _redact(exception)
-            stdin.close()
-            guard.__exit__(None, None, None)
-        identity = self.status() if process.returncode == 0 and not timeout and not error else None
-        with self._login_lock:
-            if error:
-                self._login.update(state='failed', error=error)
-            if self._login.get('state') != 'cancelled':
-                if timeout:
-                    self._login.update(state='expired', error='GitHub sign-in expired; start again')
-                elif error:
-                    self._login.update(state='failed', error=error)
-                elif identity and identity['authenticated']:
-                    self._login.update(state='authenticated', login=identity['login'])
-                else:
-                    self._login.update(state='failed', error=(identity or {}).get('error') or
-                        _redact(bytes(output).decode('utf-8', errors='replace')) or 'GitHub sign-in failed')
-            self._login_process = None
+                error = _redact(exception)
+            finally:
+                try:
+                    self._cleanup(process)
+                    for thread in threads:
+                        thread.join(timeout=2)
+                    for stream in (process.stdout, process.stderr):
+                        if not stream.closed:
+                            stream.close()
+                except Exception as exception:
+                    error = 'GitHub sign-in cleanup is unconfirmed: ' + _redact(exception)
+                stdin.close()
+                guard.__exit__(None, None, None)
+            identity = None
+            if process.returncode == 0 and not timeout and not error:
+                with self._login_lock:
+                    was_cancelled = (self._login.get('state') == 'cancelled')
+                if not was_cancelled:
+                    try:
+                        identity = self.status()
+                    except Exception as exception:
+                        error = _redact(exception)
+            with self._login_lock:
+                if self._login.get('state') != 'cancelled':
+                    if timeout:
+                        self._login.update(state='expired', error='GitHub sign-in expired; start again')
+                    elif error:
+                        self._login.update(state='failed', error=error)
+                    elif identity and identity['authenticated']:
+                        self._login.update(state='authenticated', login=identity['login'])
+                    else:
+                        self._login.update(state='failed', error=(identity or {}).get('error') or
+                            _redact(bytes(output).decode('utf-8', errors='replace')) or 'GitHub sign-in failed')
+        finally:
+            with self._login_lock:
+                self._login_process = None
 
     def login_status(self):
         with self._login_lock:
@@ -556,36 +571,46 @@ class GitHubContributor:
         finally:
             guard.__exit__(None, None, None)
 
-    def _submit_locked(self, identifier, expected_login):
+    def _save_meta_locked(self, identifier, meta):
         with FileLock(self.store.lock_path):
+            self.store._save(self.store.metadata, identifier, meta)
+
+    def _submit_locked(self, identifier, expected_login):
+        # Serialize per-draft submission without holding global store.lock across remote HTTP I/O.
+        with FileLock(self.store.root / f'.submit-{identifier}.lock'):
             current = self.status()
             if not current['authenticated']:
                 raise GitHubContributionError(current.get('error', 'Sign in to GitHub before submitting'))
             login = current['login']
             if login.lower() != expected_login.lower():
                 raise GitHubContributionError('Signed-in GitHub account changed; review and confirm the current account')
-            draft = self.store.read(identifier)
-            meta = self.store._meta(identifier)
-            if meta.get('account') and meta['account'].lower() != login.lower():
-                raise GitHubContributionError('This draft is already bound to another GitHub account')
             repo = UPSTREAM if login.lower() == UPSTREAM.split('/')[0].lower() else login + '/' + UPSTREAM.split('/')[1]
             branch = 'release/wiki-' + identifier
-            upstream = self._api('repos/' + UPSTREAM)
-            base = meta.get('base') or upstream['default_branch']
-            meta.update(status='submitting', account=login, repository=repo, branch=branch, base=base)
-            self.store._save(self.store.metadata, identifier, meta)
+            with FileLock(self.store.lock_path):
+                draft = self.store.read(identifier)
+                meta = self.store._meta(identifier)
+                if meta.get('account') and meta['account'].lower() != login.lower():
+                    raise GitHubContributionError('This draft is already bound to another GitHub account')
+                # Mark submitting atomically inside store.lock BEFORE any remote HTTP I/O so
+                # concurrent store.update() calls cannot mutate the draft once submission begins.
+                meta.update(status='submitting', account=login, repository=repo, branch=branch)
+                self.store._save(self.store.metadata, identifier, meta)
             try:
+                upstream = self._api('repos/' + UPSTREAM)
+                base = meta.get('base') or upstream['default_branch']
+                meta['base'] = base
+                self._save_meta_locked(identifier, meta)
                 return self._submit(draft, meta)
             except Exception as error:
                 meta['last_error'] = self._safe_text(error)
-                self.store._save(self.store.metadata, identifier, meta)
+                self._save_meta_locked(identifier, meta)
                 raise GitHubContributionError(self._safe_text(error),
                     status_code=getattr(error, 'status_code', None)) from None
 
     def _submit(self, draft, meta):
         identifier, repo, branch = draft['id'], meta['repository'], meta['branch']
         def save():
-            self.store._save(self.store.metadata, identifier, meta)
+            self._save_meta_locked(identifier, meta)
         # Reconcile PR creation first, including lost responses and closed PRs.
         query = urlencode({'state': 'all', 'head': meta['account'] + ':' + branch, 'base': meta['base'], 'per_page': 100})
         pulls = self._api('repos/' + UPSTREAM + '/pulls?' + query)

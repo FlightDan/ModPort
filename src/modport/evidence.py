@@ -197,3 +197,29 @@ def workspace_lock(root: Path, *, blocking: bool = True, timeout_seconds=None,
 
 def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def ensure_run_directory(root: Path, directory: Path) -> Path:
+    """Create a directory one component at a time without following symlinks."""
+    root = root.resolve(strict=True)
+    try:
+        relative = directory.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("run write directory escapes the Run") from exc
+    if any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("run write directory has an unsafe path")
+
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("run write directory traverses a symlink")
+        if not current.exists():
+            current.mkdir()
+        if (current.is_symlink() or not current.is_dir()
+                or not current.resolve(strict=True).is_relative_to(root)):
+            raise ValueError("run write directory is outside the Run or not a directory")
+    return current
+
+
+_ensure_run_directory = ensure_run_directory

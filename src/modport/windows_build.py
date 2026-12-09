@@ -62,21 +62,34 @@ The source path is navigation/provenance, not an added fingerprint gate.
 def build_command(root, worktree, args, *, cache_name, java_home=None,
                   environment=None, readonly_workspace=False,
                   gradle_ro_cache=None, operation=None, timeout_seconds=None,
-                  writable_workspace_paths=(), _workspace_staged=False, _project_git=None):
+                  writable_workspace_paths=(), _workspace_staged=False, _project_git=None,
+                  _defer_shared_lease=False):
     from .windows_sandbox import SandboxMount, WindowsSandboxSpec
+    from .target_runtime import prepare_target_runtime, reject_runtime_override, TARGET_RUNTIME_MOUNT
+    reject_runtime_override(environment)
+    from .target_session import reject_nested_gradle_override
+    reject_nested_gradle_override(environment)
     if not re.fullmatch(r'[a-z][a-z0-9-]*', cache_name):
         raise ValueError('invalid isolated Gradle cache name')
     root, worktree = Path(root).absolute(), Path(worktree).absolute()
+    if gradle_ro_cache is None:
+        from .phase_dependency_cache import phase_dependency_seed_for_workspace
+        gradle_ro_cache = phase_dependency_seed_for_workspace(root, worktree)
     assert_no_reparse(worktree)
     if not _workspace_staged:
         from .local_workspace_sandbox import external_workspace, windows_stage_command
         if external_workspace(root, worktree):
-            return windows_stage_command(root, worktree, args, cache_name=cache_name,
+            staged = windows_stage_command(root, worktree, args, cache_name=cache_name,
                 java_home=java_home, environment=environment,
                 readonly_workspace=readonly_workspace, gradle_ro_cache=gradle_ro_cache,
                 operation=operation, timeout_seconds=timeout_seconds,
                 writable_workspace_paths=list(writable_workspace_paths))
-    cache = root / 'toolchains' / cache_name
+            from .shared_gradle import leased_build
+            return staged if _defer_shared_lease else leased_build(root, worktree, staged, operation)
+    from .shared_gradle import shared_layout, shared_support, leased_build
+    shared = shared_layout(root, worktree, operation)
+    storage_support = shared_support(root, shared) if shared is not None else None
+    cache = shared.gradle_user_home if shared is not None else root / 'toolchains' / cache_name
     cache.mkdir(parents=True, exist_ok=True)
     for name in ('init.gradle', 'init.gradle.kts', 'init.d'):
         if (cache / name).exists():
@@ -97,6 +110,13 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
                 'org.gradle.wrapper.GradleWrapperMain', *values[2:]]
         return list(values)
     argv = native_workload(list(args))
+    from .phase_toolchain_cache import phase_jdk_seed_support
+    java_seed = phase_jdk_seed_support(root,
+        sandbox_base=str(root / 'toolchains' / 'shared-java'))
+    if java_seed is not None and tuple(args[:2]) == ('bash', '/workspace/gradlew'):
+        from .target_session import add_shared_jdk_arguments
+        argv = native_workload([*args[:2],
+            *add_shared_jdk_arguments(args[2:], java_seed['installation_paths'])])
     python_home = None
     if argv[0] in ('python3', 'python'):
         python_home = _materialize_runtime(root, Path(sys.base_prefix).absolute(), 'python')
@@ -129,7 +149,28 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
         output.mkdir(parents=True, exist_ok=True)
         assert_no_reparse(output)
         mounts.append(SandboxMount(output, '/workspace-output-' + str(index), False))
-    extra_environment = dict(environment or {})
+    target_runtime, extra_environment = prepare_target_runtime(root, operation, environment=environment, native=True)
+    if target_runtime is not None:
+        ro_rt = bool(getattr(operation, 'stage_id', None) == 'test_recover')
+        mounts.append(SandboxMount(target_runtime, TARGET_RUNTIME_MOUNT, ro_rt))
+    if shared is not None:
+        for source, alias, readonly in ((storage_support, '/modport-storage-support', True),
+                (shared.gradle_build_cache, '/modport-build-cache', False),
+                (shared.project_build_root, '/modport-build', False),
+                (shared.project_cache_root, '/modport-project-cache', False),
+                (shared.minecraft_artifacts_root, '/modport-minecraft-artifacts', False)):
+            if source is not None:
+                mounts.append(SandboxMount(source, alias, readonly))
+        if shared.minecraft_artifacts_root is not None:
+            extra_environment['MODPORT_MINECRAFT_ARTIFACTS'] = str(shared.minecraft_artifacts_root)
+    if java_seed is not None:
+        mounts.append(SandboxMount(java_seed['seed_root'], '/modport-shared-jdks', True))
+    from .shared_gradle import shared_jdk_installations
+    installation_paths = shared_jdk_installations(shared, sandbox_home=str(cache))
+    if java_seed is not None:
+        installation_paths.extend(java_seed['installation_paths'])
+    if installation_paths:
+        extra_environment['MODPORT_GRADLE_JDK_PATHS'] = ','.join(installation_paths)
     if _project_git is not None:
         git_directory = Path(_project_git).absolute()
         if git_directory.parent.parent != root / 'toolchains' / 'local-build-stages':
@@ -149,27 +190,43 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
     if gradle_ro_cache is not None:
         mounts.append(SandboxMount(Path(gradle_ro_cache).absolute(), '/gradle-ro-cache', True))
         extra_environment['GRADLE_RO_DEP_CACHE'] = str(Path(gradle_ro_cache).absolute())
-    for folder, alias in (('harness-support', '/modport-support'), ('harness-wiring', '/modport-wiring')):
-        directory = root / 'artifacts' / folder
+    from .target_session import harness_support_directory
+    support = harness_support_directory(root, operation)
+    for directory, alias in ((support, '/modport-support'),
+                             (root / 'artifacts/harness-wiring', '/modport-wiring')):
         if directory.is_dir():
             mounts.append(SandboxMount(directory, alias, True))
-    if operation is not None and operation.options.get('artifact_runtime_directory'):
-        directory = Path(operation.options['artifact_runtime_directory']).absolute()
+    launcher = (storage_support if shared is not None else support) / 'gradle-launch.py'
+    if launcher.is_file() and not launcher.is_symlink():
+        from .target_session import nested_gradle_environment
+        if python_home is None:
+            python_home = _materialize_runtime(root, Path(sys.base_prefix).absolute(), 'python')
+            mounts.append(SandboxMount(python_home, '/python-home', True))
+        python = python_home / 'python.exe'
+        if not python.is_file():
+            raise RuntimeError('native Python runtime unavailable for nested Gradle support')
+        extra_environment.update(nested_gradle_environment(cache, launcher,
+            [str(storage_support / 'shared.init.gradle')] if shared is not None else (),
+            python_executable=python,
+            build_root=shared.project_build_root if shared is not None else None,
+            project_cache_root=shared.project_cache_root if shared is not None else None,
+            build_cache=shared.gradle_build_cache if shared is not None else None,
+            world_reset=shared.reset_world if shared is not None else False))
+        if shared is not None and tuple(args[:2]) == ('bash', '/workspace/gradlew'):
+            argv = [str(python), str(launcher), '--', str(worktree / 'gradlew.bat'), *args[2:]]
+    opts = getattr(operation, 'options', None) if operation is not None else None
+    if isinstance(opts, dict) and opts.get('artifact_runtime_directory'):
+        directory = Path(opts['artifact_runtime_directory']).absolute()
         if not directory.is_relative_to(root / 'artifacts' / 'artifact-runtime'):
             raise ValueError('unsafe delivered artifact runtime directory')
         mounts.append(SandboxMount(directory, '/modport-artifact', True))
-        script = Path(operation.options['artifact_init_script']).absolute()
+        script = Path(opts['artifact_init_script']).absolute()
         if script.parent != root / 'artifacts' / 'harness-wiring':
             raise ValueError('unsafe artifact Gradle wiring')
         extra_environment['MODPORT_ARTIFACT_INIT_SCRIPT'] = str(script)
     if timeout_seconds is None:
-        if operation is None:
-            raise ValueError('native sandbox requires the active command deadline')
-        from .execution_budget import remaining_timeout
-        deadline = operation.options.get('deadline_epoch')
-        if not isinstance(deadline, (float, int)):
-            raise ValueError('native sandbox requires a finite overall deadline')
-        timeout_seconds = remaining_timeout(operation, max(0, deadline - time.time()))
+        deadline = opts.get('deadline_epoch') if isinstance(opts, dict) else None
+        timeout_seconds = max(0.05, float(deadline) - time.time()) if isinstance(deadline, (float, int)) else 1800.0
     private = root / 'toolchains' / 'windows-sandboxes' / uuid4().hex
     private.mkdir(parents=True)
     spec = WindowsSandboxSpec(argv, worktree, private, mounts,
@@ -184,5 +241,7 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
     source_root = Path(__file__).absolute().parents[1]
     launcher = (f'import sys; sys.path.insert(0, {str(source_root)!r}); '
                 'from modport.windows_sandbox import main; raise SystemExit(main())')
-    return [sys.executable, '-I', '-c', launcher, '--spec', str(path),
-            '--timeout', str(timeout_seconds)]
+    command = [sys.executable, '-I', '-c', launcher, '--spec', str(path),
+               '--timeout', str(timeout_seconds)]
+    return command if _defer_shared_lease or shared is None else leased_build(
+        root, worktree, command, operation, layout=shared)

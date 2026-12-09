@@ -154,13 +154,61 @@ def _worktree_status(worktree: Path) -> str:
     return _git(worktree, "status", "--porcelain=v1", "--untracked-files=all")
 
 
-def _hidden_index_problem(worktree: Path) -> str | None:
-    # Git's assume-unchanged and skip-worktree flags can hide edits from
-    # normal status output.  A handoff must not authenticate such a checkout.
-    for line in _git(worktree, "ls-files", "-v").splitlines():
-        if line and (line[0].islower() or line[0] == "S"):
-            return f"hidden index flag on {line[2:]}"
-    return None
+def _resolve_sdk_git_handoff_source(root: Path) -> tuple[Path, str] | None:
+    """Resolve bare SDK GitStore (.sdk/git/repo.git) and terminal settled head_sha read-only."""
+    from .sdk_compat import open_sdk_state_readonly, sdk_state_db_path
+
+    bare_repo = root / ".modport" / "sdk" / ".sdk" / "git" / "repo.git"
+    db_path = sdk_state_db_path(root)
+    if not bare_repo.is_dir() or not db_path.is_file():
+        return None
+    head_sha: str | None = None
+    deliv_path = root / "artifacts" / "delivery-report.json"
+    if deliv_path.is_file() and not deliv_path.is_symlink():
+        try:
+            deliv_doc = json.loads(deliv_path.read_text(encoding="utf-8"))
+            cand_raw = deliv_doc.get("candidate_commit") or deliv_doc.get("target_commit") if isinstance(deliv_doc, Mapping) else None
+            if isinstance(cand_raw, str):
+                cand_sha = _commit(cand_raw, label="target_commit")
+                if git_probe(["git", "--git-dir", str(bare_repo), "cat-file", "-e", f"{cand_sha}^{{commit}}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, check=False).returncode == 0:
+                    head_sha = cand_sha
+        except Exception:
+            head_sha = None
+    if head_sha is None:
+        with open_sdk_state_readonly(db_path) as conn:
+            rows = conn.execute(
+                "SELECT s.git_commit_json FROM wf_tickets t JOIN wf_snapshots s "
+                "ON t.run_id = s.run_id AND t.ticket_id = s.ticket_id AND t.settled_rev = s.rev "
+                "WHERE t.settled_rev > 0 AND s.git_commit_json IS NOT NULL "
+                "ORDER BY s.created_at DESC, s.rev DESC"
+            ).fetchall()
+            for (gc_raw,) in rows:
+                gc = json.loads(gc_raw) if gc_raw else None
+                if isinstance(gc, Mapping) and isinstance(gc.get("head_sha"), str):
+                    head_sha = _commit(gc["head_sha"], label="target_commit")
+                    break
+    if head_sha is None:
+        return None
+    return bare_repo, head_sha
+
+
+def _create_bundle_from_bare_commit(bare_repo: Path, target_commit: str, bundle_dest: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="modport-sdk-bundle-") as tmp:
+        stage_bare = Path(tmp) / "stage.git"
+        res = git_probe(
+            ["git", "clone", "--mirror", "--no-local", str(bare_repo), str(stage_bare)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300, check=False,
+        )
+        if res.returncode:
+            raise ValueError(f"cannot stage SDK GitStore for bundle export: {res.stderr.strip()}")
+        for cmd in (
+            ["git", "--git-dir", str(stage_bare), "update-ref", "refs/heads/main", target_commit],
+            ["git", "--git-dir", str(stage_bare), "symbolic-ref", "HEAD", "refs/heads/main"],
+            ["git", "--git-dir", str(stage_bare), "bundle", "create", str(bundle_dest), "HEAD", "refs/heads/main"],
+        ):
+            proc = git_probe(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=900, check=False)
+            if proc.returncode:
+                raise ValueError(f"SDK GitStore bundle export failed: {proc.stderr.strip()}")
 
 
 def _commit(value: Any, *, label: str) -> str:
@@ -197,15 +245,16 @@ def _forbidden(relative: Path) -> bool:
     )
 
 
-def _copy_selected(source: Path, destination: Path) -> tuple[str, int]:
+def _copy_selected(source: Path, destination: Path, *, max_bytes: int | None = None) -> tuple[str, int]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(source, flags)
     try:
         details = os.fstat(descriptor)
         if not stat.S_ISREG(details.st_mode):
             raise ValueError(f"selected path is not a regular file: {source}")
-        if details.st_size > MAX_FILE_BYTES:
-            raise ValueError(f"selected file exceeds 64 MiB: {source}")
+        limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
+        if details.st_size > limit:
+            raise ValueError(f"selected file exceeds {limit} bytes: {source}")
         digest = hashlib.sha256()
         destination.parent.mkdir(parents=True, exist_ok=True)
         with os.fdopen(os.dup(descriptor), "rb") as input_stream, destination.open("xb") as output:
@@ -249,16 +298,14 @@ def prepare_handoff(
                                 committed_head_only=committed_head_only)
 
 
+def _hidden_index_problem(worktree: Path) -> str | None:
+    for line in _git(worktree, "ls-files", "-v").splitlines():
+        if line and (line[0].islower() or line[0] == "S"):
+            return f"hidden index flag on {line[2:]}"
+    return None
+
+
 def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_head_only=False):
-    """Create an authenticated handoff without reading SDK databases.
-
-    ``selected_paths`` are run-relative regular files.  Directories, links,
-    scheduler payloads, databases, and implicit age-based selection are all
-    rejected. By default the source checkout must be clean. Explicit
-    ``committed_head_only`` packages only target ``HEAD`` and excludes all
-    uncommitted project files, including selected worktree paths.
-    """
-
     root = _safe_directory(Path(source_run_dir))
     output = Path(output_dir).absolute()
     if output.exists() or output.is_symlink():
@@ -266,22 +313,28 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
     parent = _safe_directory(output.parent)
     if not isinstance(selected_paths, list) or not selected_paths:
         raise ValueError("selected_paths must be a non-empty list")
-
-    worktree = _safe_directory(project_path(root, "worktree"))
-    if output.is_relative_to(worktree):
-        raise ValueError("handoff output must be outside the source worktree")
-    top = Path(_git(worktree, "rev-parse", "--show-toplevel")).resolve(strict=True)
-    if top != worktree:
-        raise ValueError("source worktree is not the canonical Git top level")
     if type(committed_head_only) is not bool:
         raise ValueError("committed_head_only must be a boolean")
-    initial_status = _worktree_status(worktree)
-    hidden = _hidden_index_problem(worktree)
-    if hidden:
-        raise ValueError(f"source target worktree has uncommitted changes: {hidden}")
-    if initial_status and not committed_head_only:
-        raise ValueError(f"source target worktree has uncommitted changes: {initial_status.splitlines()[0]}")
-    target_commit = _commit(_git(worktree, "rev-parse", "HEAD^{commit}"), label="target_commit")
+
+    sdk_git_source = _resolve_sdk_git_handoff_source(root)
+    worktree: Path | None = None
+    initial_status = ""
+    if sdk_git_source is not None:
+        bare_repo, target_commit = sdk_git_source
+        git_check_dir = bare_repo
+    else:
+        worktree = _safe_directory(project_path(root, "worktree"))
+        if output.is_relative_to(worktree):
+            raise ValueError("handoff output must be outside the source worktree")
+        if Path(_git(worktree, "rev-parse", "--show-toplevel")).resolve(strict=True) != worktree:
+            raise ValueError("source worktree is not the canonical Git top level")
+        initial_status = _worktree_status(worktree)
+        if hidden := _hidden_index_problem(worktree):
+            raise ValueError(f"source target worktree has uncommitted changes: {hidden}")
+        if initial_status and not committed_head_only:
+            raise ValueError(f"source target worktree has uncommitted changes: {initial_status.splitlines()[0]}")
+        target_commit = _commit(_git(worktree, "rev-parse", "HEAD^{commit}"), label="target_commit")
+        git_check_dir = worktree
 
     header_path = root / "run.json"
     source_path = root / "artifacts" / "source.json"
@@ -293,11 +346,18 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
         raise ValueError("source evidence repository does not match frozen request")
     if source.get("requested_revision") != request["source_revision"]:
         raise ValueError("source evidence revision does not match frozen request")
-    _git(worktree, "cat-file", "-e", f"{source_commit}^{{commit}}")
-    try:
-        _git(worktree, "merge-base", "--is-ancestor", source_commit, target_commit)
-    except ValueError as exc:
-        raise ValueError("recorded source commit is not an ancestor of target HEAD") from exc
+    if sdk_git_source is not None:
+        for gargs in (["cat-file", "-e", f"{source_commit}^{{commit}}"], ["merge-base", "--is-ancestor", source_commit, target_commit]):
+            chk = git_probe(["git", "--git-dir", str(git_check_dir), *gargs], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60, check=False)
+            if chk.returncode:
+                raise ValueError("recorded source commit is not an ancestor of target HEAD")
+    else:
+        assert worktree is not None
+        _git(worktree, "cat-file", "-e", f"{source_commit}^{{commit}}")
+        try:
+            _git(worktree, "merge-base", "--is-ancestor", source_commit, target_commit)
+        except ValueError as exc:
+            raise ValueError("recorded source commit is not an ancestor of target HEAD") from exc
 
     normalized: list[Path] = []
     seen: set[str] = set()
@@ -312,7 +372,7 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
         if _forbidden(relative):
             raise ValueError(f"scheduler/database payload cannot be handed off: {value}")
         candidate = project_path(root, relative)
-        _regular_contained(worktree if relative.parts[0] == 'worktree' else root, candidate)
+        _regular_contained(worktree if (worktree is not None and relative.parts[0] == "worktree") else root, candidate)
         size = candidate.stat().st_size
         if size > MAX_FILE_BYTES:
             raise ValueError(f"selected file exceeds 64 MiB: {value}")
@@ -338,11 +398,15 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
             })
 
         bundle = temporary / "repository.bundle"
-        _git(worktree, "bundle", "create", str(bundle), "HEAD", timeout=900)
+        if sdk_git_source is not None:
+            _create_bundle_from_bare_commit(sdk_git_source[0], target_commit, bundle)
+        else:
+            assert worktree is not None
+            _git(worktree, "bundle", "create", str(bundle), "HEAD", timeout=900)
         _regular_contained(temporary, bundle)
         bundle_size = bundle.stat().st_size
-        if bundle_size > MAX_FILE_BYTES:
-            raise ValueError("repository bundle exceeds the 64 MiB per-file limit")
+        if bundle_size + selected_total > MAX_HANDOFF_BYTES:
+            raise ValueError("repository bundle and selected files exceed the 512 MiB handoff limit")
 
         diagnostics = [
             {
@@ -393,11 +457,10 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
             }
         manifest["manifest_sha256"] = _manifest_digest(manifest)
         atomic_json(temporary / "manifest.json", manifest)
-        final_head = _commit(_git(worktree, "rev-parse", "HEAD^{commit}"), label="target_commit")
-        final_status = _worktree_status(worktree)
-        if (final_head != target_commit or final_status != initial_status
-                or _hidden_index_problem(worktree)):
-            raise ValueError("source target worktree changed while the handoff was prepared")
+        if worktree is not None:
+            final_head = _commit(_git(worktree, "rev-parse", "HEAD^{commit}"), label="target_commit")
+            if final_head != target_commit or _worktree_status(worktree) != initial_status or _hidden_index_problem(worktree):
+                raise ValueError("source target worktree changed while the handoff was prepared")
         _regular_contained(root, header_path)
         _regular_contained(root, source_path)
         if file_digest(header_path) != header_sha256 or file_digest(source_path) != source_sha256:
@@ -619,7 +682,7 @@ def validate_handoff(bundle_dir: Path | str) -> dict[str, Any]:
     bundle = root / bundle_relative
     _regular_contained(root, bundle)
     bundle_size = bundle.stat().st_size
-    if bundle_ref.get("size") != bundle_size or bundle_size > MAX_FILE_BYTES:
+    if bundle_ref.get("size") != bundle_size or bundle_size > MAX_HANDOFF_BYTES:
         raise ValueError("repository bundle size mismatch or limit exceeded")
     if bundle_ref.get("sha256") != file_digest(bundle):
         raise ValueError("repository bundle checksum mismatch")
@@ -710,7 +773,8 @@ def install_handoff(
             (Path("repository.bundle"), manifest["repository_bundle"]["sha256"]),
         )
         for relative, expected in expected_copies:
-            copied, _ = _copy_selected(source_root / relative, temporary / relative)
+            limit = MAX_HANDOFF_BYTES if relative.name == "repository.bundle" else MAX_FILE_BYTES
+            copied, _ = _copy_selected(source_root / relative, temporary / relative, max_bytes=limit)
             if copied != expected:
                 raise ValueError(f"handoff changed while being installed: {relative}")
         for item in manifest["artifacts"]:

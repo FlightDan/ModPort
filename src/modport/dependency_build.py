@@ -51,13 +51,20 @@ gradle.beforeProject { project ->
 """
 
 
+def validate_dependency_seed_location(store, root):
+    from .dependency_cache import _path
+    store = _path(Path(store))
+    root = Path(root).resolve()
+    if store == root or store.is_relative_to(root) or root.is_relative_to(store):
+        raise ValueError("shared dependency store and Run must not contain each other")
+    return store
+
+
 def prepare_dependency_seed(store, root):
     """Freeze a copy and its init script as submission evidence."""
     from .dependency_cache import snapshot_repository
     root = Path(root)
-    store = Path(store).absolute()
-    if store == root or store.is_relative_to(root) or root.is_relative_to(store):
-        raise ValueError("shared dependency store and Run must not contain each other")
+    store = validate_dependency_seed_location(store, root)
     manifest = snapshot_repository(store, root / REPOSITORY)
     script = root / INIT_SCRIPT
     script.write_text(repository_init_script(manifest["artifacts"]), encoding="utf-8")
@@ -110,10 +117,11 @@ def dependency_mounts(root, args):
         return [], result
     # Client harness launch arguments wrap gradlew; insert at the wrapper
     # itself rather than sending Gradle flags to the Python launcher.
-    if "/workspace/gradlew" not in result:
+    if "/workspace/gradlew" in result:
+        offset = result.index("/workspace/gradlew") + 1
+        result[offset:offset] = ["--init-script", "/modport-dependency.init.gradle"]
+    elif not (len(result) >= 3 and result[:2] in (["/bin/sh", "-lc"], ["sh", "-lc"])):
         return [], result
-    offset = result.index("/workspace/gradlew") + 1
-    result[offset:offset] = ["--init-script", "/modport-dependency.init.gradle"]
     mounts = ["--ro-bind", str(root / REPOSITORY), "/modport-dependencies",
               "--ro-bind", str(script), "/modport-dependency.init.gradle"]
     return mounts, result

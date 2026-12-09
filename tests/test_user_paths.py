@@ -1,21 +1,32 @@
-"""Portable defaults and production routing without running artifact operations."""
+"""End-to-end user-facing migration and verification path tests."""
+# --- Source: test_user_paths.py ---
 from contextlib import redirect_stdout
+
 import io
+
 import json
+
 import os
+
 from pathlib import Path
+
 import subprocess
+
 import tempfile
+
 import time
+
 from types import SimpleNamespace
+
 import unittest
+
 from unittest.mock import patch
 
 from modport import cli, skill_runtime, storage_lifecycle, user_paths
-from modport.contracts import OperationInput
-from modport.models import MigrationRequest
-from modport.workflow import WORKFLOW_VERSION
 
+from modport.models import MigrationRequest
+
+from modport.workflow import WORKFLOW_VERSION
 
 class UserPathsTests(unittest.TestCase):
     def setUp(self):
@@ -39,8 +50,7 @@ class UserPathsTests(unittest.TestCase):
                    "source_java": "17", "target_java": "21"}
         if store is not None:
             request["skill_store"] = str(store)
-        return OperationInput("run", "lookup", "skill_lookup", "lookup", str(self.root),
-                              payload={"request": request})
+        return request
 
     def test_platform_defaults_and_absolute_xdg_override(self):
         fallback = self.home / ".local" / "share" / "modport"
@@ -98,8 +108,7 @@ class UserPathsTests(unittest.TestCase):
         self.assertEqual(skill.skill_store, str(self.root / "second" / "migration-skills"))
         self.assertEqual(web.runs_root, str(self.root / "second" / "runs"))
         self.assertEqual(storage.archive_root, str(self.root / "second" / "archives"))
-        frozen = OperationInput("run", "lookup", "skill_lookup", "lookup", str(self.root),
-                                payload={"request": request.to_dict()})
+        frozen = request.to_dict()
         self.assertEqual(skill_runtime.resolve_skill_inputs(frozen)["store"], request.skill_store)
 
     def test_cli_flags_override_environment_and_expand_home(self):
@@ -126,14 +135,14 @@ class UserPathsTests(unittest.TestCase):
     def test_skill_input_default_reaches_selection_and_frozen_store_wins(self):
         os.environ["MODPORT_SKILL_STORE"] = "~/selected-skills"
         command = self.skill_command()
-        before = command.to_dict()
+        before = dict(command)
         inputs = skill_runtime.resolve_skill_inputs(command)
         self.assertEqual(inputs["store"], str(self.home / "selected-skills"))
         with patch("modport.skill_runtime._cache_records", return_value=[]) as records, patch(
                 "modport.skill_runtime._workspace_record", return_value=None):
             self.assertIsNone(skill_runtime._select_skill(self.root, inputs, "java"))
             self.assertEqual(records.call_args.args[0]["store"], str(self.home / "selected-skills"))
-        self.assertEqual(command.to_dict(), before)
+        self.assertEqual(dict(command), before)
         explicit = self.skill_command("~/frozen-skills")
         os.environ["MODPORT_SKILL_STORE"] = "~/different-skills"
         self.assertEqual(skill_runtime.resolve_skill_inputs(explicit)["store"], str(self.home / "frozen-skills"))
@@ -200,14 +209,33 @@ class UserPathsTests(unittest.TestCase):
             return SimpleNamespace(snapshot={"state": "running", "tasks": {}})
 
         def execute(argv, **kwargs):
-            if 'enable' in argv and any('watchdog' in item for item in argv):
+            if 'enable' in argv:
                 from modport.evidence import atomic_json
                 from modport.platform_runtime import process_birth
-                instance_id = next(item.removeprefix('modport-').removesuffix('-watchdog.service')
-                                   for item in argv if item.endswith('-watchdog.service'))
-                atomic_json(application.state.run_dir(instance_id) / 'desktop-watchdog-state.json',
-                    {'instance': instance_id, 'pid': os.getpid(), 'birth': process_birth(os.getpid()),
-                     'at': time.time(), 'state': 'running'})
+                birth = process_birth(os.getpid())
+                for item in argv:
+                    if item.endswith('-watchdog.service'):
+                        instance_id = item.removeprefix('modport-').removesuffix('-watchdog.service')
+                        run_dir = application.state.run_dir(instance_id)
+                        run_id = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))['run_id']
+                        atomic_json(run_dir / 'desktop-watchdog-state.json',
+                            {'instance': instance_id, 'execution_run_id': run_id, 'pid': os.getpid(),
+                             'birth': birth, 'at': time.time(), 'state': 'running'})
+                    elif item.startswith('modport-') and item.endswith('.service'):
+                        instance_id = item.removeprefix('modport-').removesuffix('.service')
+                        run_dir = application.state.run_dir(instance_id)
+                        run_id = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))['run_id']
+                        import sqlalchemy as sa
+                        from modport.sdk_workflows import open_modport_workflow_engine
+                        eng = open_modport_workflow_engine(run_dir, enable_dbos=False)
+                        try:
+                            eng.store.create_or_get_run(run_id, 'modport_migration_workflow', {'run_id': run_id})
+                            eng.store.update_run_status(run_id, 'succeeded', result={'ok': True})
+                            hist_doc = json.dumps({'driver_epoch': 1, 'pid': os.getpid(), 'start_ticks': birth, 'acquired_at': time.time(), 'released_at': time.time()})
+                            with eng.db.begin() as conn:
+                                conn.execute(sa.text("INSERT INTO sdk_kv_meta (namespace, k, v, updated_at) VALUES ('wf_driver_history', :k, :v, :ts) ON CONFLICT(namespace, k) DO UPDATE SET v = excluded.v"), {'k': run_id, 'v': hist_doc, 'ts': time.time()})
+                        finally:
+                            eng.close()
             return subprocess.CompletedProcess(argv, 0, "active\n" if "is-active" in argv else "", "")
 
         original_cwd = Path.cwd()
@@ -255,6 +283,5 @@ class UserPathsTests(unittest.TestCase):
         finally:
             os.chdir(original_cwd)
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

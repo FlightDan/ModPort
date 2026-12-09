@@ -11,8 +11,11 @@ import ast
 from email.parser import BytesParser
 import json
 from pathlib import Path, PurePosixPath
+import platform as host_platform
 import re
 import shutil
+import subprocess
+import sys
 import stat
 import tarfile
 import zipfile
@@ -43,20 +46,68 @@ def project_metadata(root: Path):
 
 
 def workflow_version(root: Path):
-    path = root / 'src' / 'modport' / 'workflow.py'
+    path = root / 'src' / 'modport' / 'workflow_version.py'
     require_local_path(path, root)
     for statement in ast.parse(path.read_text(encoding='utf-8')).body:
         if isinstance(statement, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == 'WORKFLOW_VERSION'
+                isinstance(target, ast.Name) and target.id == 'NEWEST_WORKFLOW_VERSION'
                 for target in statement.targets):
             value = ast.literal_eval(statement.value)
             if type(value) is int:
                 return value
-    raise ValueError('Current source must declare an integer WORKFLOW_VERSION')
+    raise ValueError('Current source must declare an integer NEWEST_WORKFLOW_VERSION')
 
 
-def extract_sdk_wheel(wheel: Path, runtime: Path, version: str):
-    """Install the supplied official wheel as-is, including its release metadata."""
+def _copy_installed_runtime_closure(requirements: list[str], runtime: Path) -> None:
+    """Copy already-installed transitive runtime distributions into `runtime` on offline native hosts."""
+    import importlib.metadata as md
+
+    def _req_name(req_str: str) -> str | None:
+        head = req_str.split(";", 1)[0].strip()
+        m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", head)
+        return m.group(1) if m else None
+
+    def _marker_excluded(req_str: str) -> bool:
+        if ";" not in req_str:
+            return False
+        marker = req_str.split(";", 1)[1]
+        return bool(
+            re.search(r"extra\s*==", marker)
+            or (sys.platform == "linux" and re.search(r"(?:sys_platform|os_name)\s*==\s*['\"](?:win32|nt|darwin)['\"]", marker))
+            or (sys.platform == "win32" and re.search(r"(?:sys_platform|os_name)\s*==\s*['\"](?:linux|posix|darwin)['\"]", marker))
+        )
+
+    queue = [name for r in requirements if not _marker_excluded(r) and (name := _req_name(r))]
+    seen: set[str] = set()
+    while queue:
+        pkg = queue.pop(0)
+        norm = re.sub(r"[-_.]+", "-", pkg).lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        dist = md.distribution(pkg)
+        base = Path(dist.locate_file("")).resolve()
+        for rel in dist.files or ():
+            rel_str = str(rel)
+            if rel_str.startswith("..") or rel.parts and rel.parts[0] in {"..", "bin", "Scripts"}:
+                continue
+            src = (base / rel_str).resolve()
+            if not src.exists() or not src.is_relative_to(base):
+                continue
+            dst = runtime / rel_str
+            if src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        for sub_req in dist.requires or ():
+            if not _marker_excluded(sub_req) and (sub_name := _req_name(sub_req)):
+                queue.append(sub_name)
+
+
+def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str | None = None,
+                      python_version: str | None = None, wheelhouse: Path | None = None):
+    """Install the supplied official wheel as-is, including its unconditional runtime dependencies."""
     require_local_path(wheel, wheel.parent)
     with zipfile.ZipFile(wheel) as archive:
         metadata_paths = [name for name in archive.namelist() if name.endswith('.dist-info/METADATA')]
@@ -74,6 +125,46 @@ def extract_sdk_wheel(wheel: Path, runtime: Path, version: str):
                     or stat.S_ISLNK(entry.external_attr >> 16)):
                 raise ValueError(f'Unsafe SDK wheel entry: {entry.filename}')
         archive.extractall(runtime)
+    requirements = [
+        req for req in metadata.get_all("Requires-Dist", [])
+        if not re.search(r";\s*extra\s*==", req)
+    ]
+    if not requirements:
+        return
+    host = {"linux": "linux", "win32": "windows"}.get(sys.platform)
+    local_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    python_version = python_version or local_version
+    native_arch = platform is None or host_platform.machine().lower() in {"x86_64", "amd64", "aarch64", "arm64"}
+    platform = platform or host
+    is_native_local = (platform == host and python_version == local_version and native_arch)
+    if is_native_local:
+        install = [sys.executable, "-m", "pip", "install", "--ignore-installed"]
+    else:
+        target = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}[platform]
+        install = [sys.executable, "-m", "uv", "pip", "install", "--python-platform", target,
+                   "--python-version", python_version]
+    if wheelhouse is not None:
+        install.extend(["--no-index", "--find-links", str(wheelhouse)])
+        subprocess.run([*install, "--target", str(runtime), "--only-binary", ":all:", *requirements], check=True)
+        return
+    try:
+        subprocess.run([*install, "--target", str(runtime), "--only-binary", ":all:", *requirements], check=True)
+    except subprocess.CalledProcessError:
+        if not is_native_local:
+            raise
+        _copy_installed_runtime_closure(requirements, runtime)
+
+
+def smoke_backend(python: Path, runtime: Path):
+    modules = ["modport.desktop_service"]
+    for extra in ("desktop_driver", "watchdog_process"):
+        if (runtime / "modport" / f"{extra}.py").is_file():
+            modules.append(f"modport.{extra}")
+    stmt = "; ".join(f"from {m} import main as _{idx}" for idx, m in enumerate(modules))
+    subprocess.run(
+        [str(python), "-I", "-S", "-c", f"import sys; sys.path.insert(0, sys.argv[1]); {stmt}", str(runtime.resolve())],
+        check=True,
+    )
 
 
 def copy_sdk_sources(root: Path, destination: Path):
@@ -108,7 +199,7 @@ def archive_bundle(bundle: Path, platform: str):
     return str(destination)
 
 
-def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_wheel: Path | None = None):
+def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_wheel: Path | None = None, *, wheelhouse: Path | None = None):
     sdk_root = sdk_root.expanduser().absolute()
     if not (sdk_root / 'src' / 'dispatcher_sdk').is_dir():
         raise ValueError('SDK source is missing; place the finalized checkout in '
@@ -135,7 +226,7 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
     runtime = bundle / 'runtime'
     runtime.mkdir()
     copy_source_tree(root, 'src/modport', runtime / 'modport')
-    extract_sdk_wheel(sdk_wheel, runtime, sdk_version)
+    extract_sdk_wheel(sdk_wheel, runtime, sdk_version, platform=platform, python_version="3.13", wheelhouse=wheelhouse)
     metadata = runtime / ('modport-' + modport_project['version'] + '.dist-info')
     metadata.mkdir()
     fields = ['Metadata-Version: 2.1', 'Name: ' + modport_project['name'],
@@ -150,13 +241,20 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
         copy_file(root / 'desktop' / name, native / name, root=root)
     tools = bundle / 'tools'
     tools.mkdir()
+    has_opencode = False
     if platform == 'windows':
-        with zipfile.ZipFile(downloads / 'opencode-windows.zip') as archive:
-            archive.extractall(tools)
+        win_archive = downloads / 'opencode-windows.zip'
+        if win_archive.is_file():
+            with zipfile.ZipFile(win_archive) as archive:
+                archive.extractall(tools)
+            has_opencode = True
     else:
-        with tarfile.open(downloads / 'opencode-linux.tar.gz') as archive:
-            archive.extractall(tools, filter='data')
-        (tools / 'opencode').chmod(0o755)
+        linux_archive = downloads / 'opencode-linux.tar.gz'
+        if linux_archive.is_file():
+            with tarfile.open(linux_archive) as archive:
+                archive.extractall(tools, filter='data')
+            (tools / 'opencode').chmod(0o755)
+            has_opencode = True
     licenses = bundle / 'licenses'
     licenses.mkdir()
     # Electron extracts its own LICENSE at the bundle root. Preserve it before
@@ -166,7 +264,9 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
         copy_file(root / name, bundle / name, root=root)
     for name in ('LICENSE', 'NOTICE'):
         copy_file(sdk_root / name, licenses / ('dispatcher-sdk-' + name + '.txt'), root=sdk_root)
-    copy_file(downloads / 'opencode-LICENSE.txt', licenses / 'OpenCode-LICENSE.txt', root=root)
+    opencode_license = downloads / 'opencode-LICENSE.txt'
+    if opencode_license.is_file():
+        copy_file(opencode_license, licenses / 'OpenCode-LICENSE.txt', root=root)
     if platform == 'windows':
         python = bundle / 'python'
         python.mkdir()
@@ -184,6 +284,9 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
         # -I host MCP subprocesses need the bundled SDK without relying on env.
         site = next((bundle / 'python' / 'lib').glob('python*/site-packages'))
         (site / 'modport-runtime.pth').write_text('../../../../runtime\n', encoding='utf-8')
+    if (sys.platform, platform) in {("linux", "linux"), ("win32", "windows")}:
+        interpreter = bundle / "python" / ("python.exe" if platform == "windows" else "bin/python3")
+        smoke_backend(interpreter.resolve(), runtime)
     copy_file(root / 'docs' / 'DESKTOP.md', bundle / '使用说明.md', root=root)
     # Supply the exact editable sources and build instructions with the binaries.
     # Do not package local validation records, Run data or an unrelated SDK tree.
@@ -194,7 +297,7 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
     (source / 'README.md').write_text(
         '# Corresponding source\n\n'
         'ModPort source is in `modport/`; the exact supplied SDK source is in '
-        '`dispatcher-sdk/`. See `modport/docs/RELEASING.md` for build instructions.\n'
+        '`dispatcher-sdk/`. See `modport/docs/BUILDING.md` for build instructions.\n'
         'Install the SDK first, then ModPort. Rebuilding the desktop bundle also '
         'requires the official runtime archives documented there.\n'
         'The runtime Python modules in `../runtime/` are also supplied as source.\n',
@@ -203,7 +306,8 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
     (bundle / 'build-info.json').write_text(json.dumps({
         'application_version': application_version, 'workflow_version': workflow_version(root),
         'modport_version': modport_project['version'], 'sdk_version': sdk_version,
-        'electron_version': '44.5.1', 'opencode_version': '1.18.32', 'platform': platform,
+        'electron_version': '44.5.1', 'opencode_version': '1.19.6' if has_opencode else None,
+        'agent_runtime': 'BashHarnessAdapter', 'platform': platform,
         'native_windows_acceptance': 'unverified' if platform == 'windows' else None,
     }, indent=2) + '\n', encoding='utf-8')
     archive = archive_bundle(bundle, platform)
@@ -217,13 +321,14 @@ def main():
                         help='official SDK release source (default: dispatcher-sdk/ in this checkout)')
     parser.add_argument('--sdk-wheel', type=Path,
                         help='official SDK wheel (default: build/sdk-release/VERSION/dispatcher_sdk-VERSION-py3-none-any.whl)')
+    parser.add_argument('--wheelhouse', type=Path, help='offline runtime dependency wheels for the selected target(s)')
     parser.add_argument('--destination', type=Path)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     destination = args.destination or root / 'dist' / 'desktop'
     destination.mkdir(parents=True, exist_ok=True)
     for platform in ('linux', 'windows') if args.platform == 'both' else (args.platform,):
-        assemble(platform, root, destination, args.sdk_root or root / 'dispatcher-sdk', args.sdk_wheel)
+        assemble(platform, root, destination, args.sdk_root or root / 'dispatcher-sdk', args.sdk_wheel, wheelhouse=args.wheelhouse)
 
 
 if __name__ == '__main__':

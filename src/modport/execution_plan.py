@@ -117,13 +117,16 @@ def _ordered_structured_tasks(rows):
         objective = row.get('objective')
         if not isinstance(objective, str) or not objective.strip():
             raise ValueError(f'task {identifier} has no explicit objective')
-        dependencies = row.get('dependencies')
+        raw_deps = row.get('dependencies')
+        dependencies = [] if raw_deps is None else raw_deps
         if (not isinstance(dependencies, list)
                 or any(not isinstance(item, str) or not item for item in dependencies)):
             raise ValueError(f'task {identifier} dependencies must be an explicit string array')
         if len(dependencies) != len(set(dependencies)):
             raise ValueError(f'task {identifier} has duplicate dependencies')
-        tasks.append(dict(row))
+        task_row = dict(row)
+        task_row['dependencies'] = list(dependencies)
+        tasks.append(task_row)
 
     for task in tasks:
         for dependency in task['dependencies']:
@@ -145,13 +148,29 @@ def _ordered_structured_tasks(rows):
 
 
 def _fallback_report(plan, fallback_objective):
-    if isinstance(fallback_objective, str) and fallback_objective.strip():
-        return fallback_objective
+    plan_text = None
     if isinstance(plan, Mapping):
         for key in ('raw_report', 'objective'):
             value = plan.get(key)
             if isinstance(value, str) and value.strip():
-                return value
+                plan_text = value.strip()
+                break
+    if plan_text is None and plan is not None:
+        has_content = bool(plan) if isinstance(plan, (Mapping, list, tuple, set)) else True
+        if has_content:
+            try:
+                dumped = json.dumps(plan, ensure_ascii=False, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                dumped = str(plan)
+            if isinstance(dumped, str) and dumped.strip():
+                plan_text = dumped.strip()
+    if isinstance(fallback_objective, str) and fallback_objective.strip():
+        obj_text = fallback_objective.strip()
+        if plan_text and plan_text != obj_text:
+            return f'{obj_text}\n\n{plan_text[:1200]}'
+        return fallback_objective
+    if plan_text is not None:
+        return plan_text
     try:
         return json.dumps(plan, ensure_ascii=False, sort_keys=True, default=str)
     except (TypeError, ValueError):
@@ -168,9 +187,7 @@ def normalize_execution_plan(plan, *, base_commit=None, fallback_objective=None,
     from .workflow import WORKFLOW_VERSION, agent_model_policy
     effective_version = WORKFLOW_VERSION if workflow_version is None else workflow_version
     model_default, reasoning_default = agent_model_policy(effective_version, "coder", model_policy)
-    # Only explicitly versioned v22+ Runs opt into the stricter DAG contract.
-    # Unversioned callers retain the historical projection semantics.
-    strict_work_packages = type(workflow_version) is int and workflow_version >= 22
+    strict_work_packages = True
 
     if isinstance(plan, str):
         plan = decode_report(plan)
@@ -321,7 +338,7 @@ def retain_inventory_issues(plan, facts):
         'resolution_verified': False,
     }
     if omitted:
-        plan['diagnostics'].append({'code': 'inventory_issues_omitted_by_planner', 'issue_ids': omitted})
+        plan.setdefault('diagnostics', []).append({'code': 'inventory_issues_omitted_by_planner', 'issue_ids': omitted})
         if tasks:
             # Existing task only: this is unresolved context, not an invented
             # assertion that the author accepted responsibility or fixed it.

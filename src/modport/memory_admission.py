@@ -17,7 +17,9 @@ MIB = 1024 * 1024
 DEFAULT_HEAVY_SLOT_BYTES = 2048 * MIB
 DEFAULT_HOST_GUARD_BYTES = 512 * MIB
 HEAVY_STAGES = frozenset({"environment", "development_prepare", "coder", "goal_prepare", "agent_rework", "baseline_build",
-    "contract_verify", "early_compile", "target_build", "code_cleanup", "final_cleanup", "test_execute", "acceptance_build", "client_smoke"})
+    "contract_verify", "early_compile", "target_build", "target_partial_build", "code_cleanup", "final_cleanup", "test_execute", "acceptance_build", "client_smoke",
+    "test_prepare_check", "test_assemble", "test_recover", "independent_fixture_smoke",
+    "target_fixture_smoke"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,9 +93,9 @@ class MemoryPolicy:
                active_reservation_bytes: int | None = None) -> MemoryAdmissionDecision:
         """Return starts allowed by the hard cap and one immutable observation.
 
-        Active work is subtracted from both total capacity and current available
-        capacity.  The latter is intentionally conservative: a live or pending
-        worker may not yet have reached its peak allocation.
+        Active reservations are subtracted from total capacity only. Current
+        available capacity is a live kernel observation that already reflects
+        the memory used by active workers.
         """
         if type(hard_cap) is not int or hard_cap < 0:
             raise ValueError("hard_cap must be a nonnegative integer")
@@ -120,8 +122,10 @@ class MemoryPolicy:
         available_capacity = max(0, (available - self.host_guard_bytes) // requested_slot)
         ceiling_remaining = max(
             0, (ceiling - self.host_guard_bytes - active_bytes) // requested_slot)
-        available_remaining = max(
-            0, (available - self.host_guard_bytes - active_bytes) // requested_slot)
+        # MemAvailable and cgroup usage already include the live memory of
+        # active workers. Subtracting their reservation again would count them
+        # twice; the static ceiling above is the reservation-based bound.
+        available_remaining = max(0, (available - self.host_guard_bytes) // requested_slot)
         starts = min(hard_remaining, ceiling_remaining, available_remaining)
         if starts:
             reason = "admitted"

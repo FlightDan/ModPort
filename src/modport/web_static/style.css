@@ -471,3 +471,30 @@ h3 {
 }
 .graph-node-status { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
 .graph-input-note { font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+/* ModPort 2.0.0 live telemetry, progress bars, and dual view controls */
+.list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.secondary-btn { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+.run-card.is-live { border-left: 4px solid var(--blue); }
+.progress-wrap { margin-top: 8px; }
+.progress-track { width: 100%; height: 8px; background: #e8edf4; border-radius: 999px; overflow: hidden; margin-bottom: 4px; }
+.progress-fill { height: 100%; background: var(--blue); border-radius: 999px; transition: width 0.25s ease; }
+.dashboard-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 18px; }
+.dash-card { border: 1px solid var(--line); border-radius: 10px; background: #fbfcfe; padding: 16px; }
+.dash-card h3 { margin: 0 0 10px; font-size: 15px; }
+.dash-card p { margin: 6px 0; }
+.agent-card { border: 1px solid var(--line); border-left: 3px solid var(--blue); border-radius: 8px; background: var(--surface); padding: 10px 12px; margin-top: 8px; }
+.agent-card.compact { border-left-color: #93a3b8; }
+.agent-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.agent-goal { font-size: 13px; margin: 6px 0; color: var(--ink); }
+.event-list { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); }
+.event-list li { margin: 2px 0; overflow-wrap: anywhere; }
+.recent-agents { margin-top: 10px; font-size: 13px; }
+.recent-agents summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.task-query { display: flex; gap: 8px; margin-top: 12px; }
+.task-query input { min-height: 38px; padding: 6px 10px; font-size: 14px; flex: 1; }
+.task-query button { min-height: 38px; padding: 6px 12px; font-size: 13px; white-space: nowrap; }
+.view-switcher { display: flex; gap: 8px; margin-top: 16px; }
+.switch-btn { min-height: 36px; padding: 6px 14px; font-size: 13px; }
+.switch-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+.groups-container { padding: 14px; }

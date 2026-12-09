@@ -26,22 +26,10 @@ from typing import Any, Iterable, Literal, Mapping, Sequence
 RuleMode = Literal["detect-only", "transform"]
 RuleKind = Literal["java_import", "path_rename", "json_field"]
 
-_EXCLUDED_DIRECTORIES = frozenset(
-    {
-        ".git",
-        ".gradle",
-        ".hg",
-        ".idea",
-        ".svn",
-        ".venv",
-        "__pycache__",
-        "build",
-        "node_modules",
-        "out",
-        "target",
-        "venv",
-    }
-)
+_EXCLUDED_DIRECTORIES = frozenset({
+    ".git", ".gradle", ".hg", ".idea", ".modport", ".svn", ".venv",
+    "__pycache__", "build", "node_modules", "out", "target", "venv",
+})
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
 
@@ -390,7 +378,13 @@ def _clean_candidate_revision(root: Path) -> str | None:
     )
     if status.returncode:
         raise CodemodSecurityError("cannot inspect Git candidate cleanliness")
-    dirty = status.stdout.splitlines()
+    dirty = [
+        line for line in status.stdout.splitlines()
+        if not (line.startswith("?? ") and (
+            line[3:].strip('"').rstrip("/") == ".modport"
+            or line[3:].strip('"').startswith(".modport/")
+        ))
+    ]
     if dirty:
         first = dirty[0][:200]
         raise CodemodConflictError(f"Git candidate is dirty: {first}")
@@ -429,7 +423,7 @@ def _walk_regular_files(root: Path) -> tuple[str, ...]:
             raise CodemodError(f"cannot scan {prefix.as_posix() or '.'}: {error}") from error
         for entry in entries:
             from .local_workspace_sandbox import is_sensitive_name
-            if is_sensitive_name(entry.name):
+            if entry.name in _EXCLUDED_DIRECTORIES or entry.name in {".sdk-workspace-id", ".AgentAppinfo"} or is_sensitive_name(entry.name):
                 continue
             relative = prefix / entry.name
             if entry.is_symlink():
@@ -437,8 +431,7 @@ def _walk_regular_files(root: Path) -> tuple[str, ...]:
                     f"symbolic links are not accepted in codemod scope: {relative.as_posix()}"
                 )
             if entry.is_dir(follow_symlinks=False):
-                if entry.name not in _EXCLUDED_DIRECTORIES:
-                    visit(Path(entry.path), relative)
+                visit(Path(entry.path), relative)
             elif entry.is_file(follow_symlinks=False):
                 result.append(relative.as_posix())
             else:

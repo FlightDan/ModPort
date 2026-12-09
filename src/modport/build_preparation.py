@@ -246,7 +246,11 @@ def _git(worktree: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     return result
 
 
-def _candidate_identity(worktree: Path, *, require_clean: bool) -> str:
+def _candidate_identity(worktree: Path, *, require_clean: bool, explicit_identity: str | None = None) -> str:
+    if not (worktree / ".git").exists():
+        if explicit_identity and _GIT_COMMIT.fullmatch(explicit_identity.strip().lower()):
+            return explicit_identity.strip().lower()
+        raise BuildPreparationError("ephemeral workspace requires explicit 40-hex candidate_identity")
     result = _git(worktree, "rev-parse", "--show-toplevel", "HEAD")
     lines = result.stdout.splitlines()
     if len(lines) != 2 or Path(lines[0]).resolve() != worktree:
@@ -256,24 +260,50 @@ def _candidate_identity(worktree: Path, *, require_clean: bool) -> str:
         raise BuildPreparationError("candidate identity is not an exact Git commit")
     if require_clean:
         status = _git(worktree, "status", "--porcelain=v1", "--untracked-files=all")
-        if status.stdout:
+        dirty = [
+            line for line in status.stdout.splitlines()
+            if not (line.startswith("?? ") and (
+                line[3:].strip('"').rstrip("/") == ".modport"
+                or line[3:].strip('"').startswith(".modport/")
+            ))
+        ]
+        if dirty:
             raise BuildPreparationError("candidate must be clean before build preparation")
     return identity
 
 
 def _tracked_paths(worktree: Path) -> tuple[str, ...]:
+    if not (worktree / ".git").exists():
+        ignored_roots = {".git", ".modport", ".gradle", "build", ".sdk-workspace-id", ".AgentAppinfo"}
+        found: list[str] = []
+        for p in sorted(worktree.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(worktree)
+            if rel.parts and rel.parts[0] in ignored_roots:
+                continue
+            found.append(rel.as_posix())
+        return tuple(found)
     result = _git(worktree, "ls-files", "-z")
     return tuple(path for path in result.stdout.split("\0") if path)
 
 
 def _dirty_paths(worktree: Path) -> frozenset[str]:
+    if not (worktree / ".git").exists():
+        return frozenset()
     paths: set[str] = set()
     for arguments in (
         ("diff", "--name-only", "-z"),
         ("diff", "--cached", "--name-only", "-z"),
         ("ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        paths.update(path for path in _git(worktree, *arguments).stdout.split("\0") if path)
+        others = arguments[0] == "ls-files"
+        for path in _git(worktree, *arguments).stdout.split("\0"):
+            if not path:
+                continue
+            if others and (path.rstrip("/") == ".modport" or path.startswith(".modport/")):
+                continue
+            paths.add(path)
     return frozenset(paths)
 
 
@@ -384,6 +414,9 @@ def draft_build_preparation(
     root: str | os.PathLike[str],
     worktree: str | os.PathLike[str],
     manifest: LockedManifest | Mapping[str, Any],
+    *,
+    candidate_identity: str | None = None,
+    mdk_root: str | os.PathLike[str] | None = None,
 ) -> BuildPreparationPlan:
     """Create a path-independent MDK merge draft without modifying files."""
     run_root = _real_directory(root, "run root")
@@ -392,9 +425,9 @@ def draft_build_preparation(
         raise BuildPreparationError("worktree must be contained by the run root")
     locked = _manifest(manifest)
     manifest_identity = manifest_sha256(locked)
-    candidate_identity = _candidate_identity(candidate, require_clean=True)
-    mdk_root = _real_directory(run_root / "toolchains" / "mdk", "MDK root")
-    mdk, files, source_diagnostics = _locked_mdk_files(locked, mdk_root)
+    resolved_identity = _candidate_identity(candidate, require_clean=True, explicit_identity=candidate_identity)
+    eff_mdk = _real_directory(mdk_root if mdk_root is not None else (run_root / "toolchains" / "mdk"), "MDK root")
+    mdk, files, source_diagnostics = _locked_mdk_files(locked, eff_mdk)
     diagnostics = list(source_diagnostics)
     draft: list[Mapping[str, Any]] = []
     changes: list[BuildPreparationChange] = []
@@ -437,7 +470,7 @@ def draft_build_preparation(
     if not supported:
         changes = []
     return BuildPreparationPlan(
-        candidate_identity=candidate_identity,
+        candidate_identity=resolved_identity,
         manifest_sha256=manifest_identity,
         mdk_configuration_sha256=_configuration_sha(files),
         required_gradle_properties=_required_gradle_properties(locked),
@@ -525,6 +558,8 @@ def apply_build_preparation(
     worktree: str | os.PathLike[str],
     manifest: LockedManifest | Mapping[str, Any],
     plan: BuildPreparationPlan,
+    *,
+    candidate_identity: str | None = None,
 ) -> BuildPreparationApplyResult:
     """Apply an authenticated addition-only plan, rolling back on failure."""
     if not isinstance(plan, BuildPreparationPlan):
@@ -535,7 +570,7 @@ def apply_build_preparation(
     candidate = _real_directory(worktree, "worktree")
     if not candidate.is_relative_to(run_root):
         raise BuildPreparationError("worktree must be contained by the run root")
-    identity = _candidate_identity(candidate, require_clean=False)
+    identity = _candidate_identity(candidate, require_clean=False, explicit_identity=candidate_identity)
     if identity != plan.candidate_identity:
         raise StaleBuildPreparationPlan("candidate identity changed after planning")
     locked = _manifest(manifest)
@@ -553,13 +588,13 @@ def apply_build_preparation(
         else:
             states.append("conflict")
     if states and all(state == "after" for state in states):
-        if _dirty_paths(candidate) != frozenset(change.path for change in plan.changes):
+        if (candidate / ".git").exists() and _dirty_paths(candidate) != frozenset(change.path for change in plan.changes):
             raise StaleBuildPreparationPlan("candidate has changes outside the applied build plan")
         return BuildPreparationApplyResult(identity, 0, (), "already_applied")
     if any(state != "before" for state in states):
         raise StaleBuildPreparationPlan("planned build paths are in a mixed or conflicting state")
 
-    current = draft_build_preparation(run_root, candidate, locked)
+    current = draft_build_preparation(run_root, candidate, locked, candidate_identity=identity)
     if _plan_fingerprint(current) != _plan_fingerprint(plan):
         raise StaleBuildPreparationPlan("build preparation draft changed before apply")
     changes = current.changes
@@ -630,12 +665,14 @@ def authenticate_target_config(
     manifest: LockedManifest | Mapping[str, Any],
     mdk_root: str | os.PathLike[str],
     expected_marker: TargetConfigMarker | Mapping[str, Any] | None = None,
+    *,
+    candidate_identity: str | None = None,
 ) -> TargetConfigMarker:
     """Authenticate an exact, clean target configuration without executing it."""
     candidate = _real_directory(worktree, "worktree")
     mdk = _real_directory(mdk_root, "MDK root")
     locked = _manifest(manifest)
-    identity = _candidate_identity(candidate, require_clean=True)
+    identity = _candidate_identity(candidate, require_clean=True, explicit_identity=candidate_identity)
     targets, files, source_diagnostics = _locked_mdk_files(locked, mdk)
     diagnostics = list(source_diagnostics)
     for relative in _ambiguous_paths(_tracked_paths(candidate), set(targets)):

@@ -40,10 +40,11 @@ def _sdk_activity_call(method, *args, **kwargs):
     """Capture facts through the public SDK; observation never decides execution."""
     from .execution_budget import current_sdk_context
     context = current_sdk_context()
-    if context is None:
+    activity = None if context is None else getattr(context, "activity", None)
+    if activity is None:
         return None
     try:
-        return getattr(context.activity, method)(*args, **kwargs)
+        return getattr(activity, method)(*args, **kwargs)
     except Exception as exc:
         try:
             warnings.warn("SDK activity capture unavailable: " + type(exc).__name__,
@@ -228,8 +229,11 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def public_last_message(stdout: str) -> str:
-    """Extract public Codex message text before writing the compatibility log."""
+NO_FINAL_AGENT_MESSAGE = "No final agent message was reported; see the invocation log."
+
+
+def extract_public_last_message(stdout: str) -> str | None:
+    """Return redacted public Codex JSONL message text when present."""
     message = None
     for line in stdout.splitlines():
         try:
@@ -241,7 +245,24 @@ def public_last_message(stdout: str) -> str:
         item = event.get("item")
         if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
             message = item["text"]
-    return redact(message, _secrets()) if message is not None else "No final agent message was reported; see the invocation log."
+    return redact(message, _secrets()) if message is not None else None
+
+
+def extract_agent_message(stdout: str, public_messages: Sequence[str] = ()) -> str | None:
+    """Extract redacted public message from JSONL stdout or MountedAgents public_messages."""
+    message = extract_public_last_message(stdout)
+    if message is not None:
+        return message
+    for candidate in reversed(tuple(public_messages or ())):
+        if isinstance(candidate, str) and candidate.strip():
+            return redact(candidate, _secrets())
+    return None
+
+
+def public_last_message(stdout: str) -> str:
+    """Extract public Codex message text before writing the compatibility log."""
+    message = extract_public_last_message(stdout)
+    return message if message is not None else NO_FINAL_AGENT_MESSAGE
 
 
 def redact(value: Any, secrets: Sequence[str] = ()) -> Any:
@@ -265,7 +286,7 @@ def redact(value: Any, secrets: Sequence[str] = ()) -> Any:
     value = re.sub(r"(?i)(https?://)[^\s/@]+:[^\s/@]+@", r"\1[REDACTED]@", value)
     value = re.sub(r"(?i)(\b(?:authorization)\s*[:=]\s*)(?:bearer\s+|basic\s+)?[^\s,;\"']+", r"\1[REDACTED]", value)
     value = re.sub(r"(?i)(\b(?:api[_-]?key|secret|password|access[_-]?token|refresh[_-]?token|token)\s*[=:]\s*)[^\s&;,\"']+", r"\1[REDACTED]", value)
-    return re.sub(r"\bsk-[A-Za-z0-9_-]{10,}", "[REDACTED]", value)
+    return re.sub(r"\b(?:sk-[A-Za-z0-9_-]{10,}|cpa-local-[A-Za-z0-9_-]{10,}|oc_sk_[A-Za-z0-9_-]{10,})", "[REDACTED]", value)
 
 
 def _secrets(env=None):
@@ -305,25 +326,33 @@ def record_event(root, event_id: str, kind: str, payload=None, *, strict=False, 
 
 
 @contextmanager
-def operation_context(operation):
+def operation_context(operation, *, cancel_check=None):
     invocation = str(uuid.uuid4())
-    options = dict(operation.options)
-    identity = {k: getattr(operation, k) for k in ("run_id", "task_id", "stage_id", "command_id", "attempt")}
-    identity.update(root=str(operation.run_dir), invocation_id=invocation,
-                    agent_id=operation.payload.get("agent_id", operation.stage_id),
-                    requested_model=options.get("model"), reported_model=None,
-                    reasoning_effort=options.get("reasoning_effort"), provider=options.get("provider"), api=None)
+    is_map = isinstance(operation, Mapping)
+    get_attr = (lambda k, d=None: operation.get(k, d)) if is_map else (lambda k, d=None: getattr(operation, k, d))
+    options = dict(get_attr("options", {}) or {})
+    payload = get_attr("payload", {}) or {}
+    run_dir = get_attr("run_dir")
+    stage_id = get_attr("stage_id") or get_attr("step_name")
+    identity = {k: get_attr(k) for k in ("run_id", "task_id", "stage_id", "command_id", "attempt")}
+    identity.update(
+        root=str(run_dir), invocation_id=invocation,
+        agent_id=payload.get("agent_id", stage_id) if isinstance(payload, Mapping) else stage_id,
+        requested_model=options.get("model"), reported_model=None,
+        reasoning_effort=options.get("reasoning_effort"), provider=options.get("provider"), api=None,
+        cancel_check=cancel_check,
+    )
     token = _CONTEXT.set(identity)
-    record_event(operation.run_dir, invocation + ":started", "operation.started", status="started")
+    record_event(run_dir, invocation + ":started", "operation.started", status="started")
     try:
         from .workspace import workspace_context
-        with workspace_context(operation.run_dir):
+        with workspace_context(run_dir):
             yield identity
     except BaseException as exc:
-        record_event(operation.run_dir, invocation + ":finished", "operation.finished", {"error_type": type(exc).__name__}, status="failed" if isinstance(exc, Exception) else "interrupted")
+        record_event(run_dir, invocation + ":finished", "operation.finished", {"error_type": type(exc).__name__}, status="failed" if isinstance(exc, Exception) else "interrupted")
         raise
     else:
-        record_event(operation.run_dir, invocation + ":finished", "operation.finished", status="returned")
+        record_event(run_dir, invocation + ":finished", "operation.finished", status="returned")
     finally:
         _CONTEXT.reset(token)
 
@@ -350,7 +379,7 @@ def _usage(event):
     return result
 
 
-def run_process(args: Sequence[str], *, cwd: Path, log: Path, timeout=None, env=None, pass_fds=(), combine_output=True, input_text=None):
+def run_process(args: Sequence[str], *, cwd: Path, log: Path, timeout=None, env=None, pass_fds=(), combine_output=True, input_text=None, cancel_check=None):
     """Stream public stdout/stderr to invocation files and a compatible combined log.
 
     The returned stdout remains unredacted for the caller's parsing. Persisted copies
@@ -425,7 +454,10 @@ def run_process(args: Sequence[str], *, cwd: Path, log: Path, timeout=None, env=
     memory_before = None
     birth = None
     started = time.monotonic()
+    eff_cancel_check = cancel_check or context.get("cancel_check")
     try:
+        if callable(eff_cancel_check) and eff_cancel_check():
+            raise RuntimeError("Subprocess aborted before launch by cancellation")
         if input_text is not None:
             # A temporary file avoids pipe deadlocks when the child emits logs
             # before consuming a large prompt, and never places it in argv.
@@ -463,6 +495,7 @@ def run_process(args: Sequence[str], *, cwd: Path, log: Path, timeout=None, env=
         except (OSError, ValueError, TypeError):
             # Diagnostic visibility must not change process execution semantics.
             memory_before = None
+        host_stopped = False
         if os.name == 'nt':
             from .platform_runtime import capture_started_process
             def stream_chunk(name, data):
@@ -483,10 +516,28 @@ def run_process(args: Sequence[str], *, cwd: Path, log: Path, timeout=None, env=
                 for pipe, name in ((process.stdout, "stdout"), (process.stderr, "stderr")):
                     selector.register(pipe, selectors.EVENT_READ, name)
                 timed_out = False
+                host_stopped = False
+                host_stop_detail = ""
+                last_stop_check = 0.0
                 drain_deadline = None
                 while selector.get_map():
                     now = time.monotonic()
-                    if timeout is not None and now - started >= timeout and not timed_out:
+                    if (
+                        not timed_out
+                        and not host_stopped
+                        and callable(eff_cancel_check)
+                        and now - last_stop_check >= 0.2
+                    ):
+                        last_stop_check = now
+                        if eff_cancel_check():
+                            host_stopped = True
+                            host_stop_detail = "cancelled"
+                            drain_deadline = now + _POST_KILL_DRAIN_SECONDS
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                    if timeout is not None and now - started >= timeout and not timed_out and not host_stopped:
                         timed_out = True
                         drain_deadline = now + _POST_KILL_DRAIN_SECONDS
                         try:
@@ -535,6 +586,9 @@ def run_process(args: Sequence[str], *, cwd: Path, log: Path, timeout=None, env=
         if timed_out:
             status = "timeout"
             raise subprocess.TimeoutExpired(args, timeout, output=output, stderr=stderr)
+        if host_stopped:
+            status = "failed"
+            raise RuntimeError(f"Subprocess aborted by host control: {host_stop_detail or 'stopped'}")
         status = "completed" if returncode == 0 else "failed"
         return subprocess.CompletedProcess(list(args), returncode, output, stderr)
     except BaseException:
@@ -664,7 +718,7 @@ def _snapshot_state(connection, root):
     finished = set()
     for kind, serialized in connection.execute(
             "SELECT kind,data FROM events WHERE kind='usage' OR kind LIKE '%.finished'"):
-        invocation_id = load_data(root, serialized).get("invocation_id")
+        invocation_id = load_data(root, serialized, cache=False).get("invocation_id")
         (usage_invocations if kind == "usage" else finished).add(invocation_id)
     return usage_invocations, finished
 
@@ -679,7 +733,8 @@ def _iter_snapshot_events(connection, root, usage_invocations, finished):
         # payloads in its sorter before the first row can be streamed.
         data, = connection.execute("SELECT data FROM events WHERE event_id=?",
                                    (event_id,)).fetchone()
-        event = load_data(root, data)
+        event = load_data(root, data, cache=False)
+        del data
         event.update(event_id=event_id, timestamp=timestamp, kind=kind)
         invocation_id = event.get("invocation_id")
         if kind == "process.started":
@@ -1001,16 +1056,20 @@ def _export_report_locked(root, outdir=None):
                 json_file.write(',"events":[')
                 writer = csv.DictWriter(csv_file, fieldnames=columns, extrasaction="ignore")
                 writer.writeheader()
+                json_encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
                 first = True
                 for event in _iter_snapshot_events(connection, root, usage_invocations, finished):
                     if not first:
                         json_file.write(",")
                     first = False
-                    json.dump(event, json_file, ensure_ascii=False, separators=(",", ":"))
+                    for chunk in json_encoder.iterencode(event):
+                        for offset in range(0, len(chunk), 65536):
+                            json_file.write(chunk[offset:offset + 65536])
                     _write_csv_row(csv_file, columns, event)
                     _add_summary(groups, event)
                     if len(html_events) < _HTML_EVENT_LIMIT:
                         html_events.append(_html_event(event))
+                    del event
                     event_count += 1
                 usage_summary = list(groups.values())
                 json_file.write('],"usage_summary":')
@@ -1075,18 +1134,19 @@ function matches(e){return (!$('agent').value||e.agent_id===$('agent').value)&&(
 function render(){const events=d.events.filter(matches).filter(e=>JSON.stringify(e).toLowerCase().includes($('search').value.toLowerCase()));$('timeline').replaceChildren();$('usage').replaceChildren();$('cards').replaceChildren();[['Recorded events',d.event_count],['Visible sample events',events.length],['Sample omitted',d.omitted_events]].forEach(([label,n])=>{const card=document.createElement('div');card.className='card';card.textContent=label;const count=document.createElement('strong');count.textContent=n;card.append(count);$('cards').append(card)});d.usage_summary.filter(matches).forEach(e=>{const tr=document.createElement('tr');['agent_id','requested_model','reported_model','provider','api','reasoning_effort','granularity','input_tokens','cached_input_tokens','output_tokens','reasoning_output_tokens'].forEach(k=>cell(tr,e[k]===null?'unknown':String(e[k])+(e.missing_observations[k]?' (partial)':'')));$('usage').append(tr)});events.forEach(e=>{const tr=document.createElement('tr');[e.timestamp,e.kind,[e.stage_id,e.agent_id].filter(Boolean).join(' / '),e.status].forEach(v=>cell(tr,v));const td=cell(tr,'');const details=document.createElement('details'),s=document.createElement('summary'),p=document.createElement('pre');s.textContent='Inspect event summary';p.textContent=JSON.stringify(e,null,2);details.append(s,p);td.append(details);$('timeline').append(tr)})}['agent','model','search'].forEach(id=>$(id).addEventListener('input',render));render();</script></html>'''
 
 
-def probe_process(args, *, cwd=None, env=None, pass_fds=(), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=None):
+def probe_process(args, *, cwd=None, env=None, pass_fds=(), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=None, cancel_check=None):
     """Audited equivalent for the handlers' simple capture-only subprocess probes."""
-    if not _CONTEXT.get():
+    if not _CONTEXT.get() and cancel_check is None:
         from .workspace import git_probe
         return git_probe(args, cwd=cwd, env=env, **({} if os.name == 'nt' else {'pass_fds': pass_fds}),
                               text=text, stdout=stdout, stderr=stderr,
                               check=check, timeout=timeout)
     directory = Path(cwd) if cwd is not None else Path.cwd()
-    root = Path(_CONTEXT.get()["root"])
+    root = Path(_CONTEXT.get().get("root") or directory)
     result = run_process(args, cwd=directory, env=env, pass_fds=pass_fds,
                          timeout=timeout, log=root / "logs" / "probe.log",
-                         combine_output=stderr == subprocess.STDOUT)
+                         combine_output=stderr == subprocess.STDOUT,
+                         cancel_check=cancel_check)
     result.stderr = None if stderr in (subprocess.STDOUT, subprocess.DEVNULL) else result.stderr
     if not text:
         result.stdout = result.stdout.encode()

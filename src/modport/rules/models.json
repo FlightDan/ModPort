@@ -1,11 +1,41 @@
 {
-  "default": {"model": "gpt-6-luna", "reasoning_effort": "max"},
-  "roles": {
-    "planner": {"model": "gpt-6-astra", "reasoning_effort": "high"},
-    "coder": {"model": "gpt-6.1-sol", "reasoning_effort": "high"},
-    "supervisor": {"model": "gpt-6-luna", "reasoning_effort": "max"},
-    "contract_review": {"model": "gpt-6.1-sol", "reasoning_effort": "high"},
-    "summary": {"model": "gpt-6-luna", "reasoning_effort": "max"}
+  "default": {
+    "model": "bailian/deepseek-v4-flash-0731",
+    "reasoning_effort": "xhigh"
   },
-  "stages": {}
+  "roles": {
+    "planner": {
+      "model": "bailian/deepseek-v4-flash-0731",
+      "reasoning_effort": "xhigh"
+    },
+    "coder": {
+      "model": "bailian/deepseek-v4-flash-0731",
+      "reasoning_effort": "xhigh"
+    },
+    "supervisor": {
+      "model": "bailian/deepseek-v4-flash-0731",
+      "reasoning_effort": "xhigh"
+    },
+    "contract_review": {
+      "model": "bailian/deepseek-v4-flash-0731",
+      "reasoning_effort": "xhigh"
+    },
+    "summary": {
+      "model": "bailian/deepseek-v4-flash-0731",
+      "reasoning_effort": "xhigh"
+    },
+    "subagent": {
+      "model": "bailian/deepseek-v4-flash-0731",
+      "reasoning_effort": "xhigh"
+    }
+  },
+  "stages": {},
+  "context": {
+    "max_tokens": 272000,
+    "max_output_tokens": 32000,
+    "compaction": {
+      "mode": "native",
+      "reserved_tokens": 20000
+    }
+  }
 }

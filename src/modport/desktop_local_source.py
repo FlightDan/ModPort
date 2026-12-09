@@ -39,6 +39,7 @@ EXCLUDED_NAMES = frozenset({
     'host-runtime', 'model-settings', 'source-snapshots',
     'kernel.sqlite3', 'kernel.sqlite3-wal', 'kernel.sqlite3-shm',
     'orchestrator.sqlite3', 'orchestrator.sqlite3-wal', 'orchestrator.sqlite3-shm',
+    'state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm',
     'desktop.sqlite3', 'desktop.sqlite3-wal', 'desktop.sqlite3-shm',
 })
 ENV_EXAMPLES = frozenset({'.env.example', '.env.sample', '.env.template'})
@@ -575,3 +576,54 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
                 raise ValueError(f'{error}；新工作区清理未确认：' + '; '.join(cleanup)
                                  + '；源码快照保留于 ' + str(snapshot)) from error
             raise
+
+
+def export_verified_tree_to_local_workspace(verified_workspace: Path, workspace_spec: dict) -> dict:
+    """One-way terminal export of verified GitStore workspace tree into a developer folder, preserving .git."""
+    from .atomic_resource import atomic_publish_file
+    from .workspace import validate_workspace_spec
+
+    validate_workspace_spec(workspace_spec)
+    src_root = Path(verified_workspace).resolve()
+    dst_root = Path(workspace_spec['path']).resolve()
+    assert_no_reparse(dst_root)
+    if not dst_root.is_dir():
+        raise ValueError('local workspace destination directory does not exist')
+    skip_top = {'.git', '.gradle', 'build', '.modport', '.sdk-workspace-id', '.AgentAppinfo'}
+
+    def _is_skipped_rel(rel: Path) -> bool:
+        return (
+            not rel.parts or rel.parts[0] in skip_top
+            or any(_excluded(p) for p in rel.parts)
+            or any(p.lower() in EXCLUDED_DIRECTORY_NAMES for p in rel.parts[:-1])
+        )
+
+    exported_rels: set[Path] = set()
+    for item in sorted(src_root.rglob('*')):
+        if item.is_symlink() or not item.is_file():
+            continue
+        rel = item.relative_to(src_root)
+        if _is_skipped_rel(rel):
+            continue
+        dest = dst_root / rel
+        if dest.is_symlink():
+            raise ValueError(f'local workspace contains unsafe symlink: {rel.as_posix()}')
+        mode = 0o755 if (item.stat().st_mode & 0o111) else 0o644
+        atomic_publish_file(dest, item.read_bytes(), mode=mode)
+        exported_rels.add(rel)
+
+    removed = 0
+    for existing in sorted(dst_root.rglob('*'), reverse=True):
+        rel = existing.relative_to(dst_root)
+        if _is_skipped_rel(rel) or existing.is_symlink():
+            continue
+        if existing.is_file() and rel not in exported_rels:
+            existing.unlink(missing_ok=True)
+            removed += 1
+        elif existing.is_dir() and rel.parts[0].lower() not in EXCLUDED_DIRECTORY_NAMES:
+            try:
+                if not any(existing.iterdir()):
+                    existing.rmdir()
+            except OSError:
+                pass
+    return {'mode': workspace_spec['mode'], 'path': str(dst_root), 'exported_files': len(exported_rels), 'removed_files': removed}

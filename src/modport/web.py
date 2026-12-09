@@ -152,6 +152,8 @@ class WebHandler(BaseHTTPRequestHandler):
                 data = self.server.store.get_run(unquote(parts[2]))
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "evidence":
                 data = self.server.store.get_evidence(unquote(parts[2]))
+            elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "live":
+                data = self.server.store.get_live_agents(unquote(parts[2]))
             elif len(parts) == 5 and parts[:2] == ["api", "runs"] and parts[3] == "tasks":
                 data = self.server.store.get_task(unquote(parts[2]), unquote(parts[4]))
             elif len(parts) == 5 and parts[:2] == ["api", "runs"] and parts[3] == "steps":

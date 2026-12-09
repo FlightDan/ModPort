@@ -154,19 +154,66 @@ def settled_segments(root):
     return result
 
 
-def retention_checkpoint(root, *, archive_root=None, apply=True):
-    """Plan or run conservative maintenance without opening SDK databases."""
+SDK_RETENTION_BYTE_LIMIT = 512 * 1024 * 1024
+SDK_RETENTION_SCAN_LIMIT = 1_000_000
+
+
+def sdk_retention_policy():
+    """Bound SDK history parameters for ModPort reporting."""
+    return {
+        'history_revisions': 16,
+        'decision_events': 64,
+        'command_receipts': 64,
+        'observation_events': 128,
+    }
+
+
+def sdk_retention(root, *, apply=False, owner='modport-retention'):
+    """Inspect SDK single-DB readiness without opening or mutating state.sqlite3 directly."""
+    from .sdk_compat import sdk_state_db_path
+
+    del owner
+    root = Path(root).resolve()
+    state_db = sdk_state_db_path(root)
+    if not state_db.is_file() or state_db.is_symlink():
+        return {'status': 'unavailable', 'errors': []}
+    current = read_json(verified_path(root, {'path': 'run.json'}))['run_id']
+    run_ids = list(dict.fromkeys([*settled_segments(root), current]))
+    summary = {
+        run_id: {'applicable': False, 'reason': 'single_db_managed_by_sdk'}
+        for run_id in run_ids
+    }
+    return {
+        'status': 'applied' if apply else 'planned',
+        'plans': summary,
+        'applied': {},
+        'sidecars': None,
+        'errors': [],
+    }
+
+
+def retention_checkpoint(root, *, archive_root=None, apply=True, sdk=False):
+    """Plan or run conservative maintenance without opening SDK databases.
+
+    The explicit offline command passes sdk=True to include SDK database
+    retention; lifecycle hooks run beside live SDK handles and leave it out.
+    """
     root = Path(root).resolve()
     destination = archives_root(archive_root)
     plan = plan_retention(root, keep_rounds=3, settled_segments=settled_segments(root))
     if not apply:
-        return plan
+        return {**plan, 'sdk_retention': sdk_retention(root, apply=False)} if sdk else plan
     if not any(group['status'] == 'eligible' for group in plan['candidates']):
         report = {'schema_version': 1, 'status': 'no_eligible_artifacts',
                   'protected_segments': plan.get('retained_segments', []),
                   'blocked': plan.get('blocked', []), 'released_bytes': 0}
     else:
         report = apply_retention(root, plan, destination)
+    if sdk:
+        report = {**report, 'sdk_retention': sdk_retention(root, apply=True)}
+        failures = report['sdk_retention'].get('errors')
+        if failures:
+            report['errors'] = [*report.get('errors', []), *failures]
     _storage_directory(root, create=True)
     atomic_json(root / _REPORT, report)
     return report

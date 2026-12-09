@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from .test_matrix import matrix_protocol
+
+def matrix_protocol() -> dict[str, Any]:
+    return {'matrix_schema': {}, 'assessment_schema': {}, 'guidance': ()}
 
 
 def behavior_requirements_protocol() -> dict[str, Any]:
@@ -160,36 +162,34 @@ def characterization_evidence_schema(*, workflow_version: int = 0) -> dict[str, 
                                              'uniqueItems': True, 'items': nonempty_text}]}
     schema['behavior_schema'] = {
         'type': 'object',
-        'required': ['id', 'source_evidence', 'preconditions', 'action', 'assertions', 'side', 'test_mapping'],
+        'required': ['id', 'source_evidence', 'preconditions', 'action', 'assertions', 'side', 'test_mapping', 'assertion_contracts'],
         'properties': {'id': nonempty_text, 'source_evidence': nonempty_text,
                        'preconditions': text_sequence, 'action': text_sequence, 'assertions': text_sequence,
                        'side': {'enum': ['client', 'server', 'both', 'shared']},
                        'test_mapping': {'type': 'array', 'minItems': 1, 'uniqueItems': True,
                                         'items': nonempty_text}},
     }
-    if workflow_version >= 29:
-        schema['assertion_contract_schema'] = {
-            'type': 'object', 'additionalProperties': False,
-            'required': ['assertion_id', 'text', 'source_anchor', 'test_ids'],
-            'properties': {
-                'assertion_id': nonempty_text,
-                'text': nonempty_text,
-                'source_anchor': {
-                    'type': 'object', 'additionalProperties': False,
-                    'required': ['path', 'start_line', 'end_line'],
-                    'properties': {
-                        'path': {'type': 'string', 'pattern': r'^(?!/)(?!.*(?:^|/)\.\.?/)(?!.*\\).+'},
-                        'start_line': {'type': 'integer', 'minimum': 1},
-                        'end_line': {'type': 'integer', 'minimum': 1},
-                    },
+    schema['assertion_contract_schema'] = {
+        'type': 'object', 'additionalProperties': False,
+        'required': ['assertion_id', 'text', 'source_anchor', 'test_ids'],
+        'properties': {
+            'assertion_id': nonempty_text,
+            'text': nonempty_text,
+            'source_anchor': {
+                'type': 'object', 'additionalProperties': False,
+                'required': ['path', 'start_line', 'end_line'],
+                'properties': {
+                    'path': {'type': 'string', 'pattern': r'^(?!/)(?!.*(?:^|/)\.\.?/)(?!.*\\).+'},
+                    'start_line': {'type': 'integer', 'minimum': 1},
+                    'end_line': {'type': 'integer', 'minimum': 1},
                 },
-                'test_ids': {'type': 'array', 'minItems': 1, 'uniqueItems': True,
-                             'items': nonempty_text},
             },
-        }
-        schema['behavior_schema']['required'].append('assertion_contracts')
-        schema['behavior_schema']['properties']['assertion_contracts'] = {
-            'type': 'array', 'minItems': 1, 'items': schema['assertion_contract_schema']}
+            'test_ids': {'type': 'array', 'minItems': 1, 'uniqueItems': True,
+                         'items': nonempty_text},
+        },
+    }
+    schema['behavior_schema']['properties']['assertion_contracts'] = {
+        'type': 'array', 'minItems': 1, 'items': schema['assertion_contract_schema']}
     schema['contract_guidance'] = [
         'Wire characterization sources into Gradle with .modport/characterization.init.gradle. A bare runClient task only opens the game unless the harness is compiled, registered, enabled and exits after tests. For the conventional .modport/harness Java directory the host supplies missing JavaExec wiring, modport.characterization=true and modport.projectRoot; custom launchers or layouts require an authored init script. Existing scripts are preserved. Verify startup and bounded completion; files alone are not execution evidence.',
         'Write schema_version=1, nonblank generator_id (characterization-agent for initial authorship), and a nonempty behaviors array. Behavior IDs must be nonblank strings and unique.',
@@ -230,46 +230,34 @@ def characterization_evidence_schema(*, workflow_version: int = 0) -> dict[str, 
                               'acceptance_gates': {'type': 'array', 'contains': {'const': 'client_smoke'}}}}
         for kind, extra in [('runtime', ['test_source_files']), ('static_client', ['static_reason', 'acceptance_gates'])]
     }
-    if workflow_version >= 29:
-        result_identity_schema = {
-            'type': 'object', 'additionalProperties': False,
-            'required': ['kind', 'gradle_task', 'classname', 'name'],
-            'properties': {
-                'kind': {'const': 'junit_xml'},
-                'gradle_task': {'type': 'string',
-                                'pattern': r'^:?[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*$'},
-                'classname': {'type': 'string', 'minLength': 1, 'pattern': r'^\S+$'},
-                'name': {'type': 'string', 'minLength': 1, 'pattern': r'^\S+$'},
-            },
-        }
-        schema['result_identity_schema'] = result_identity_schema
-        schema['declaration_schemas']['runtime']['properties']['executor'] = {'const': 'junit'}
-        schema['declaration_schemas']['runtime']['required'].append('result_identity')
-        schema['declaration_schemas']['runtime']['properties']['result_identity'] = result_identity_schema
-        schema['declaration_schemas']['static_client']['not'] = {'required': ['result_identity']}
+    result_identity_schema = {
+        'type': 'object', 'additionalProperties': False,
+        'required': ['kind', 'gradle_task', 'classname', 'name'],
+        'properties': {
+            'kind': {'const': 'junit_xml'},
+            'gradle_task': {'type': 'string',
+                            'pattern': r'^:?[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*$'},
+            'classname': {'type': 'string', 'minLength': 1, 'pattern': r'^\S+$'},
+            'name': {'type': 'string', 'minLength': 1, 'pattern': r'^\S+$'},
+        },
+    }
+    schema['result_identity_schema'] = result_identity_schema
+    schema['declaration_schemas']['runtime']['properties']['executor'] = {'const': 'junit'}
+    schema['declaration_schemas']['runtime']['required'].append('result_identity')
+    schema['declaration_schemas']['runtime']['properties']['result_identity'] = result_identity_schema
+    schema['declaration_schemas']['static_client']['not'] = {'required': ['result_identity']}
     schema['semantics'] = [
-        'Every behavior has nonempty test_mapping. Test IDs are globally unique across all behaviors: two behaviors MUST NOT share a test ID. Use distinct test IDs and records even when implementation helpers are shared.',
-        'test_evidence keys exactly equal all mapped IDs; identifiers match [A-Za-z0-9_.:-]+. Each ID owns one distinct baseline_evidence_files path under .modport/evidence/, without empty, dot, parent, or backslash components.',
-        'Runtime declarations require nonempty unique test_source_files pointing to real nonsymlink harness sources under .modport with .java/.kt/.groovy suffixes.',
-        'Record test_id equals the declaration key. evidence_kind, executor and runtime_operations exactly equal the declaration. source_fingerprint equals the current baseline source commit; execution_nonce equals the current verifier nonce.',
-        'Runtime records need one ordered runtime_witness per declared operation. Each witness has operation equal to that operation, event_index equal to its zero-based index (integer, not boolean), nonblank invocation, current execution_nonce and nonempty array/object observations.',
-        'Emit MODPORT_RUNTIME_WITNESS <execution_nonce> <test_id> in the captured execution log after actual execution. Never fabricate a passing record or copy example observations without executing the behavior.',
-        'Static_client is restricted to client-only visual behavior that cannot be automated: executor static_analysis, nonblank static_reason identical in declaration and record, and acceptance_gates containing client_smoke in both.',
+        'Every assertion has one globally unique assertion_id, an exact text, a concrete original-source line range, and one or more exact test_ids. The union of assertion test_ids must equal that behavior test_mapping.',
     ]
-    if workflow_version >= 29:
-        schema['semantics'] += [
-            'Every assertion has one globally unique assertion_id, an exact text, a concrete original-source line range, and one or more exact test_ids. The union of assertion test_ids must equal that behavior test_mapping.',
-            'Source anchors are relative to the original Forge checkout. The host resolves each path and line range against the pinned source commit, hashes both the whole file and exact bytes in the range, and rejects missing files, traversal, symlinks, wrong commits or out-of-range lines.',
-            'For v29 and later, every test_id must have runtime JUnit XML result_identity with an exact Gradle test task, classname and method name. Each result identity is unique and the host must observe that exact testcase in fresh Gradle XML before the assertion can pass. Static client declarations do not establish an actual test-result identity.',
-            'Use the host verify_characterization tool for a single selected testcase. It wires the declared init scripts, adds a host nonce, derives the candidate identity at invocation, enforces the host timeout, and writes a typed receipt. A raw runClient call is never a passing case receipt.',
-            'If a harness cannot select the requested case, report selection_unsupported and leave it unverified. A full suite diagnostic is permitted only through the host-wired tool and does not stand in for affected-case result identities.',
-            'Carry a previous passing case only from an authenticated host receipt whose exact assertion source anchor, test declaration, result identity, test source and harness wiring identities still match. Preserve the old receipt and create a new verification record for every changed case.',
-        ]
     declaration = {'path': '.modport/evidence/example.test.json', 'evidence_kind': 'runtime',
                    'executor': 'junit', 'runtime_operations': ['invoke behavior'],
-                   'test_source_files': ['.modport/harness/ExampleTest.java']}
+                   'test_source_files': ['.modport/harness/ExampleTest.java'],
+                   'result_identity': {
+                       'kind': 'junit_xml', 'gradle_task': 'test',
+                       'classname': 'example.ExampleTest', 'name': 'returnsExpectedValue',
+                   }}
     record = {'test_id': 'example.test', 'evidence_kind': 'runtime', 'executor': 'junit',
-              'source_fingerprint': '<current source commit>', 'execution_nonce': '<current verifier nonce>',
+              'execution_nonce': '<current verifier nonce>',
               'execution_inputs': {'argument': 'actual input'}, 'runtime_operations': ['invoke behavior'],
               'runtime_witnesses': [{'operation': 'invoke behavior', 'event_index': 0,
                   'invocation': 'ExampleTest invokes the real behavior', 'execution_nonce': '<current verifier nonce>',
@@ -284,18 +272,13 @@ def characterization_evidence_schema(*, workflow_version: int = 0) -> dict[str, 
     behavior = {'id': 'example', 'source_evidence': 'src/main/java/Example.java:42',
                 'preconditions': ['A concrete initialized state'], 'action': ['Invoke behavior with actual input'],
                 'assertions': ['The observable result equals the expected value'], 'side': 'both',
-                'test_mapping': ['example.test']}
-    if workflow_version >= 29:
-        behavior['assertion_contracts'] = [{
-            'assertion_id': 'example.result',
-            'text': 'The observable result equals the expected value',
-            'source_anchor': {'path': 'src/main/java/Example.java', 'start_line': 42, 'end_line': 42},
-            'test_ids': ['example.test'],
-        }]
-        declaration['result_identity'] = {
-            'kind': 'junit_xml', 'gradle_task': 'test',
-            'classname': 'example.ExampleTest', 'name': 'returnsExpectedValue',
-        }
+                'test_mapping': ['example.test'],
+                'assertion_contracts': [{
+                    'assertion_id': 'example.result',
+                    'text': 'The observable result equals the expected value',
+                    'source_anchor': {'path': 'src/main/java/Example.java', 'start_line': 42, 'end_line': 42},
+                    'test_ids': ['example.test'],
+                }]}
     schema['examples'] = {'contract': {'schema_version': 1, 'generator_id': 'characterization-agent',
                                       'behaviors': [behavior], 'baseline_gradle_tasks': ['test'],
                                       'test_evidence': {'example.test': declaration},
@@ -305,52 +288,47 @@ def characterization_evidence_schema(*, workflow_version: int = 0) -> dict[str, 
                           'mapping': {'behaviors': [{'id': 'example', 'test_mapping': ['example.test']}],
                                       'test_evidence': {'example.test': declaration},
                                       'baseline_evidence_files': [declaration['path']]}}
-    if workflow_version >= 34:
-        schema['verification_basis'] = 'target_execution_from_source_requirements'
-        schema['runtime_required_record_fields'].remove('source_fingerprint')
-        schema['record_schemas']['runtime']['required'] = list(schema['runtime_required_record_fields'])
-        schema['declaration_schemas']['runtime']['properties']['executor'] = {'enum': ['junit', 'gametest']}
-        schema['record_schemas']['runtime']['properties']['executor'] = {'enum': ['junit', 'gametest']}
-        schema['assertion_contract_schema']['required'] = ['assertion_id', 'text', 'test_ids']
-        schema['assertion_contract_schema']['properties'].pop('source_anchor', None)
-        schema['assertion_contract_schema']['properties']['source_anchors'] = {
-            'type': 'array', 'items': behavior_requirements_protocol()['schema']['properties'][
-                'behaviors']['items']['properties']['source_anchors']['items']}
-        schema['contract_guidance'] = [
-            'Read behavior_requirements.requirements. Preserve every behavior_id as behavior id and every assertion_id and expected outcome in target assertion_contracts.',
-            'Create the executable functional contract and harness in the target workspace. There is no required source harness or source runtime evidence.',
-            'The names baseline_gradle_tasks and baseline_evidence_files are retained wire fields for the target executor; they describe target tasks and target evidence paths in this workflow.',
-            'Use exact target APIs and official available test channels. Batch compatible cases in shared target runtime sessions while retaining distinct case/assertion results.',
-            'Every behavior includes the behavior_schema fields. Preserve requirements source references; do not calculate source, candidate or rubric hashes.',
-            'Host context supplies record provenance and execution nonce. Copy it without source_fingerprint, candidate or rubric comparison gates.',
-            'Wire target sources and launch configuration in .modport/characterization.init.gradle. Actual target execution must produce fresh runtime witnesses and required assertions; a game menu or compilation does not pass behavior tests.',
-            'Once frozen, preserve target test IDs, assertion IDs, expected outcomes, declarations and result identities during repair.',
-        ]
-        schema['semantics'] = [
-            'Map every required source behavior and assertion to executable target tests. Test IDs are unique across behaviors and test_evidence keys equal all test_mapping IDs.',
-            'Use distinct contained .modport/evidence/ paths; baseline_evidence_files lists those target output paths.',
-            'Runtime declarations identify actual target harness sources and result identities. Required assertions need fresh host-observed results from real target actions.',
-            'Copy source provenance from host context and the current execution nonce. Do not calculate or compare source, candidate or rubric fingerprints.',
-            'Records match declared test_id, evidence_kind, executor and runtime_operations. Emit ordered runtime witnesses and the process log marker after the actual action executes.',
-            'Skipped, missing and unimplemented required cases remain unresolved. Report infrastructure and implementation failures without fabricating passing evidence.',
-            'Use official test channels suitable for the locked target and batch compatible cases under one runtime while preserving distinct case and assertion records.',
-        ]
+    del workflow_version
+    schema['verification_basis'] = 'target_execution_from_source_requirements'
+    schema['runtime_required_record_fields'].remove('source_fingerprint')
+    schema['record_schemas']['runtime']['required'] = list(schema['runtime_required_record_fields'])
+    schema['declaration_schemas']['runtime']['properties']['executor'] = {'enum': ['junit', 'gametest']}
+    schema['record_schemas']['runtime']['properties']['executor'] = {'enum': ['junit', 'gametest']}
+    schema['assertion_contract_schema']['required'] = ['assertion_id', 'text', 'test_ids']
+    schema['assertion_contract_schema']['properties'].pop('source_anchor', None)
+    schema['assertion_contract_schema']['properties']['source_anchors'] = {
+        'type': 'array', 'items': behavior_requirements_protocol()['schema']['properties'][
+            'behaviors']['items']['properties']['source_anchors']['items']}
+    schema['contract_guidance'] = [
+        'Read behavior_requirements.requirements. Preserve every behavior_id as behavior id and every assertion_id and expected outcome in target assertion_contracts.',
+        'Create the executable functional contract and harness in the target workspace. There is no required source harness or source runtime evidence.',
+        'The names baseline_gradle_tasks and baseline_evidence_files are retained wire fields for the target executor; they describe target tasks and target evidence paths in this workflow.',
+        'Use exact target APIs and official available test channels. Batch compatible cases in shared target runtime sessions while retaining distinct case/assertion results.',
+        'Every behavior includes the behavior_schema fields. Preserve requirements source references; do not calculate source, candidate or rubric hashes.',
+        'Host context supplies record provenance and execution nonce. Copy it without source_fingerprint, candidate or rubric comparison gates.',
+        'Wire target sources and launch configuration in .modport/characterization.init.gradle. Actual target execution must produce fresh runtime witnesses and required assertions; a game menu or compilation does not pass behavior tests.',
+        'Once frozen, preserve target test IDs, assertion IDs, expected outcomes, declarations and result identities during repair.',
+    ]
+    schema['semantics'] = [
+        'Map every required source behavior and assertion to executable target tests. Test IDs are unique across behaviors and test_evidence keys equal all test_mapping IDs.',
+        'Use distinct contained .modport/evidence/ paths; baseline_evidence_files lists those target output paths.',
+        'Runtime declarations identify actual target harness sources and result identities. Required assertions need fresh host-observed results from real target actions.',
+        'Copy source provenance from host context and the current execution nonce. Do not calculate or compare source, candidate or rubric fingerprints.',
+        'Records match declared test_id, evidence_kind, executor and runtime_operations. Emit ordered runtime witnesses and the process log marker after the actual action executes.',
+        'Skipped, missing and unimplemented required cases remain unresolved. Report infrastructure and implementation failures without fabricating passing evidence.',
+        'Use official test channels suitable for the locked target and batch compatible cases under one runtime while preserving distinct case and assertion records.',
+    ]
     return schema
 
 
 def characterization_evidence_prompt(template_ref: Mapping[str, Any], *, workflow_version: int = 0) -> str:
+    del workflow_version
     return ('\nBefore authoring characterization evidence, read the complete JSON contract at '
             + json.dumps(dict(template_ref), ensure_ascii=False)
-            + '. It contains declaration/record schemas, runtime/static examples and mapping rules, '
-            'including full behavior fields and requirements absent from older rubrics. Retain the supplied source/rubric identity and distinct generator/reviewer IDs. '
+            + '. It contains declaration/record schemas, runtime examples and mapping rules. '
             'Passing records require status="passed", nonempty array/object execution_inputs and observations, '
-            'exact declaration/source/nonce bindings and ordered runtime witnesses. '
-            'Test IDs are globally unique across behaviors and each owns a distinct declared evidence file. '
-            + ('Each assertion also requires an exact original-source anchor and test-result identity. Use the '
-               'host verify_characterization tool for selected cases; a raw shell or runClient result cannot '
-               'produce acceptance evidence. '
-               if workflow_version >= 29 else '')
-            + 'Examples are formats, never execution proof.')
+            'and ordered runtime witnesses. Each assertion requires a target result identity. '
+            'Use host-selected verification; examples are formats, never execution proof.')
 
 
 def matrix_protocol_prompt(template_ref: Mapping[str, Any], *, role: str) -> str:

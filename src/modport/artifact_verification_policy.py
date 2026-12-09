@@ -152,8 +152,8 @@ def assess_source_selection(root, effective):
 
 
 def read_locked_contract(root, effective, *, workflow_version=0):
-    frozen = (effective.get('target_contract_freeze', {}) if workflow_version >= 34 else
-              effective.get('target_contract_freeze', effective.get('contract_freeze', {})))
+    del workflow_version
+    frozen = effective.get('target_contract_freeze', effective.get('contract_freeze', {}))
     ref = frozen.get('outputs', {}).get('artifact_refs', {}).get('functional_contract_lock')
     if not isinstance(ref, Mapping):
         raise ValueError('required behavior contract is not frozen')
@@ -166,7 +166,7 @@ def read_locked_contract(root, effective, *, workflow_version=0):
 def required_behavior_assessments(value, root, effective):
     """Source reading is an assumption, never a missing runtime acceptance gate."""
     if target_only_workflow(value):
-        return {'target': assess_target_selection(root, effective, workflow_version=34)}
+        return {'target': assess_target_selection(root, effective, workflow_version=1)}
     target = assess_target_selection(root, effective)
     return {'source': assess_source_selection(root, effective), 'target': target}
 
@@ -176,7 +176,8 @@ def assess_target_selection(root, effective, *, workflow_version=0):
         locked = read_locked_contract(root, effective, workflow_version=workflow_version)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {'status': 'failed', 'required_test_ids': [],
-                'required_assertion_ids': [], 'gaps': [str(exc)]}
+                'required_assertion_ids': [], 'gaps': [str(exc)],
+                'reason': 'frozen_target_contract_unavailable'}
     result = effective.get('artifact_test_execute', {})
     assessment = assess_required_cases(locked['contract'], result)
     gaps = list(assessment['gaps'])
@@ -205,6 +206,8 @@ def archive_required_behavior_failure(header, app, reason):
               'source_verification': effective.get('contract_verify', {}),
               'target_verification': effective.get('artifact_test_execute', {}),
               'required_behavior_assessments': assessments, 'failure_reason': reason}
+    if app.get('artifact_failure_diagnosis'):
+        report['artifact_failure_diagnosis'] = app['artifact_failure_diagnosis']
     if target_only_workflow(header.get('definition', header)):
         report['source_verification'] = {'verification_basis': 'source_reading',
             'source_assumption': 'user_confirmed_functional', 'runtime_tested': False}

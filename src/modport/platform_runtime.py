@@ -267,11 +267,14 @@ def require_windows_job_memory_limit(maximum_bytes: int) -> int:
 
 
 def trusted_mcp_argv(module: str, source_root: Path | str, session: Path | str) -> list[str]:
-    if module not in {"modport.opencode_shell_mcp", "modport.rework_mcp"}:
+    if module != "modport.opencode_shell_mcp":
         raise ValueError("unsupported trusted MCP module")
     source_root = Path(source_root).absolute()
-    code = ("import sys; " + f"sys.path.insert(0, {str(source_root)!r}); " +
-            f"from {module} import main; raise SystemExit(main())")
+    code = (
+        "import sys; "
+        + f"sys.path.insert(0, {str(source_root)!r}); "
+        + f"from {module} import main; raise SystemExit(main())"
+    )
     return [sys.executable, "-I", "-c", code, "--session", os.fspath(session)]
 
 

@@ -20,6 +20,7 @@ import tempfile
 from typing import Any, Iterable, Mapping
 
 from .evidence import atomic_json, digest, read_json, workspace_lock
+from .runner import DriverLeaseBusyError, hold_driver_lock_nonblocking
 
 
 INDEX_PATH = Path("artifacts/storage/retention-index.json")
@@ -442,11 +443,8 @@ def _store_archive(source: Path, archive_root: Path, fingerprint: Mapping[str, A
                 os.fsync(raw.fileno())
             archive = _verify_archive(temporary, checksum=fingerprint["sha256"],
                                       size=fingerprint["size"])
-            try:
-                os.link(temporary, destination, follow_symlinks=False)
-            except FileExistsError:
-                archive = _verify_archive(destination, checksum=fingerprint["sha256"],
-                                          size=fingerprint["size"])
+            # Atomic os.replace keeps st_nlink == 1 at all times (eliminating transient st_nlink == 2 races).
+            os.replace(temporary, destination)
             directory = os.open(destination.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(directory)
@@ -605,7 +603,11 @@ def apply_retention(root, plan, archive_root) -> dict[str, Any]:
     report = {"schema_version": 1, "archived": [], "skipped": [], "errors": [],
               "archived_bytes": 0, "released_bytes": 0}
     try:
-        with workspace_lock(root, blocking=False):
+        with (
+            workspace_lock(root / ".locks" / "continuation", blocking=False),
+            hold_driver_lock_nonblocking(root),
+            workspace_lock(root, blocking=False),
+        ):
             candidates = plan.get("candidates", []) if isinstance(plan, Mapping) else []
             needs_audit = any(isinstance(group, Mapping)
                               and group.get("kind") == "audit_generation"
@@ -662,7 +664,7 @@ def apply_retention(root, plan, archive_root) -> dict[str, Any]:
                                 pass
                     except (ArtifactRetentionError, OSError, ValueError) as error:
                         report["errors"].append({"id": group["id"], "reason": str(error)})
-    except (BlockingIOError, OSError) as error:
+    except (BlockingIOError, DriverLeaseBusyError, OSError) as error:
         report["errors"].append({"id": "retention", "reason": f"active writer or lock unavailable: {error}"})
     return report
 
@@ -705,7 +707,11 @@ def restore_archived_artifact(root, relative) -> Path | None:
     root = Path(root).resolve()
     relative = _relative(relative)
     try:
-        with workspace_lock(root, blocking=False):
+        with (
+            workspace_lock(root / ".locks" / "continuation", blocking=False),
+            hold_driver_lock_nonblocking(root),
+            workspace_lock(root, blocking=False),
+        ):
             audit_restore = relative.startswith("audit-report/.audit-generations/")
             with _audit_lock(root, audit_restore):
                 index = _load_index(root)
@@ -766,5 +772,5 @@ def restore_archived_artifact(root, relative) -> Path | None:
                         temporary.unlink()
                     except FileNotFoundError:
                         pass
-    except BlockingIOError as error:
+    except (BlockingIOError, DriverLeaseBusyError) as error:
         raise ArtifactRetentionError("active workspace writer prevents restore") from error
