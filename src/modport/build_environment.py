@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Callable, Mapping, Sequence
 from hashlib import sha256
-from http.client import HTTPException
 import json
 from pathlib import Path
 import re
@@ -14,17 +12,29 @@ import stat
 import subprocess
 import time
 from typing import Any
-from urllib.error import URLError
-from urllib.request import urlopen
 from uuid import uuid4
 from xml.etree import ElementTree
 
+import httpx
+
 from dispatcher_sdk.workflows import StepContext
 
-from .atomic_resource import atomic_publish_file
-from .author_contracts import characterization_evidence_schema
+from .atomic_resource import assert_host_entry, atomic_publish_file, hold_flock
+from .environment_build_cache import (
+    MAVEN_METADATA,
+    MAVEN_METADATA_MIRROR,
+    MAX_NEOFORGE_METADATA_BYTES,
+    NEOFORGE_METADATA_CACHE_SCHEMA,
+    NEOFORGE_UNPINNED_METADATA_CACHE_SCHEMA,
+    NEOFORGE_UNPINNED_METADATA_TTL_SECONDS,
+    EnvironmentBuildCache,
+    load_neoforge_metadata_cache_locked,
+    neoforge_metadata_cache_location,
+    publish_neoforge_metadata_cache,
+    read_neoforge_metadata_cache,
+)
+from .http_transport import fetch_bounded_bytes
 from .evidence import current_lock_fds, ensure_run_directory, file_digest
-from .input_preparation import preparation_checkpoint
 from .manifest import canonical_json, select_neoforge_candidate
 from .models import LockedManifest, MigrationRequest, NeoForgeVersionCandidate
 from .platform_files import assert_no_reparse, atomic_write, file_os as os, metadata_is_host_owned
@@ -34,13 +44,7 @@ from .triad_contracts import run_dir_from_ctx, triad_step
 from .workflow import DEFAULT_AGENT_MODEL, DEFAULT_REASONING_EFFORT, PARTIAL_TARGET_BUILD_STAGE, WORKFLOW_VERSION
 from .workspace import project_path, project_relative, workspace_context
 
-MAVEN_METADATA = "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"
-MAVEN_METADATA_MIRROR = "https://mirrors4.qlu.edu.cn/bmclapi/net/neoforged/neoforge/maven-metadata.xml"
-MAX_NEOFORGE_METADATA_BYTES = 4 * 1024 * 1024
 MIN_CLIENT_LAUNCH_SECONDS = 120.0
-NEOFORGE_METADATA_CACHE_SCHEMA = "modport.neoforge-metadata-cache.v1"
-NEOFORGE_UNPINNED_METADATA_CACHE_SCHEMA = "modport.neoforge-unpinned-metadata-cache.v1"
-NEOFORGE_UNPINNED_METADATA_TTL_SECONDS = 24 * 60 * 60
 MDK_REPOSITORY_TEMPLATE = "https://github.com/NeoForgeMDKs/MDK-{minecraft}-ModDevGradle.git"
 FORGE_BASELINE_INIT = (
     "// ModPort cold-cache compatibility overlay for legacy ForgeGradle.\n"
@@ -100,23 +104,6 @@ def compile_package_scope(value: Any) -> bool:
         _has_cp(m := getattr(value, a, None)) or (isinstance(m, Mapping) and _has_cp(m.get("request")))
         for a in ("options", "payload")
     )
-
-
-def validate_baseline_gradle_tasks(tasks: Any) -> list[str]:
-    if not isinstance(tasks, (list, tuple)) or not tasks:
-        raise ValueError("Gradle tasks must be a non-empty array")
-    validated: list[str] = []
-    for raw in tasks:
-        if not isinstance(raw, str):
-            raise ValueError("Gradle task name must be a string")
-        task = raw.strip()
-        if (
-            not task or task.startswith("-") or ".." in task or "/" in task or "\\" in task
-            or any(ch.isspace() for ch in task) or _GRADLE_TASK_RE.fullmatch(task) is None
-        ):
-            raise ValueError(f"invalid Gradle task name: {raw!r}")
-        validated.append(task)
-    return validated
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -270,167 +257,6 @@ def preflight_opencode_host(
 preflight_codex_host = preflight_opencode_host
 
 
-def _resolve_artifact_ref(root: Path, raw_ref: Any, artifact_id: str) -> tuple[Path, dict[str, Any]]:
-    preparation_checkpoint(count="reference_checks")
-    if not isinstance(raw_ref, Mapping):
-        raise ValueError(f"required artifact ref is missing: {artifact_id}")
-    relative = Path(str(raw_ref.get("path", "")))
-    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
-        raise ValueError(f"artifact ref {artifact_id!r} path must be relative and contained")
-    path = project_path(root, relative)
-    if path.is_symlink() or not path.is_file() or path.resolve() != path.absolute():
-        raise ValueError(f"artifact ref {artifact_id!r} does not resolve to a regular run artifact")
-    return path, dict(raw_ref)
-
-
-def _test_evidence_declarations(
-    contract: Mapping[str, Any],
-    rubric: Mapping[str, Any],
-    *,
-    gradle_tasks: Sequence[str] | None = None,
-) -> dict[str, dict[str, Any]]:
-    if not isinstance(contract, Mapping):
-        raise ValueError("functional contract must be a JSON object")
-    behaviors = contract.get("behaviors", contract.get("entries", ()))
-    if not isinstance(behaviors, list) or not behaviors:
-        raise ValueError("functional contract requires behaviors")
-    owners: dict[str, str] = {}
-    for behavior in behaviors:
-        if not isinstance(behavior, Mapping):
-            raise ValueError("functional contract behavior must be an object")
-        side = str(behavior.get("side", "")).lower()
-        mappings = behavior.get("test_mapping", ())
-        if not isinstance(mappings, list) or not mappings:
-            raise ValueError("each behavior requires a non-empty test_mapping array")
-        for raw_tid in mappings:
-            tid = str(raw_tid).strip()
-            if not tid or tid in owners:
-                raise ValueError("test_mapping ids must be non-empty and globally unique")
-            owners[tid] = side
-    declarations = contract.get("test_evidence")
-    evidence_files = contract.get("baseline_evidence_files")
-    if not isinstance(declarations, Mapping) or set(declarations) != set(owners):
-        raise ValueError("test_evidence must map every behavior test id exactly once")
-    if not isinstance(evidence_files, list) or not evidence_files or any(not isinstance(v, str) for v in evidence_files) or len(evidence_files) != len(set(evidence_files)):
-        raise ValueError("baseline_evidence_files must be a non-empty unique array")
-    schema = rubric.get("test_evidence_schema", {})
-    required = set(schema.get("required_fields", ()))
-    runtime_executors = set(schema.get("runtime_executors", ()))
-    normalized: dict[str, dict[str, Any]] = {}
-    paths: list[str] = []
-    result_identities: set[tuple[str, str, str]] = set()
-    declared_task_paths = {":" + t.lstrip(":") for t in gradle_tasks} if gradle_tasks is not None else None
-    from .runtime_result_identity import validate_runtime_result_identity
-
-    for tid, raw in declarations.items():
-        if not isinstance(tid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", tid):
-            raise ValueError("test_evidence ids must be safe non-empty identifiers")
-        if not isinstance(raw, Mapping) or not required.issubset(raw):
-            raise ValueError(f"test_evidence {tid!r} does not satisfy the rubric schema")
-        item = dict(raw)
-        path, kind, executor, ops = item.get("path"), item.get("evidence_kind"), item.get("executor"), item.get("runtime_operations")
-        if not isinstance(path, str) or path not in evidence_files:
-            raise ValueError(f"test_evidence {tid!r} does not reference a declared evidence file")
-        if not path.startswith(".modport/evidence/") or any(p in {"", ".", ".."} for p in path.split("/")) or "\\" in path:
-            raise ValueError(f"test_evidence {tid!r}.path={path!r} must live under .modport/evidence/")
-        if not isinstance(ops, list) or not ops or any(not isinstance(v, str) or not v.strip() for v in ops):
-            raise ValueError(f"test_evidence {tid!r} requires concrete runtime_operations")
-        if kind != "runtime" or executor not in runtime_executors:
-            raise ValueError(f"test_evidence {tid!r} requires a supported runtime executor")
-        test_sources = item.get("test_source_files")
-        if not isinstance(test_sources, list) or not test_sources or len(test_sources) != len(set(test_sources)) or any(not isinstance(v, str) or not v.strip() for v in test_sources):
-            raise ValueError(f"runtime evidence {tid!r} requires unique test_source_files")
-        identity = item.get("result_identity")
-        native = executor == "gametest"
-        if (executor != "junit" and not native) or not isinstance(identity, Mapping) or identity.get("kind") != "junit_xml" or set(identity) != {"kind", "gradle_task", "classname", "name"}:
-            raise ValueError(f"runtime evidence {tid!r} requires an exact JUnit XML result_identity")
-        id_key = validate_runtime_result_identity(identity, native=native, gradle_tasks=declared_task_paths)
-        if id_key in result_identities:
-            raise ValueError("JUnit result_identity values must be unique across test IDs")
-        result_identities.add(id_key)
-        paths.append(path)
-        normalized[str(tid)] = item
-    if len(paths) != len(set(paths)) or set(paths) != set(evidence_files):
-        raise ValueError("every test id must bind one distinct declared evidence file")
-    return normalized
-
-
-def _validate_evidence_record(
-    *,
-    test_id: str,
-    declaration: Mapping[str, Any],
-    record: Mapping[str, Any],
-    source_commit: str,
-    execution_nonce: str,
-    executor_fingerprint: str | None = None,
-) -> str | None:
-    del source_commit, executor_fingerprint
-    schema = characterization_evidence_schema(workflow_version=WORKFLOW_VERSION)
-    required = set(schema["runtime_required_record_fields"])
-    if not (required - {"runtime_witnesses"}).issubset(record):
-        missing = sorted((required - {"runtime_witnesses"}) - set(record))
-        raise ValueError(f"evidence record {test_id!r} is missing runtime provenance fields: {missing}")
-    if record.get("test_id") != test_id or record.get("status") != schema["record_shapes"]["status"]["const"]:
-        raise ValueError(f"evidence record {test_id!r} is not a passing record for its mapping")
-    for key in ("evidence_kind", "executor", "runtime_operations"):
-        if canonical_json(record.get(key)) != canonical_json(declaration.get(key)):
-            raise ValueError(f"evidence record {test_id!r} disagrees with its {key} declaration")
-    if record.get("execution_nonce") != execution_nonce:
-        raise ValueError(f"evidence record {test_id!r} is stale or not verifier-bound")
-    ops = declaration.get("runtime_operations")
-    witnesses = record.get("runtime_witnesses")
-    if not isinstance(ops, list) or not isinstance(witnesses, list) or len(witnesses) != len(ops):
-        raise ValueError(f"runtime evidence record {test_id!r} lacks operation-level witnesses")
-    for idx, (op_name, wit) in enumerate(zip(ops, witnesses, strict=True)):
-        if (
-            not isinstance(wit, Mapping) or wit.get("operation") != op_name or wit.get("event_index") != idx
-            or not isinstance(wit.get("invocation"), str) or not wit["invocation"].strip()
-            or not isinstance(wit.get("observations"), (list, dict)) or not wit["observations"]
-            or wit.get("execution_nonce") != execution_nonce
-        ):
-            raise ValueError(f"runtime evidence record {test_id!r} has an invalid witness")
-    return f"MODPORT_RUNTIME_WITNESS {execution_nonce} {test_id}"
-
-
-def _verify_locked_artifacts(
-    root: Path,
-    locked_artifacts: Any = None,
-    *,
-    rubric: Mapping[str, Any] | None = None,
-    contract_ref: Mapping[str, Any] | None = None,
-) -> dict[str, str]:
-    del locked_artifacts
-    manifest_path = root / "artifacts" / "locked-manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError("locked manifest or functional contract lock is missing")
-    manifest = LockedManifest.from_mapping(json.loads(manifest_path.read_text(encoding="utf-8")))
-    manifest.validate()
-    if rubric is not None and (not isinstance(rubric, Mapping) or not isinstance(rubric.get("rubric_id"), str) or type(rubric.get("rubric_version")) is not int):
-        raise ValueError("acceptance rubric identity or version is invalid")
-    if contract_ref is not None:
-        contract_path, _ = _resolve_artifact_ref(root, contract_ref, "functional_contract_lock")
-    else:
-        contract_path = root / "artifacts" / "functional-contract.lock.json"
-        if contract_path.is_symlink():
-            raise ValueError("locked manifest or functional contract lock is missing")
-        if not contract_path.exists():
-            return {"manifest_sha256": str(manifest.manifest_sha256 or "")}
-    lock_data = json.loads(contract_path.read_text(encoding="utf-8"))
-    if lock_data.get("verification_basis") == "source_reading":
-        from .behavior_requirements import read_requirements
-        from .target_contract import validate_target_contract
-
-        reqs = read_requirements(root, lock_data["behavior_requirements_ref"])
-        validate_target_contract(reqs, lock_data.get("contract", {}))
-    else:
-        contract = lock_data.get("contract", {})
-        behaviors = contract.get("behaviors", contract.get("entries", [])) if isinstance(contract, Mapping) else []
-        if not isinstance(behaviors, list) or not behaviors:
-            raise ValueError("frozen functional contract has no behavior entries")
-    lock_sha = str(contract_ref.get("sha256", "")) if contract_ref is not None else file_digest(contract_path)
-    return {"manifest_sha256": str(manifest.manifest_sha256 or ""), "contract_lock_sha256": lock_sha}
-
-
 def _host_environment_build_cache(request: Mapping[str, Any]):
     dep_store = request.get("dependency_cache")
     if dep_store is None:
@@ -438,57 +264,7 @@ def _host_environment_build_cache(request: Mapping[str, Any]):
     dep_path = Path(str(dep_store))
     if not dep_path.is_absolute() or ".." in dep_path.parts:
         raise ValueError("dependency_cache must be an absolute path without traversal")
-    from .environment_build_cache import EnvironmentBuildCache
-
     return EnvironmentBuildCache(Path(os.path.abspath(dep_path)).parent / "environment-cache")
-
-
-def _seed_gradle_wrapper_from_request(
-    request: Mapping[str, Any],
-    root: Path,
-    workspace: Path,
-    cache_name: str,
-    *,
-    timeout_seconds: float,
-    deadline_operation: Any = None,
-) -> dict[str, Any]:
-    diagnostic: dict[str, Any] = {"state": "disabled", "reason": "no_persistent_cache"}
-    gradle_home = root / "toolchains" / cache_name
-    try:
-        build_cache = _host_environment_build_cache(request)
-        if build_cache is None:
-            return diagnostic
-        from .environment_wrapper_cache import (
-            EnvironmentWrapperDistributionCache,
-            UnsafeWrapperDistributionPath,
-            load_wrapper_distribution,
-        )
-
-        distribution = load_wrapper_distribution(workspace / "gradle" / "wrapper" / "gradle-wrapper.properties")
-        if distribution is None:
-            return {"state": "bypassed", "reason": "unsupported_wrapper_layout"}
-        suffix = "-all.zip" if distribution.filename.endswith("-all.zip") else "-bin.zip"
-        version = distribution.filename[len("gradle-") : -len(suffix)]
-        timeout = _remaining_timeout(deadline_operation, timeout_seconds) if deadline_operation is not None else timeout_seconds
-        res = EnvironmentWrapperDistributionCache(build_cache.root).seed(distribution, gradle_home, timeout_seconds=timeout)
-        if res is None:
-            return {"state": "miss", "reason": "trusted_distribution_unavailable", "gradle_version": version}
-        return {**res, "gradle_version": version}
-    except TimeoutError:
-        return {"state": "miss", "reason": "deadline_or_download_timeout"}
-    except (OSError, ValueError, HTTPException, URLError) as exc:
-        from .environment_wrapper_cache import UnsafeWrapperDistributionPath
-
-        if isinstance(exc, UnsafeWrapperDistributionPath):
-            raise RuntimeError("unsafe Gradle Wrapper installation path") from exc
-        return {"state": "miss", "reason": "cache_or_distribution_validation_failed"}
-
-
-def _seed_gradle_wrapper_distribution(request_or_ctx: Any, root: Path, workspace: Path, cache_name: str) -> dict[str, Any]:
-    req = dict(request_or_ctx) if isinstance(request_or_ctx, Mapping) else {}
-    if not req and (root / "run.json").is_file():
-        req = dict(json.loads((root / "run.json").read_text(encoding="utf-8")).get("request") or {})
-    return _seed_gradle_wrapper_from_request(req, root, workspace, cache_name, timeout_seconds=300.0)
 
 
 def _locked_java_executable(root: Path, manifest: LockedManifest) -> Path:
@@ -520,11 +296,6 @@ def _locked_java_home(root: Path) -> Path:
     return _locked_java_executable(root, LockedManifest.from_mapping(data)).parent.parent
 
 
-def _wrapper_cache_diagnostic(context_or_flag: Any, info: Mapping[str, Any] | None) -> dict[str, Any]:
-    del context_or_flag
-    return {"wrapper_distribution_cache": dict(info)} if isinstance(info, Mapping) and info else {}
-
-
 def _sandboxed_build_command(
     root: Path,
     workspace: Path,
@@ -536,7 +307,6 @@ def _sandboxed_build_command(
     readonly_workspace: bool = False,
     gradle_ro_cache: Path | None = None,
     operation: Any = None,
-    wrapper_cache_info: dict[str, Any] | None = None,
     timeout_seconds: float | None = None,
     writable_workspace_paths: Sequence[str] = (),
     artifact_runtime_directory: Path | str | None = None,
@@ -545,16 +315,13 @@ def _sandboxed_build_command(
     _defer_shared_lease: bool = False,
 ) -> list[str]:
     """Build credential-free bubblewrap invocation for Gradle or Java commands."""
-    from .dependency_build import dependency_mounts
+    from .dependency_cache import dependency_mounts
     from .local_workspace_sandbox import prepare_external_build
-    from .phase_asset_cache import phase_asset_seed_for_cache
-    from .phase_dependency_cache import phase_dependency_seed_for_workspace
-    from .phase_toolchain_cache import phase_jdk_seed_support
     from .sandbox_git import shared_git_command
     from .sandbox_launch import ephemeral_readonly_mounts, normalize_sandbox_environment, wrap_headless_display
     from .shared_gradle import leased_build, shared_jdk_installations, shared_layout, shared_support
     from .target_runtime import clear_pending_runtime_tx, cow_runtime_writable, prepare_target_runtime, reject_runtime_override
-    from .target_session import add_shared_jdk_arguments, harness_support_directory, nested_gradle_environment, reject_nested_gradle_override
+    from .target_session import harness_support_directory, nested_gradle_environment, reject_nested_gradle_override
 
     del runtime_selection
     reject_runtime_override(environment)
@@ -562,8 +329,6 @@ def _sandboxed_build_command(
     if operation is not None or environment is not None:
         environment = normalize_sandbox_environment(operation, environment)
         args = wrap_headless_display(args, environment=environment)
-    if gradle_ro_cache is None:
-        gradle_ro_cache = phase_dependency_seed_for_workspace(root, workspace)
     external = prepare_external_build(
         root,
         workspace,
@@ -574,7 +339,6 @@ def _sandboxed_build_command(
         readonly_workspace=readonly_workspace,
         gradle_ro_cache=gradle_ro_cache,
         operation=operation,
-        wrapper_cache_info=wrapper_cache_info,
         timeout_seconds=timeout_seconds,
         writable_workspace_paths=writable_workspace_paths,
     )
@@ -592,17 +356,7 @@ def _sandboxed_build_command(
         cache.mkdir(parents=True, exist_ok=True)
         if (cache / "init.gradle").exists() or (cache / "init.gradle.kts").exists() or (cache / "init.d").exists():
             raise RuntimeError("isolated Gradle cache contains an untrusted automatic init script")
-        if shared is None and tuple(args[:2]) == ("bash", "/workspace/gradlew"):
-            cinfo = _seed_gradle_wrapper_distribution(operation, root, workspace, cache_name)
-            if wrapper_cache_info is not None:
-                wrapper_cache_info.clear()
-                wrapper_cache_info.update(cinfo)
         seed_mounts, args = dependency_mounts(root, args)
-        java_seed = phase_jdk_seed_support(root)
-        if java_seed is not None:
-            seed_mounts.extend(["--ro-bind", str(java_seed["seed_root"]), "/modport-shared-jdks"])
-            if tuple(args[:2]) == ("bash", "/workspace/gradlew"):
-                args = [*args[:2], *add_shared_jdk_arguments(args[2:], java_seed["installation_paths"])]
         command = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid"]
         for path in ("/usr", "/bin", "/lib", "/lib64"):
             if Path(path).exists():
@@ -646,8 +400,6 @@ def _sandboxed_build_command(
             if not dep_seed.is_absolute() or dep_seed.is_symlink() or not dep_seed.is_dir() or not (dep_seed / "modules-2").is_dir():
                 raise RuntimeError("verified read-only Gradle cache is unavailable")
             command.extend(["--ro-bind", str(dep_seed), "/gradle-ro-cache", "--setenv", "GRADLE_RO_DEP_CACHE", "/gradle-ro-cache"])
-        if asset_seed := phase_asset_seed_for_cache(root, cache):
-            command.extend(["--ro-bind", str(asset_seed["objects_root"]), "/gradle-cache/caches/neoformruntime/assets/objects"])
         ro_diag = bool(readonly_workspace and op_stage == "supervisor")
         if shared is not None:
             command.extend([
@@ -708,8 +460,6 @@ def _sandboxed_build_command(
         if java_home is not None:
             command.extend(["--setenv", "JAVA_HOME", "/java-home"])
         inst_paths = shared_jdk_installations(shared)
-        if java_seed is not None:
-            inst_paths.extend(java_seed["installation_paths"])
         if inst_paths:
             command.extend(["--setenv", "MODPORT_GRADLE_JDK_PATHS", ",".join(inst_paths)])
         reserved = {"PATH", "HOME", "GRADLE_USER_HOME", "GRADLE_RO_DEP_CACHE", "JAVA_HOME"}
@@ -766,28 +516,6 @@ def _pinned_neoforge_candidate(metadata: bytes, request: Mapping[str, Any]) -> N
     return select_neoforge_candidate(cands, minecraft_version=mc)
 
 
-def _neoforge_metadata_cache_location(request: Mapping[str, Any]):
-    dep_store = request.get("dependency_cache")
-    if dep_store is None:
-        return None
-    dep_path = Path(str(dep_store))
-    if not dep_path.is_absolute() or ".." in dep_path.parts:
-        raise ValueError("dependency_cache must be absolute and contained")
-    pinned = bool(request.get("target_loader_version"))
-    identity = {
-        "schema": NEOFORGE_METADATA_CACHE_SCHEMA if pinned else NEOFORGE_UNPINNED_METADATA_CACHE_SCHEMA,
-        "target_loader": str(request.get("target_loader", "")),
-        "target_minecraft": str(request.get("target_minecraft", "")),
-        "target_loader_version": str(request.get("target_loader_version") or ""),
-    }
-    if identity["target_loader"] != "neoforge" or not identity["target_minecraft"]:
-        return None
-    key = sha256(canonical_json(identity).encode("utf-8")).hexdigest()
-    cache_root = Path(os.path.abspath(dep_path)).parent / "environment-cache"
-    directory = "neoforge-metadata-v1" if pinned else "neoforge-unpinned-metadata-v1"
-    return cache_root, cache_root / directory / f"{key}.json", key, identity
-
-
 def _metadata_cache_candidate(metadata: bytes, identity: Mapping[str, Any]) -> NeoForgeVersionCandidate:
     if identity.get("target_loader_version"):
         return _pinned_neoforge_candidate(metadata, identity)
@@ -795,155 +523,19 @@ def _metadata_cache_candidate(metadata: bytes, identity: Mapping[str, Any]) -> N
     return select_neoforge_candidate(resolve_neoforge_versions(metadata, mc), minecraft_version=mc)
 
 
-def _validate_environment_cache_directory(path: Path) -> None:
-    from .dependency_cache import _path as safe_path
-
-    safe_path(path)
-    try:
-        info = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(info.st_mode) or not metadata_is_host_owned(info):
-        raise ValueError("environment metadata cache directory is not host-owned and private")
-
-
-def _validate_environment_cache_lock(lock_path: Path) -> None:
-    from .dependency_cache import _path as safe_path
-
-    safe_path(lock_path)
-    info = os.stat(lock_path, follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or not metadata_is_host_owned(info):
-        raise ValueError("environment metadata cache lock is not host-owned and private")
-
-
-def _validate_environment_cache_source(source: Any) -> dict[str, Any]:
-    if not isinstance(source, Mapping):
-        raise ValueError("environment metadata cache provenance is missing")
-    res = dict(source)
-    kind = res.get("kind")
-    if kind in {"official_maven_metadata", "qlu_maven_mirror"}:
-        exp_url = MAVEN_METADATA if kind == "official_maven_metadata" else MAVEN_METADATA_MIRROR
-        vat = res.get("verified_at_epoch")
-        if (
-            set(res) != {"kind", "source_url", "verified_at_epoch", "metadata_sha256"}
-            or res.get("source_url") != exp_url or isinstance(vat, bool)
-            or not isinstance(vat, (int, float)) or not 0 < vat <= time.time() + 300
-        ):
-            raise ValueError("environment metadata cache source provenance is incomplete")
-    elif kind == "authenticated_artifact_only_handoff":
-        expected = {
-            "kind", "source_run_id", "handoff_manifest_sha256", "locked_manifest_source_path",
-            "locked_manifest_sha256", "locked_manifest_digest", "metadata_source_path", "metadata_sha256",
-        }
-        if not expected.issubset(res) or not res.get("source_run_id"):
-            raise ValueError("environment metadata cache handoff provenance is incomplete")
-    else:
-        raise ValueError("environment metadata cache source kind is unsupported")
-    return res
-
-
-def _load_environment_metadata_cache_locked(cache_root: Path, cache_entry: Path, key: str, identity: Mapping[str, Any]):
-    from .dependency_cache import _parent_fd, _path as safe_path
-
-    _validate_environment_cache_directory(cache_root)
-    _validate_environment_cache_directory(cache_entry.parent)
-    safe_path(cache_entry)
-    try:
-        with _parent_fd(cache_entry) as parent:
-            fd = os.open(cache_entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or not metadata_is_host_owned(info) or info.st_size > MAX_NEOFORGE_METADATA_BYTES * 2:
-            raise ValueError("environment metadata cache entry is unsafe or exceeds its size limit")
-        raw = stream.read(MAX_NEOFORGE_METADATA_BYTES * 2 + 1)
-    record = json.loads(raw)
-    if not isinstance(record, Mapping) or record.get("cache_key") != key:
-        raise ValueError("environment metadata cache record identity is invalid")
-    created_at = record.get("created_at_epoch")
-    if isinstance(created_at, bool) or not isinstance(created_at, (int, float)) or not 0 < created_at <= time.time() + 300:
-        raise ValueError("environment metadata cache timestamp is invalid")
-    metadata = base64.b64decode(record["metadata_base64"], validate=True)
-    if len(metadata) > MAX_NEOFORGE_METADATA_BYTES:
-        raise ValueError("environment metadata cache XML size is invalid")
-    unpinned = not identity.get("target_loader_version")
-    cand = _metadata_cache_candidate(metadata, identity)
-    if unpinned and time.time() - created_at >= NEOFORGE_UNPINNED_METADATA_TTL_SECONDS:
-        return None
-    src = _validate_environment_cache_source(record.get("source"))
-    return metadata, {
-        "kind": "persistent_environment_cache",
-        "cache_state": "hit",
-        "cache_key": key,
-        "cache_path": cache_entry.relative_to(cache_root).as_posix(),
-        "metadata_sha256": str(record.get("metadata_sha256", "")),
-        "resolved_channel": cand.channel,
-        **({"resolved_version": cand.version} if unpinned else {}),
-        "source": src,
-        "created_at_epoch": created_at,
-    }
-
-
-def _read_environment_metadata_cache(cache_root: Path, cache_entry: Path, key: str, identity: Mapping[str, Any]):
-    from .dependency_cache import _lock as cache_lock
-
-    lock_root = cache_root / ".locks"
-    lock_name = f"neoforge-metadata-{key}.lock"
-    with cache_lock(lock_root, lock_name):
-        _validate_environment_cache_directory(cache_root)
-        _validate_environment_cache_directory(lock_root)
-        _validate_environment_cache_lock(lock_root / lock_name)
-        return _load_environment_metadata_cache_locked(cache_root, cache_entry, key, identity)
-
-
-def _publish_environment_metadata_cache(cache_root: Path, cache_entry: Path, key: str, identity: Mapping[str, Any], metadata: bytes, source: Mapping[str, Any]):
-    from .dependency_cache import _atomic as cache_atomic, _lock as cache_lock
-
-    if len(metadata) > MAX_NEOFORGE_METADATA_BYTES:
-        raise ValueError("environment metadata XML exceeds its size limit")
-    cand = _metadata_cache_candidate(metadata, identity)
-    verified_src = _validate_environment_cache_source(source)
-    meta_digest = sha256(metadata).hexdigest()
-    rec_payload: dict[str, Any] = {
-        "schema": identity["schema"],
-        "cache_key": key,
-        "target_loader": identity["target_loader"],
-        "target_minecraft": identity["target_minecraft"],
-        "target_loader_version": identity["target_loader_version"],
-        "metadata_base64": base64.b64encode(metadata).decode("ascii"),
-        "metadata_sha256": meta_digest,
-        "resolved_channel": cand.channel,
-        "source": verified_src,
-        "created_at_epoch": time.time(),
-    }
-    if not identity["target_loader_version"]:
-        rec_payload["resolved_version"] = cand.version
-    record = {**rec_payload, "record_sha256": sha256(canonical_json(rec_payload).encode("utf-8")).hexdigest()}
-    lock_root = cache_root / ".locks"
-    lock_name = f"neoforge-metadata-{key}.lock"
-    with cache_lock(lock_root, lock_name):
-        _validate_environment_cache_directory(cache_root)
-        _validate_environment_cache_directory(lock_root)
-        _validate_environment_cache_lock(lock_root / lock_name)
-        if existing := _load_environment_metadata_cache_locked(cache_root, cache_entry, key, identity):
-            return existing
-        cache_entry.parent.mkdir(mode=0o755, exist_ok=True)
-        cache_atomic(cache_entry, (canonical_json(record) + "\n").encode("utf-8"))
-        published = _load_environment_metadata_cache_locked(cache_root, cache_entry, key, identity)
-        if published is None:
-            raise ValueError("environment metadata cache publication did not persist")
-        return published[0], {**published[1], "cache_state": "stored"}
-
-
 def _fetch_neoforge_metadata(url: str, source_kind: str, timeout_ctx: Any, request: Mapping[str, Any]):
-    with urlopen(url, timeout=_remaining_timeout(timeout_ctx, 60)) as response:
-        geturl = getattr(response, "geturl", None)
-        if (geturl() if callable(geturl) else url) != url:
-            raise ValueError("NeoForge metadata request redirected outside its allowlisted URL")
-        metadata = response.read(MAX_NEOFORGE_METADATA_BYTES + 1)
-    if len(metadata) > MAX_NEOFORGE_METADATA_BYTES:
-        raise ValueError("NeoForge metadata XML exceeds its size limit")
+    try:
+        metadata, _, _, final_url = fetch_bounded_bytes(
+            url,
+            max_bytes=MAX_NEOFORGE_METADATA_BYTES,
+            timeout=_remaining_timeout(timeout_ctx, 60),
+            max_redirects=0,
+            overflow_message="NeoForge metadata XML exceeds its size limit",
+        )
+    except httpx.TooManyRedirects as exc:
+        raise ValueError("NeoForge metadata request redirected outside its allowlisted URL") from exc
+    if final_url != url:
+        raise ValueError("NeoForge metadata request redirected outside its allowlisted URL")
     if request.get("target_loader_version"):
         cand = _pinned_neoforge_candidate(metadata, request)
     else:
@@ -970,11 +562,11 @@ def _resolve_neoforge_metadata(root: Path, timeout_ctx: Any, request: Mapping[st
             "metadata_sha256": sha256(xml_bytes).hexdigest(),
         })
 
-    cache_loc = _neoforge_metadata_cache_location(request)
+    cache_loc = neoforge_metadata_cache_location(request)
     if cache_loc is not None:
-        cached = _read_environment_metadata_cache(*cache_loc)
+        cached = read_neoforge_metadata_cache(*cache_loc, _metadata_cache_candidate)
         if request.get("target_loader_version") and handoff_meta is not None:
-            _, mprov = _publish_environment_metadata_cache(*cache_loc, handoff_meta[0], handoff_meta[1])
+            _, mprov = publish_neoforge_metadata_cache(*cache_loc, handoff_meta[0], handoff_meta[1], _metadata_cache_candidate)
             return handoff_meta[0], {**handoff_meta[1], "cache_key": mprov["cache_key"], "cache_path": mprov["cache_path"], "cache_state": mprov.get("cache_state", "hit")}
         if cached is not None:
             return cached
@@ -987,26 +579,24 @@ def _resolve_neoforge_metadata(root: Path, timeout_ctx: Any, request: Mapping[st
             try:
                 meta, _, prov = _fetch_neoforge_metadata(url, kind, timeout_ctx, request)
             except Exception as exc:
-                st = getattr(exc, "code", None)
+                st = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(exc, "code", None)
                 lbl = f"HTTP {st}" if type(st) is int else (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
                 errors.append(f"{kind}: {lbl}")
                 continue
             prov["metadata_sha256"] = sha256(meta).hexdigest()
-            return (meta, {**prov, "cache_state": "disabled"}) if cache_loc is None else _publish_environment_metadata_cache(*cache_loc, meta, prov)
+            return (meta, {**prov, "cache_state": "disabled"}) if cache_loc is None else publish_neoforge_metadata_cache(*cache_loc, meta, prov, _metadata_cache_candidate)
         raise ValueError(f"no NeoForge metadata source succeeded ({'; '.join(errors)})")
 
     if cache_loc is None:
         return _fetch_verified()
-    from .dependency_cache import _lock as cache_lock
-
     c_root, c_entry, key, ident = cache_loc
-    lock_root = c_root / ".locks"
-    lock_name = f"neoforge-metadata-fetch-{key}.lock"
-    with cache_lock(lock_root, lock_name, timeout_seconds=_remaining_timeout(timeout_ctx, 130)):
-        _validate_environment_cache_directory(c_root)
-        _validate_environment_cache_directory(lock_root)
-        _validate_environment_cache_lock(lock_root / lock_name)
-        cached = _load_environment_metadata_cache_locked(c_root, c_entry, key, ident)
+    lock_path = c_root / ".locks" / f"neoforge-metadata-fetch-{key}.lock"
+    with hold_flock(lock_path, blocking=True, timeout=_remaining_timeout(timeout_ctx, 130)):
+        if c_root.exists():
+            assert_host_entry(c_root)
+        assert_host_entry(lock_path.parent)
+        assert_host_entry(lock_path)
+        cached = load_neoforge_metadata_cache_locked(c_root, c_entry, key, ident, _metadata_cache_candidate)
         return cached if cached is not None else _fetch_verified()
 
 

@@ -123,63 +123,6 @@ def workspace_inventory(workspace: Path, *, source_selection=None) -> tuple[dict
     return visible, excluded
 
 
-def linux_workspace_masks(root: Path, worktree: Path) -> list[str]:
-    """Append after the workspace bind; do not subsequently rebind Git metadata."""
-    if _workspace_spec(root) is None:
-        return []
-    _, excluded = workspace_inventory(worktree)
-    if not excluded:
-        return []
-    mask_root = make_private_directory(Path(root).absolute() / 'toolchains' / 'workspace-masks')
-    folder = mask_root / 'empty-directory'
-    if not folder.exists():
-        folder.mkdir(mode=0o500)
-    assert_no_reparse(folder)
-    with _directory(folder) as directory:
-        if file_os.listdir(directory):
-            raise ValueError('sandbox empty directory mask has unexpected contents')
-    empty = mask_root / 'empty-file'
-    try:
-        descriptor = safe_open(mask_root, empty.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400)
-    except FileExistsError:
-        pass
-    else:
-        os.close(descriptor)
-    descriptor = safe_open(mask_root, empty.name)
-    with os.fdopen(descriptor, 'rb') as stream:
-        if stream.read(1):
-            raise ValueError('sandbox empty file mask has unexpected contents')
-    result = []
-    for relative, directory in sorted(excluded.items()):
-        result.extend(['--ro-bind', str(folder if directory else empty),
-                       '/workspace/' + relative.as_posix()])
-    return result
-
-
-def workspace_sensitive_permissions(worktree: Path) -> dict:
-    """OpenCode file-tool denies; these supplement, never replace, OS isolation."""
-    patterns = {}
-    for name in sorted(SENSITIVE_NAMES | {'.env', '.env.*'}):
-        for spelling in (name, name.upper()):
-            for prefix in ('', '**/', str(Path(worktree).absolute()).replace('\\', '/') + '/**/'):
-                patterns[prefix + spelling] = 'deny'
-                patterns[prefix + spelling + '/**'] = 'deny'
-    _, excluded = workspace_inventory(worktree)
-    for relative in excluded:
-        for value in (relative.as_posix(), (Path(worktree).absolute() / relative).as_posix()):
-            patterns[value] = 'deny'
-            patterns[value + '/**'] = 'deny'
-    # OpenCode uses the last matching rule. Explicit harmless examples override
-    # the broad .env.* rule; all credential/app-private entries remain denied.
-    for name in sorted(ENV_EXAMPLES):
-        for prefix in ('', '**/', str(Path(worktree).absolute()).replace('\\', '/') + '/**/'):
-            patterns[prefix + name] = 'allow'
-    # Grep permissions are query-based, not file-path rules. Route searches
-    # through the filtered project-command sandbox instead of exposing secrets
-    # via grep matches in the original directory.
-    return {'read': dict(patterns), 'edit': dict(patterns), 'grep': 'deny'}
-
-
 def _read_file(root, relative, *, deadline=None):
     descriptor = safe_open(root, relative, os.O_RDONLY | (os.O_NONBLOCK if os.name != 'nt' else 0))
     with os.fdopen(descriptor, 'rb') as stream:
@@ -531,8 +474,6 @@ def convert_workspace_paths(value: str, source, destination, *, windows=False) -
 def _build_staged_command(root, stage, args, options, *, windows):
     if windows:
         from .windows_build import build_command
-        options = dict(options)
-        options.pop('wrapper_cache_info', None)
         return build_command(root, stage, args, _workspace_staged=True, **options)
     from .handlers import _sandboxed_build_command
     return _sandboxed_build_command(root, stage, args, **options)

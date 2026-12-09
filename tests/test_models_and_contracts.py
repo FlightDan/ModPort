@@ -182,178 +182,19 @@ class ModelsTests(unittest.TestCase):
         self.assertEqual(select_neoforge_version(candidates), "21.1.10-beta")
 
 
-# --- Source: test_target_contract.py ---
+# --- Source: test_artifact_report_and_session.py ---
 import json
-
 import os
-
 from pathlib import Path
-
 import shutil
-
 import subprocess
-
 from tempfile import TemporaryDirectory
-
 import unittest
-
-from unittest.mock import patch
-
 from modport.artifact_verification import step_artifact_test_report
-
-from modport.artifact_verification_policy import required_behavior_assessments
-
-from modport.evidence import atomic_json
-
-from modport.target_contract import validate_target_contract
-
 from modport.target_session import target_session_support_files
-
-from modport.workflow import WORKFLOW_VERSION
-
 from tests.support.builders import make_run_root, make_step_context
 
-def requirements():
-    return {'schema_version': 1, 'behaviors': [{'behavior_id': 'damage',
-        'description': 'Damage updates health',
-        'source_anchors': [{'path': 'src/Health.java', 'symbol': 'Health.damage'}],
-        'assertions': [{'assertion_id': 'damage.health', 'expected': 'Health decreases by the configured damage',
-                        'trigger': 'damage event'}]}]}
-
-def target_contract():
-    return {'schema_version': 1, 'behaviors': [{'id': 'damage', 'side': 'server',
-        'preconditions': ['live target player'], 'action': ['apply damage'],
-        'test_mapping': ['target.damage'], 'assertion_contracts': [
-            {'assertion_id': 'damage.health', 'text': 'Health decreases by the configured damage',
-             'test_ids': ['target.damage']}]}],
-        'baseline_gradle_tasks': ['runGameTestServer'],
-        'baseline_evidence_files': ['.modport/evidence/target.damage.json'],
-        'test_evidence': {'target.damage': {'path': '.modport/evidence/target.damage.json',
-            'evidence_kind': 'runtime', 'executor': 'gametest', 'runtime_operations': ['apply damage'],
-            'test_source_files': ['.modport/harness/example/HealthGameTest.java'],
-            'result_identity': {'kind': 'junit_xml', 'gradle_task': 'runGameTestServer',
-                                'classname': 'example.HealthGameTest', 'name': 'damage'}}}}
-
-class TargetContractTests(unittest.TestCase):
-    def command(self, root, stage='target_contract_freeze', **kwargs):
-        from types import SimpleNamespace
-        return SimpleNamespace(
-            run_id='run', task_id=stage, stage_id=stage, command_id=stage, run_dir=str(root),
-            options={'workflow_version': WORKFLOW_VERSION, 'validation_policy': {
-                'scope': 'artifact_verification', 'required_behavior_completion': True}},
-            **kwargs,
-        )
-
-    def test_validate_preserves_symbol_anchors_and_independent_target_ids(self):
-        with TemporaryDirectory() as folder:
-            ws = Path(folder) / 'ephem-ws'
-            candidate = target_contract()
-            source = ws / candidate['test_evidence']['target.damage']['test_source_files'][0]
-            source.parent.mkdir(parents=True)
-            source.write_text('class HealthGameTest {}', encoding='utf-8')
-            normalized = validate_target_contract(requirements(), candidate, workspace=ws)
-            row = normalized['behaviors'][0]['assertion_contracts'][0]
-            self.assertEqual(['target.damage'], row['test_ids'])
-            self.assertEqual(requirements()['behaviors'][0]['source_anchors'], row['source_anchors'])
-            self.assertNotIn('source_anchor', row)
-
-    def test_frozen_runtime_contract_is_consumed_by_top_level_java_reader(self):
-        if not shutil.which('javac') or not shutil.which('java'):
-            self.skipTest('Java toolchain is unavailable')
-        configured = os.environ.get('MODPORT_TEST_GSON_JAR')
-        jars = [Path(configured)] if configured else sorted(
-            (Path.home() / '.gradle/wrapper/dists').glob('gradle-*-bin/*/gradle-*/lib/gson-*.jar'))
-        gson = next((path for path in reversed(jars) if path.is_file()), None)
-        if gson is None:
-            self.skipTest('Cached Gson jar is unavailable; set MODPORT_TEST_GSON_JAR')
-        reader = r'''import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
-public class TargetContractReader {
-    public static void main(String[] args) throws Exception {
-        Path root = Path.of(args[0]);
-        JsonObject contract = JsonParser.parseString(Files.readString(
-            root.resolve(".modport/functional-contract.json"))).getAsJsonObject();
-        List<String> result = new ArrayList<>();
-        String id = "target.damage";
-        contract.getAsJsonArray("behaviors").forEach(b ->
-            b.getAsJsonObject().getAsJsonArray("assertion_contracts").forEach(a -> {
-                JsonObject assertion = a.getAsJsonObject();
-                for (var test : assertion.getAsJsonArray("test_ids")) {
-                    if (id.equals(test.getAsString())) result.add(assertion.get("assertion_id").getAsString());
-                }
-            }));
-        if (!result.equals(List.of("damage.health"))) throw new AssertionError(result);
-        JsonObject declaration = contract.getAsJsonObject("test_evidence").getAsJsonObject(id);
-        if (!"junit".equals(declaration.get("executor").getAsString())) throw new AssertionError(declaration);
-        if (!"author-value".equals(contract.get("reader_metadata").getAsString())) throw new AssertionError(contract);
-        System.out.println("top-level target assertion mapping consumed after freeze");
-    }
-}'''
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            ws = root / 'ephem-ws'
-            candidate = target_contract()
-            candidate.update(source_commit='host-provided-source', reader_metadata='author-value')
-            candidate['baseline_gradle_tasks'] = ['test']
-            declaration = candidate['test_evidence']['target.damage']
-            declaration.update(executor='junit', test_source_files=[
-                '.modport/tests/TargetContractReader.java'])
-            declaration['result_identity'].update(gradle_task='test', classname='TargetContractReader')
-            source = ws / declaration['test_source_files'][0]
-            source.parent.mkdir(parents=True)
-            source.write_text(reader, encoding='utf-8')
-            normalized = validate_target_contract(requirements(), candidate, workspace=ws)
-            atomic_json(ws / '.modport/functional-contract.json', normalized)
-            compiled = subprocess.run(['javac', '-cp', str(gson), '-d', str(root), str(source)],
-                                      capture_output=True, text=True, timeout=30)
-            self.assertEqual(0, compiled.returncode, compiled.stderr)
-            consumed = subprocess.run(['java', '-cp', os.pathsep.join((str(root), str(gson))),
-                                       'TargetContractReader', str(ws)],
-                                      capture_output=True, text=True, timeout=30)
-            self.assertEqual(0, consumed.returncode, consumed.stderr)
-            self.assertIn('assertion mapping consumed after freeze', consumed.stdout)
-
-    def test_missing_weakened_and_unmapped_assertions_cannot_freeze(self):
-        for mutate in (
-                lambda candidate: candidate['behaviors'][0].update(assertion_contracts=[]),
-                lambda candidate: candidate['behaviors'][0]['assertion_contracts'][0].update(text='usually works'),
-                lambda candidate: candidate['behaviors'][0]['assertion_contracts'][0].update(test_ids=['missing'])):
-            candidate = target_contract()
-            mutate(candidate)
-            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
-                validate_target_contract(requirements(), candidate)
-
-    def test_missing_test_source_raises_concrete_validation_failure(self):
-        with TemporaryDirectory() as folder:
-            ws = Path(folder) / 'ephem-ws'
-            ws.mkdir()
-            with self.assertRaisesRegex(ValueError, 'HealthGameTest.java'):
-                validate_target_contract(requirements(), target_contract(), workspace=ws)
-
-    def test_target_only_assessment_uses_target_freeze_and_fails_missing_runtime(self):
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            candidate = validate_target_contract(requirements(), target_contract())
-            atomic_json(root / 'artifacts/target.json', {'contract': candidate})
-            effective = {'target_contract_freeze': {'outputs': {'artifact_refs': {
-                'functional_contract_lock': {'path': 'artifacts/target.json'}}}},
-                'artifact_test_execute': {'status': 'completed', 'outputs': {
-                    'process_executed': True,
-                    'case_results': {'target.damage': {'status': 'passed', 'test_outcome': 'passed'}},
-                    'assertion_results': {'damage.health': {'status': 'passed'}},
-                    'evidence_records': {'target.damage': {'evidence_kind': 'runtime',
-                        'path': '.modport/evidence/target.damage.json'}}}}}
-            assessment = required_behavior_assessments(self.command(root), root, effective)
-            self.assertEqual({'target'}, set(assessment))
-            self.assertEqual('passed', assessment['target']['status'])
-            effective['artifact_test_execute']['outputs']['evidence_records'] = {}
-            self.assertEqual('failed', required_behavior_assessments(
-                self.command(root), root, effective)['target']['status'])
-
+class ArtifactReportAndSessionTests(unittest.TestCase):
     def test_report_publishes_unverified_acceptance_with_hard_gate_evidence(self):
         with TemporaryDirectory() as folder:
             root, sha = make_run_root(Path(folder), run_id='art-rep')
@@ -474,48 +315,6 @@ class PackageIdentityTests(unittest.TestCase):
                     declared_artifacts=(), blob_store=blobs,
                 )
 
-
-# --- Source: test_toon.py ---
-import json
-
-import unittest
-
-from modport.toon import to_toon
-
-class ToonTests(unittest.TestCase):
-    def test_tabular_array_is_more_compact_than_json(self) -> None:
-        payload = {
-            "tasks": [
-                {"id": "t1", "stage": "coder", "status": "ok"},
-                {"id": "t2", "stage": "code_review", "status": "pending"},
-                {"id": "t3", "stage": "test_design", "status": "pending"},
-            ]
-        }
-        rendered = to_toon(payload)
-        self.assertIn("tasks[3]{id,stage,status}:", rendered)
-        self.assertIn("  t1,coder,ok", rendered)
-        self.assertLess(len(rendered), len(json.dumps(payload, separators=(",", ":"))))
-
-    def test_nested_mapping_primitives_and_quoting(self) -> None:
-        payload = {
-            "run_id": "r-1",
-            "active": True,
-            "count": 0,
-            "empty": None,
-            "tags": ["a", "b"],
-            "empty_list": [],
-            "empty_map": {},
-            "note": "key: value, with #hash",
-        }
-        rendered = to_toon(payload)
-        self.assertIn("run_id: r-1", rendered)
-        self.assertIn("active: true", rendered)
-        self.assertIn("count: 0", rendered)
-        self.assertIn("empty: null", rendered)
-        self.assertIn("tags[2]: a,b", rendered)
-        self.assertIn("empty_list[0]:", rendered)
-        self.assertIn("empty_map: {}", rendered)
-        self.assertIn('note: "key: value, with #hash"', rendered)
 
 if __name__ == '__main__':
     unittest.main()

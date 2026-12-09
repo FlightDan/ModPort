@@ -15,19 +15,17 @@ from urllib.parse import urlsplit
 from dispatcher_sdk.workflows import ArtifactHandle, StepContext
 
 from .atomic_resource import atomic_publish_file
-from .author_contracts import target_build_requirements
 from .build_environment import (
     DEFAULT_AGENT_MODEL, DEFAULT_REASONING_EFFORT, FORGE_BASELINE_INIT, MAVEN_METADATA,
     MAVEN_METADATA_MIRROR, MAX_NEOFORGE_METADATA_BYTES, MDK_REPOSITORY_TEMPLATE,
     MIN_CLIENT_LAUNCH_SECONDS, WORKFLOW_VERSION, _PARTIAL_TARGET_TASK_GUARD, _exec,
     _forge_baseline_init, _hash_sandbox_java, _host_environment_build_cache,
-    _locked_java_executable, _locked_java_home, _remaining_timeout, _resolve_artifact_ref,
-    _resolve_neoforge_metadata, _sandboxed_build_command, _seed_gradle_wrapper_distribution,
-    _seed_gradle_wrapper_from_request, _test_evidence_declarations, _validate_evidence_record,
-    _verify_locked_artifacts, _wrapper_cache_diagnostic, _write_json, business_gates_disabled,
+    _locked_java_executable, _locked_java_home, _remaining_timeout,
+    _resolve_neoforge_metadata, _sandboxed_build_command, _write_json, business_gates_disabled,
     compile_package_scope, discover_package_jars, preflight_codex_host, preflight_opencode_host,
-    resolve_neoforge_versions, validate_baseline_gradle_tasks,
+    resolve_neoforge_versions,
 )
+from .contracts import target_build_requirements
 from .evidence import verified_path
 from .models import LockedManifest
 from .triad_contracts import run_dir_from_ctx, triad_step

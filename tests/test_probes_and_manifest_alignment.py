@@ -1318,102 +1318,95 @@ public final class PolicyProbe {
                     self.assertIn('preservation and explicit resets passed', result.stdout)
 
 
-# --- Source: test_target_runtime_protocol.py ---
-from copy import deepcopy
+class TreeSitterJvmAstTests(unittest.TestCase):
+    def test_kotlin_trailing_lambda_and_unicode_java_imports_parse_via_tree_sitter(self):
+        from modport.jvm_ast import java_import_spans
+        from modport.manifest_alignment import extract_tree_manifest
 
-import json
+        java_src = (
+            "// 中文注释包含伪造 import net.minecraftforge.Fake;\n"
+            "package com.example;\n"
+            "import static net.minecraftforge.common.MinecraftForge.EVENT_BUS;\n"
+            "import net.minecraftforge.fml.common.Mod;\n"
+            "import java.util.*;\n"
+            "public class Sample {\n"
+            "    String block = \"\"\"\n"
+            "        import net.minecraftforge.InTextBlock;\n"
+            "    \"\"\";\n"
+            "}\n"
+        )
+        spans = java_import_spans(java_src)
+        extracted = [(name, java_src[s:e]) for name, s, e in spans]
+        self.assertEqual(
+            [
+                ("net.minecraftforge.common.MinecraftForge.EVENT_BUS", "net.minecraftforge.common.MinecraftForge.EVENT_BUS"),
+                ("net.minecraftforge.fml.common.Mod", "net.minecraftforge.fml.common.Mod"),
+            ],
+            extracted,
+        )
 
-from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            tree = Path(td)
+            kt_file = tree / "src/main/kotlin/com/example/ModContent.kt"
+            kt_file.parent.mkdir(parents=True)
+            kt_file.write_text(
+                "package com.example\n"
+                "const val WAND_ID = \"arcane_wand\"\n"
+                "object ModContent {\n"
+                "    val ITEMS: DeferredRegister.Items = DeferredRegister.createItems(\"examplemod\")\n"
+                "    val TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, \"examplemod\")\n"
+                "    val WAND = ITEMS.register(WAND_ID) { createWand() }\n"
+                "    val MAIN_TAB = TABS.register(\"main_tab\") { buildTab() }\n"
+                "    fun init(bus: Any) { ITEMS.register(bus) }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            manifest = extract_tree_manifest(tree, fallback_mod_id="examplemod")
+            self.assertEqual(
+                {"creative_mode_tab": ["main_tab"], "item": ["arcane_wand"]},
+                manifest["static_registrations"]["by_category"],
+            )
 
-from tempfile import TemporaryDirectory
+    def test_ast_extracts_qualified_types_ignores_comment_and_string_noise(self):
+        from modport.jvm_ast import extract_jvm_manifest_facts
+        from modport.manifest_alignment import extract_tree_manifest
 
-import unittest
+        java_src = (
+            "package com.example;\n"
+            "public class ModEntries {\n"
+            "    public static final net.neoforged.neoforge.registries.DeferredRegister<net.minecraft.world.level.block.entity.BlockEntityType<?>> BE =\n"
+            "        net.neoforged.neoforge.registries.DeferredRegister.create(customKey(), /* ITEMS */ \"items\");\n"
+            "    public static final Object HYPER = BE.register(\"hyper_be\", () -> null);\n"
+            "}\n"
+            "class MyGen extends pkg.BlockStateProvider {}\n"
+            "class NotGen extends BaseClass { String note = \"FakeProvider\"; }\n"
+        )
+        facts = extract_jvm_manifest_facts(java_src, is_kotlin=False)
+        self.assertTrue(facts.has_datagen_hint)
+        self.assertEqual(1, len(facts.deferred_decls))
+        self.assertEqual("BlockEntityType", facts.deferred_decls[0].type_arg)
+        self.assertNotIn("ITEMS", facts.deferred_decls[0].arg_identifiers)
+        self.assertNotIn("items", facts.deferred_decls[0].arg_identifiers)
 
-from modport.opencode_shell_mcp import _read_junit_result
+        no_gen_java = "class NotGen extends BaseClass { /* BlockStateProvider */ String note = \"FakeProvider\"; }\n"
+        self.assertFalse(extract_jvm_manifest_facts(no_gen_java, is_kotlin=False).has_datagen_hint)
 
-from modport.runtime_result_identity import validate_runtime_result_identity
+        kt_gen = "class KtGen : pkg.RecipeProvider(\"arg\")\n"
+        self.assertTrue(extract_jvm_manifest_facts(kt_gen, is_kotlin=True).has_datagen_hint)
+        kt_no_gen = "class NotKtGen : BaseClass(\"FakeProvider\") /* DataProvider */\n"
+        self.assertFalse(extract_jvm_manifest_facts(kt_no_gen, is_kotlin=True).has_datagen_hint)
 
-from modport.target_contract import validate_target_contract
+        with tempfile.TemporaryDirectory() as td:
+            tree = Path(td)
+            jfile = tree / "src/main/java/com/example/ModEntries.java"
+            jfile.parent.mkdir(parents=True)
+            jfile.write_text(java_src, encoding="utf-8")
+            manifest = extract_tree_manifest(tree, fallback_mod_id="examplemod")
+            self.assertEqual(
+                {"block_entity_type": ["hyper_be"]},
+                manifest["static_registrations"]["by_category"],
+            )
 
-CASE_ID = 'hyperbox.target.capabilities'
-
-FIXTURE = Path(__file__).parent / 'fixtures/target-runtime-protocol.json'
-
-class TargetRuntimeProtocolTests(unittest.TestCase):
-    def setUp(self):
-        fixture = json.loads(FIXTURE.read_text(encoding='utf-8'))
-        self.requirements = fixture['requirements']
-        self.contract = fixture['contract']
-
-    def test_official_native_identity_crosses_freeze_selection_and_xml_reader(self):
-        with TemporaryDirectory() as folder:
-            root = Path(folder)
-            workspace = root / 'ephem-ws'
-            for declaration in self.contract['test_evidence'].values():
-                for relative in declaration['test_source_files']:
-                    path = workspace / relative
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text('// authored test support\n', encoding='utf-8')
-            lock = validate_target_contract(self.requirements, self.contract, workspace=workspace)
-            identity = lock['test_evidence'][CASE_ID]['result_identity']
-            self.assertEqual(self.contract['test_evidence'][CASE_ID]['result_identity'], identity)
-            report = workspace / 'build/test-results/runGameTestServer/TEST-native.xml'
-            report.parent.mkdir(parents=True)
-            report.write_text('<testsuite><testcase classname="hyperbox:target_empty" '
-                              'name="hyperbox:target/capabilities"/></testsuite>', encoding='utf-8')
-            observed = _read_junit_result(workspace, CASE_ID, identity,
-                                         require_isolated=False, include_xml_digest=False)
-            self.assertEqual('passed', observed['outcome'])
-            self.assertEqual(identity['classname'], observed['classname'])
-            self.assertEqual(identity['name'], observed['name'])
-            self.assertNotIn('xml_sha256', observed)
-
-    def test_freeze_and_selection_reject_the_same_unsafe_native_literals(self):
-        for name in ["hyperbox:target/capabilities'", 'hyperbox:target/*',
-                     'hyperbox:target\\capabilities', 'hyperbox:target/capabilities\n']:
-            candidate = deepcopy(self.contract)
-            candidate['test_evidence'][CASE_ID]['result_identity']['name'] = name
-            with self.subTest(name=name):
-                with self.assertRaisesRegex(ValueError, 'unsafe.*result_identity name'):
-                    validate_target_contract(self.requirements, candidate)
-
-    def test_gradle_support_sources_preserve_containment_and_output_exclusions(self):
-        for relative in ['.modport/target-sessions/native-reports.gradle',
-                         '.modport/harness/runner.gradle.kts']:
-            candidate = deepcopy(self.contract)
-            candidate['test_evidence'][CASE_ID]['test_source_files'] = [relative]
-            with self.subTest(relative=relative):
-                normalized = validate_target_contract(self.requirements, candidate)
-                self.assertEqual([relative], normalized['test_evidence'][CASE_ID]['test_source_files'])
-        for relative in ['.modport/../runner.gradle', '/tmp/runner.gradle',
-                         '.modport\\runner.gradle', '.modport/evidence/runner.gradle',
-                         '.modport/target-sessions/build/runner.gradle']:
-            candidate = deepcopy(self.contract)
-            candidate['test_evidence'][CASE_ID]['test_source_files'] = [relative]
-            with self.subTest(relative=relative), self.assertRaises(ValueError):
-                validate_target_contract(self.requirements, candidate)
-
-    def test_undeclared_and_unsafe_tasks_remain_distinct_failures(self):
-        for task, message in [('otherTests', 'not declared'),
-                              ('runGameTestServer/../../tmp', 'unsafe'),
-                              ('runClient', 'unsafe')]:
-            candidate = deepcopy(self.contract)
-            candidate['test_evidence'][CASE_ID]['result_identity']['gradle_task'] = task
-            with self.subTest(task=task):
-                with self.assertRaisesRegex(ValueError, message):
-                    validate_target_contract(self.requirements, candidate)
-
-    def test_native_resource_paths_do_not_expand_junit_class_or_method_syntax(self):
-        identity = self.contract['test_evidence'][CASE_ID]['result_identity']
-        self.assertEqual((':runGameTestServer', 'hyperbox:target_empty',
-                          'hyperbox:target/capabilities'),
-                         validate_runtime_result_identity(identity, native=True))
-        with self.assertRaisesRegex(ValueError, 'unsafe.*classname'):
-            validate_runtime_result_identity(identity, native=False)
-        junit = {'kind': 'junit_xml', 'gradle_task': 'test',
-                 'classname': 'example.Outer$Inner', 'name': 'checkState'}
-        self.assertEqual((':test', 'example.Outer$Inner', 'checkState'),
-                         validate_runtime_result_identity(junit, native=False))
 
 if __name__ == '__main__':
     unittest.main()

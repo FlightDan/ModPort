@@ -3,15 +3,41 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import copy
 import json
-import time
 from pathlib import Path
-from typing import Any
+import time
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, StringConstraints, ValidationError, field_validator
 
 from .atomic_resource import atomic_publish_file, hold_flock
 
 TOOL_NAME, PUBLIC_TOOL_NAME = "update_working_goal", "modport_goal_update_working_goal"
+
+BoundedStep = Annotated[StrictStr, StringConstraints(min_length=1, max_length=2000)]
+
+
+class WorkingGoalPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    objective: Annotated[StrictStr, StringConstraints(min_length=1, max_length=16000)]
+    reason: Annotated[StrictStr, StringConstraints(min_length=1, max_length=16000)]
+    completed_steps: list[BoundedStep] | None = Field(default=None, max_length=64)
+    next_steps: list[BoundedStep] | None = Field(default=None, max_length=64)
+
+    @field_validator("objective", "reason")
+    @classmethod
+    def _nonblank_no_nul(cls, v: str, info: Any) -> str:
+        if not v.strip() or "\x00" in v:
+            raise ValueError(f"{info.field_name} must be bounded nonblank text")
+        return v
+
+    @field_validator("completed_steps", "next_steps")
+    @classmethod
+    def _check_steps(cls, v: list[str] | None, info: Any) -> list[str] | None:
+        if v is not None and any(not x.strip() or "\x00" in x for x in v):
+            raise ValueError(f"{info.field_name} must be a bounded list of nonblank steps")
+        return v
 
 
 def working_goal_schema() -> dict[str, Any]:
@@ -22,8 +48,8 @@ def working_goal_schema() -> dict[str, Any]:
         "properties": {
             "objective": dict(text),
             "reason": dict(text),
-            "completed_steps": copy.deepcopy(steps),
-            "next_steps": copy.deepcopy(steps),
+            "completed_steps": dict(steps),
+            "next_steps": dict(steps),
         },
         "required": ["objective", "reason"],
         "additionalProperties": False,
@@ -39,39 +65,36 @@ def working_goal_guidance() -> str:
 
 
 def validate_working_goal(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    schema = working_goal_schema()
-    if (
-        not isinstance(arguments, Mapping)
-        or set(arguments) - set(schema["properties"])
-        or not set(schema["required"]) <= set(arguments)
-    ):
+    if not isinstance(arguments, Mapping):
         raise ValueError("working goal requires objective and reason; only completed_steps and next_steps are optional")
-    out: dict[str, Any] = {}
-    for name, value in arguments.items():
-        spec = schema["properties"][name]
-        if spec["type"] == "string":
-            if not isinstance(value, str) or not value.strip() or len(value) > spec["maxLength"] or "\x00" in value:
-                raise ValueError(f"{name} must be bounded nonblank text")
-            out[name] = value
-        elif not isinstance(value, list) or len(value) > spec["maxItems"] or any(
-            not isinstance(x, str) or not x.strip() or len(x) > spec["items"]["maxLength"] or "\x00" in x for x in value
-        ):
-            raise ValueError(f"{name} must be a bounded list of nonblank steps")
-        else:
-            out[name] = list(value)
-    return out
+    try:
+        parsed = WorkingGoalPayload.model_validate(dict(arguments))
+    except ValidationError as exc:
+        err_types = {e.get("type") for e in exc.errors()}
+        if "missing" in err_types or "extra_forbidden" in err_types:
+            raise ValueError(
+                "working goal requires objective and reason; only completed_steps and next_steps are optional"
+            ) from exc
+        raise ValueError(exc.errors()[0].get("msg", "invalid working goal")) from exc
+    return parsed.model_dump(exclude_none=True)
 
 
 def _coerce_arguments(arguments: Mapping[str, Any] | None) -> dict[str, Any]:
     raw = dict(arguments or {})
-    if "objective" not in raw and isinstance(raw.get("goal"), str):
-        raw["objective"] = raw.pop("goal")
+    for alias in ("goal", "task", "current_goal"):
+        if "objective" not in raw and isinstance(raw.get(alias), str) and raw[alias].strip():
+            raw["objective"] = raw.pop(alias)
+        else:
+            raw.pop(alias, None)
     if "next_steps" not in raw and isinstance(raw.get("remaining_steps"), list):
         raw["next_steps"] = raw.pop("remaining_steps")
+    else:
+        raw.pop("remaining_steps", None)
     if "reason" not in raw:
-        raw["reason"] = str(raw.pop("notes", None) or "Progress checkpoint")
+        raw["reason"] = str(raw.pop("notes", None) or raw.pop("summary", None) or "Progress checkpoint")
     else:
         raw.pop("notes", None)
+        raw.pop("summary", None)
     return validate_working_goal(raw)
 
 

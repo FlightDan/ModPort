@@ -6,7 +6,6 @@ establish project acceptance, and an unavailable Wiki never blocks an assignment
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from http.client import HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -16,11 +15,12 @@ import subprocess
 import sys
 import time
 import uuid
-from urllib.error import HTTPError
 from urllib.parse import quote, unquote
-from email.message import Message
+
+import httpx
 
 from .evidence import atomic_json, workspace_lock
+from .http_transport import open_bounded_stream
 from .knowledge_library import project_entries
 from .user_paths import data_root
 
@@ -38,64 +38,50 @@ RESEARCH_STAGES = frozenset({
 })
 
 
-_DOWNLOAD_PROGRAM = '''
-import json, sys
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-request = json.loads(sys.stdin.read())
-try:
-    with build_opener(NoRedirect()).open(Request(request['url'],
-        method='HEAD' if request.get('head') else 'GET', headers={
-        'User-Agent': 'ModPort-Wiki', 'Accept': '*/*'}), timeout=request['timeout']) as response:
-        raw = response.read(request['limit'] + 1) if not request.get('head') else b''
-        status = response.status
-    if len(raw) > request['limit']:
-        raise ValueError('Wiki document exceeds the read limit')
-    result = {'body': raw.decode('utf-8'), 'status': status}
-except HTTPError as error:
-    result = {'status': error.code, 'headers': {key: error.headers.get(key) for key in
-        ('Location', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset', 'Retry-After')
-        if error.headers.get(key) is not None}}
-except Exception as error:
-    result = {'error': type(error).__name__ + ': ' + str(error)[:1000]}
-sys.stdout.write(json.dumps(result))
-'''
-
-
 def _request_remote(url, *, timeout=5, limit=MAX_DOCUMENT, head=False):
-    # A socket timeout alone does not stop trickling responses. A single-purpose
-    # Python child gives connection, headers and body one total time bound.
-    allowed = {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
-               'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}
-    environment = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    deadline = time.monotonic() + float(timeout)
+    method = 'HEAD' if head else 'GET'
+    headers = {'User-Agent': 'ModPort-Wiki', 'Accept': '*/*'}
     try:
-        completed = subprocess.run([sys.executable, '-I', '-c', _DOWNLOAD_PROGRAM],
-            input=json.dumps({'url': url, 'timeout': timeout, 'limit': limit, 'head': head}),
-            text=True, encoding='utf-8', capture_output=True, env=environment, timeout=timeout)
-    except subprocess.TimeoutExpired as error:
+        with open_bounded_stream(
+            url,
+            method=method,
+            headers=headers,
+            timeout=timeout,
+            deadline=deadline,
+            max_redirects=0,
+            raise_for_status=False,
+        ) as stream:
+            status = stream.status
+            resp_headers = stream.headers
+            if status in {301, 302, 303, 307, 308} or status >= 400:
+                kept = {
+                    key: resp_headers.get(key)
+                    for key in ('Location', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset', 'Retry-After')
+                    if resp_headers.get(key) is not None
+                }
+                return {'status': status, 'headers': kept}
+            raw = b'' if head else stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError('Wiki document exceeds the read limit')
+            return {'body': raw.decode('utf-8'), 'status': status}
+    except TimeoutError as error:
         raise TimeoutError('Wiki download time limit reached') from error
-    if completed.returncode != 0:
-        raise OSError('Wiki download process failed')
-    value = _loads(completed.stdout)
-    if 'error' in value:
+    except (httpx.HTTPError, OSError, ValueError) as error:
         from .wiki_contributions import _redact
-        raise OSError(_redact(value['error']))
-    return value
+        raise OSError(_redact(f'{type(error).__name__}: {str(error)[:1000]}')) from error
 
 
 def read_remote(url, *, timeout=5, limit=MAX_DOCUMENT):
     value = _request_remote(url, timeout=timeout, limit=limit)
     if value.get('status', 200) != 200:
-        headers = Message()
-        for key, item in value.get('headers', {}).items():
-            headers[key] = item
+        headers = value.get('headers', {})
         detail = 'Wiki HTTP request failed'
         if headers.get('X-RateLimit-Remaining') == '0':
             detail = 'GitHub anonymous API rate limit exhausted; reset at ' + headers.get('X-RateLimit-Reset', 'unknown')
-        raise HTTPError(url, value['status'], detail, headers, None)
+        request = httpx.Request('GET', url)
+        response = httpx.Response(int(value['status']), headers=headers, request=request)
+        raise httpx.HTTPStatusError(detail, request=request, response=response)
     return value['body']
 
 
@@ -255,15 +241,15 @@ def _fetch_library(destination, *, revision=None, reader=read_remote, seconds=12
         if selected is None:
             try:
                 selected = _loads(fetch('https://api.github.com/repos/' + REPOSITORY + '/releases/latest'))['tag_name']
-            except HTTPError as error:
-                if error.code != 404:
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
                     raise
                 selected = 'main'
         selected = _revision(selected)
         metadata = _loads(fetch('https://api.github.com/repos/' + REPOSITORY + '/commits/' + quote(selected, safe='')))
         resolved = _revision(metadata['sha'])
-    except HTTPError as error:
-        if error.code not in {403, 429}:
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code not in {403, 429}:
             raise
         observation = str(error)
         remaining = deadline - time.monotonic()
@@ -277,8 +263,8 @@ def _fetch_library(destination, *, revision=None, reader=read_remote, seconds=12
     prefix = 'https://raw.githubusercontent.com/' + REPOSITORY + '/' + quote(resolved, safe='') + '/'
     try:
         index = _catalogue(_loads(fetch(prefix + 'index.json')))
-    except HTTPError as error:
-        if error.code == 404:
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 404:
             raise ValueError('Wiki research index.json is not published at the selected repository revision') from error
         raise
     atomic_json(destination / 'index.json', index)
@@ -336,7 +322,7 @@ def _library(root, *, revision=None, reader=read_remote, cache_root=None, offlin
     if not offline:
         try:
             return _fetch_library(library, revision=revision, reader=reader, resolver=resolver)
-        except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+        except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as error:
             failure = str(error)
     cache = _contained(cache_root or data_root() / 'wiki-cache')
     try:
@@ -406,7 +392,7 @@ def prepare_references(root, identities, *, revision=None, enabled=True, reader=
                     saved_pages.append(contribution)
                     pages.append({'id': row['id'], 'path': path.relative_to(root).as_posix(),
                                   'source': url, 'repository_path': row['path']})
-                except (OSError, HTTPException, ValueError, TypeError, KeyError) as error:
+                except (OSError, httpx.HTTPError, ValueError, TypeError, KeyError) as error:
                     diagnostics.append({'id': row['id'], 'detail': str(error)})
             atomic_json(selection, {'schema_version': 1, 'kind': kind, **expected, **{
                 key: library.get(key) for key in ('repository', 'revision', 'requested_revision', 'retrieved_at',
@@ -559,78 +545,6 @@ def identities_for(command):
         identities['java'] = {'source': {'java': str(source('java'))},
                               'target': {'java': str(target('java', 'java_version'))}}
     return identities, request
-
-
-def prepare_for_command(command):
-    if command.stage_id not in RESEARCH_STAGES:
-        return {}
-    from .execution_budget import remaining_timeout
-    # Resolve execution authority outside the optional-data fallback so mismatched
-    # SDK identities remain visible. The host's existing deadline bounds downloads.
-    try:
-        deadline = time.monotonic() + remaining_timeout(command, 22)
-    except TimeoutError:
-        return {}
-    def bounded_reader(url, *, timeout, limit):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError('Wiki retrieval has used its remaining workload time')
-        return read_remote(url, timeout=min(timeout, remaining), limit=limit)
-    def bounded_resolver(*, revision, timeout):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError('Wiki revision discovery has used its remaining workload time')
-        return public_revision(revision=revision, timeout=min(timeout, remaining))
-    try:
-        identities, request = identities_for(command)
-        return prepare_references(Path(command.run_dir), identities,
-            enabled=request.get('wiki_enabled', True), revision=request.get('wiki_revision'),
-            reader=bounded_reader, resolver=bounded_resolver,
-            offline=os.environ.get('MODPORT_DENY_NETWORK_TOOLS') == '1')
-    except (OSError, HTTPException, ValueError, KeyError, TypeError):
-        # Optional research preparation cannot settle or prevent business work.
-        return {}
-
-
-_WIKI_GRAPH_READ_STAGES = RESEARCH_STAGES | frozenset({
-    'coder', 'implementation', 'target_revise', 'code_review',
-    'test_design', 'test_review', 'gap_review', 'supervisor',
-})
-
-
-def prompt_context(command, root):
-    if command.stage_id not in _WIKI_GRAPH_READ_STAGES:
-        return ''
-    try:
-        refs = references(root)
-    except (OSError, ValueError, KeyError, TypeError):
-        refs = {}
-    can_contribute = command.stage_id in {'gap_research', 'platform_diff', 'java_diff'}
-    if not refs and not can_contribute:
-        return ''
-    parts = []
-    if refs:
-        wiki_entries = 0
-        try:
-            from .graph_rag import sync_run_graph
-            wiki_entries = int(sync_run_graph(Path(root), command).get('wiki_entries', 0))
-        except Exception:
-            wiki_entries = 0
-        if wiki_entries > 0 or command.stage_id in RESEARCH_STAGES:
-            parts.append(
-                f"\nOptional Wiki GraphRAG ({wiki_entries} exact-version entries indexed in "
-                "context-graph.sqlite3; query on demand via modport_sandbox_query_context_graph "
-                "with domain='wiki' or symbol query; verify disputed claims against primary source; "
-                "never upload to GitHub)."
-            )
-    if can_contribute:
-        parts.append(
-            '\nOptional portable findings may be written to ' + finding_path(command)
-            + ' as {"platform":[...],"java":[...]} (keys: id, category, summary, applicability, '
-            'migration, compat, verification, evidence[{source,locator,supports}], optional '
-            'triples[{subject,predicate,object}]; no project/Run state or secrets).'
-        )
-    return ''.join(parts)
 
 
 def finding_path(command):

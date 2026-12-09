@@ -102,36 +102,6 @@ def seal_ref(root: Path, ref: Mapping[str, Any], *, execution_id: str) -> dict:
     }
 
 
-def candidate_fingerprint(worktree: Path, *, host_generation: Any = None) -> str:
-    """Return a cheap diagnostic version identity without scanning the tree.
-
-    Git worktrees use their current ``HEAD``.  A non-Git workspace has no
-    repository revision, so its contained absolute path is the stable identity
-    available to callers; hosts that have a task generation can supply it
-    explicitly.  The value is diagnostic metadata only and must not be used as
-    a content or workspace consistency gate.
-    """
-    if host_generation is not None:
-        if isinstance(host_generation, bool) or not isinstance(host_generation, (str, int)):
-            raise ValueError("host generation must be a string or integer")
-        generation = str(host_generation).strip()
-        if not generation:
-            raise ValueError("host generation must be non-empty")
-        return generation
-    if (worktree / ".git").exists():
-        from .telemetry import probe_process
-        result = probe_process(["git", "rev-parse", "HEAD"], cwd=worktree,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=15)
-        if result.returncode:
-            raise ValueError("cannot read candidate Git identity")
-        head = result.stdout.strip()
-        if not head:
-            raise ValueError("candidate Git identity is empty")
-        return head
-    return str(worktree.resolve())
-
-
 class WorkspaceLockTimeout(TimeoutError):
     """A worker exhausted its bounded wait for an occupied workspace."""
 

@@ -26,7 +26,6 @@ from modport.agent_runtime import AgentRuntimeContext, bind_agent_runtime_contex
 from modport.execution_budget import current_sdk_context
 from modport.opencode_shell_mcp import (
     _run,
-    _seed_wrapper_for_project_command,
     build_sandbox_session,
     prepare_sandbox_tool,
 )
@@ -96,8 +95,6 @@ print(json.dumps({'values': values, 'readonly': readonly,
                 def tool_process_boundary():
                     if current_sdk_context() is not None:
                         raise AssertionError('MCP boundary inherited SDK context')
-                    if _seed_wrapper_for_project_command(session, './gradlew help', 1) is not None:
-                        raise AssertionError('shared MCP execution seeded a private phase cache')
                     return _run(session, 'python3 -c ' + shlex.quote(script), 15)
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     tool_result = executor.submit(tool_process_boundary).result(timeout=20)
@@ -149,77 +146,23 @@ import zipfile
 
 from unittest.mock import patch
 
-from modport.environment_wrapper_cache import _gradle_url_hash
-
 from modport.opencode_shell_mcp import (
     _bounded_command, _direct_gradle_wrapper, _dispatch, _read_run_artifact,
-    _run, _seed_wrapper_for_project_command, _validate_scope,
+    _run, _validate_scope,
     prepare_sandbox_tool,
 )
 
 class BoundedCommandTests(unittest.TestCase):
-    def test_direct_wrapper_command_uses_verified_host_cache_and_private_home(self):
-        url = 'https://services.gradle.org/distributions/gradle-8.1.1-bin.zip'
-        archive_output = BytesIO()
-        with zipfile.ZipFile(archive_output, 'w') as archive:
-            archive.writestr('gradle-8.1.1/bin/gradle', b'fixture launcher')
-        archive = archive_output.getvalue()
-        digest = sha256(archive).hexdigest()
-
-        class Response:
-            status = 200
-
-            def __init__(self):
-                self.offset = 0
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
-            def geturl(self):
-                return url
-
-            def read(self, limit=-1):
-                if limit < 0:
-                    limit = len(archive) - self.offset
-                result = archive[self.offset:self.offset + limit]
-                self.offset += len(result)
-                return result
-
+    def test_direct_wrapper_command_detection_and_sandbox_private_home(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'run'
             workspace = root / 'worktree'
-            properties = workspace / 'gradle/wrapper/gradle-wrapper.properties'
-            properties.parent.mkdir(parents=True)
-            properties.write_text('distributionUrl=https\\://services.gradle.org/distributions/gradle-8.1.1-bin.zip\n'
-                                  f'distributionSha256Sum={digest}\n', encoding='utf-8')
-            (root / 'run.json').write_text(json.dumps({
-                'format_version': 2, 'run_id': 'run', 'run_dir': str(root),
-                'definition': {'workflow_version': 26},
-                'request': {'dependency_cache': str(Path(temporary) / 'dependency-cache')},
-            }))
+            workspace.mkdir(parents=True)
             session = {'root': str(root), 'workspace': str(workspace),
                        'command_id': 'run:coder:1', 'deadline_epoch': time.time() + 20}
-            with patch('modport.environment_wrapper_cache._open_https_response',
-                       return_value=Response()) as opened:
-                result = _seed_wrapper_for_project_command(session, './gradlew help', 10)
-            self.assertEqual('stored', result['state'])
-            opened.assert_called_once()
-            zip_path = (root / 'toolchains/gradle-cache/wrapper/dists/gradle-8.1.1-bin'
-                        / _gradle_url_hash(url) / 'gradle-8.1.1-bin.zip')
-            self.assertEqual(digest, sha256(zip_path.read_bytes()).hexdigest())
-            with patch('modport.environment_wrapper_cache._open_https_response',
-                       side_effect=AssertionError('hot cache must not download')):
-                hot = _seed_wrapper_for_project_command(session, 'bash ./gradlew help', 10)
-            self.assertEqual('hit', hot['state'])
-            self.assertTrue(zip_path.is_file())
-
-
             from modport.handlers import _sandboxed_build_command
             with patch('modport.handlers.shutil.which', return_value='/usr/bin/bwrap'), \
-                    patch('modport.dependency_build.dependency_mounts',
+                    patch('modport.dependency_cache.dependency_mounts',
                           side_effect=lambda _root, args: ([], args)):
                 sandbox = _sandboxed_build_command(
                     root, workspace, ['/bin/sh', '-lc', './gradlew help'])
@@ -227,32 +170,14 @@ class BoundedCommandTests(unittest.TestCase):
             cache_mount = sandbox.index(str(root / 'toolchains/gradle-cache'))
             self.assertEqual(['--bind', str(root / 'toolchains/gradle-cache'), '/gradle-cache'],
                              sandbox[cache_mount - 1:cache_mount + 2])
-            self.assertNotIn(str(Path(temporary) / 'environment-cache'), sandbox)
-            with patch('modport.environment_wrapper_cache._open_https_response',
-                       side_effect=AssertionError('MCP hot command must not download')), \
-                    patch('modport.handlers._sandboxed_build_command', return_value=['/bin/true']), \
-                    patch('modport.opencode_shell_mcp._bounded_command', return_value={
-                        'exit_code': 0, 'stdout': '', 'stderr': '', 'timed_out': False,
-                    }):
-                executed = _run(session, './gradlew help', 10)
-            self.assertEqual('hit', executed['wrapper_distribution_cache']['state'])
-            self.assertTrue((root / executed['artifact_path']).is_file())
-
             for text in ('echo gradlew', 'grep gradlew file', 'gradlew help',
                          './gradlew help; echo done', 'sh -lc "./gradlew help"'):
                 with self.subTest(text=text):
                     self.assertFalse(_direct_gradle_wrapper(text))
-                    self.assertIsNone(_seed_wrapper_for_project_command(session, text, 10))
             self.assertTrue(_direct_gradle_wrapper('./gradlew help'))
             self.assertTrue(_direct_gradle_wrapper('sh gradlew help'))
 
-            header = json.loads((root / 'run.json').read_text())
-            header['run_id'] = 'another-run'
-            (root / 'run.json').write_text(json.dumps(header))
-            with self.assertRaisesRegex(ValueError, 'identity'):
-                _seed_wrapper_for_project_command(session, './gradlew help', 10)
-
-    def test_wrapper_seed_and_build_setup_share_tool_deadline(self):
+    def test_build_setup_shares_tool_deadline(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'run'
             workspace = root / 'worktree'
@@ -260,22 +185,15 @@ class BoundedCommandTests(unittest.TestCase):
             session = {'root': str(root), 'workspace': str(workspace),
                        'command_id': 'run:coder:1', 'deadline_epoch': time.time() + 10}
 
-            def slow_seed(*_args):
-                time.sleep(0.06)
-                return {'state': 'hit'}
-
             def slow_setup(*_args, **_kwargs):
-                time.sleep(0.06)
+                time.sleep(0.08)
                 return ['/bin/true']
 
-            with patch('modport.opencode_shell_mcp._seed_wrapper_for_project_command',
-                       side_effect=slow_seed), \
-                    patch('modport.handlers._sandboxed_build_command', side_effect=slow_setup), \
+            with patch('modport.handlers._sandboxed_build_command', side_effect=slow_setup), \
                     patch('modport.opencode_shell_mcp._bounded_command', return_value={
                         'exit_code': 0, 'stdout': '', 'stderr': '', 'timed_out': False,
                     }) as executed:
-                result = _run(session, './gradlew help', 3)
-            self.assertEqual('hit', result['wrapper_distribution_cache']['state'])
+                _run(session, './gradlew help', 3)
             self.assertLess(executed.call_args.args[2], 2.95)
             self.assertGreater(executed.call_args.args[2], 0)
 
@@ -548,9 +466,9 @@ import unittest
 from unittest.mock import patch
 
 from modport.local_workspace_sandbox import (
-    _exclusive_output, _synthetic_build_git, convert_workspace_paths, create_windows_stage, linux_workspace_masks,
+    _exclusive_output, _synthetic_build_git, convert_workspace_paths, create_windows_stage,
     prepare_external_build, sensitive_name,
-    sync_windows_stage, workspace_inventory, workspace_sensitive_permissions,
+    sync_windows_stage, workspace_inventory,
 )
 
 from modport.windows_build import build_command
@@ -599,26 +517,8 @@ class LocalWorkspaceSandboxTests(unittest.TestCase):
         self.assertIn(Path('.modport/functional-contract.json'), visible)
         self.assertIn(Path('.env.example'), visible)
         self.assertFalse(any(value.endswith(('.git', '.AWS')) for value in visited))
-
-    def test_linux_masks_sensitive_files_and_directories_readonly(self):
-        self.fixture()
-        with patch('modport.local_workspace_sandbox._workspace_spec', return_value={
-                'mode': 'direct', 'path': str(self.source), 'original_path': str(self.source)}):
-            args = linux_workspace_masks(self.run, self.source)
-        triples = [args[index:index + 3] for index in range(0, len(args), 3)]
-        self.assertEqual({item[2] for item in triples},
-                         {'/workspace/.git', '/workspace/.env', '/workspace/nested/.AWS'})
-        self.assertTrue(all(item[0] == '--ro-bind' for item in triples))
-        for _, source, target in triples:
-            source = Path(source)
-            if target == '/workspace/.env':
-                self.assertEqual(source.read_bytes(), b'')
-            else:
-                self.assertEqual(list(source.iterdir()), [])
-
-    def test_legacy_workspace_does_not_acquire_local_masks(self):
-        with patch('modport.local_workspace_sandbox._workspace_spec', return_value=None):
-            self.assertEqual(linux_workspace_masks(self.run, self.source), [])
+        self.assertTrue(sensitive_name('Credentials.JSON'))
+        self.assertFalse(sensitive_name('.modport'))
 
     def test_visible_links_special_files_and_inventory_limits_fail_closed(self):
         if os.name != 'nt':
@@ -638,15 +538,6 @@ class LocalWorkspaceSandboxTests(unittest.TestCase):
         with patch('modport.local_workspace_sandbox.MAX_ENTRIES', 0):
             with self.assertRaisesRegex(ValueError, 'bounded'):
                 workspace_inventory(self.source)
-
-    def test_opencode_rules_deny_actual_mixed_case_secrets_and_keep_examples(self):
-        self.fixture()
-        rules = workspace_sensitive_permissions(self.source)
-        self.assertEqual(rules['read']['nested/.AWS/**'], 'deny')
-        self.assertEqual(rules['edit'][str(self.source / '.git')], 'deny')
-        self.assertEqual(rules['read']['**/.env.example'], 'allow')
-        self.assertTrue(sensitive_name('Credentials.JSON'))
-        self.assertFalse(sensitive_name('.modport'))
 
     def test_native_launcher_uses_trusted_staging_instead_of_original_project_grant(self):
         self.fixture()
@@ -670,18 +561,16 @@ class LocalWorkspaceSandboxTests(unittest.TestCase):
             self.assertFalse((stage / '.env').exists())
             return ['bwrap', '--bind', str(stage), '/workspace', '--', *args]
         spec = {'mode': 'direct', 'path': str(self.source), 'original_path': str(self.source)}
-        diagnostics = {}
         with patch('modport.local_workspace_sandbox._workspace_spec', return_value=spec), \
                 patch('modport.local_workspace_sandbox._build_staged_command', side_effect=build):
             command = prepare_external_build(self.run, self.source,
                 ['cat', str(self.source / 'source.java')], timeout_seconds=30,
-                environment={'INPUT': str(self.source / 'source.java')}, wrapper_cache_info=diagnostics,
+                environment={'INPUT': str(self.source / 'source.java')},
                 _native_windows=False)
         request = json.loads(Path(command[-1]).read_text())
         self.assertTrue(observed['stage'].is_relative_to(self.run))
         self.assertEqual(observed['args'], ['cat', '/workspace/source.java'])
         self.assertEqual(observed['options']['environment']['INPUT'], '/workspace/source.java')
-        self.assertIs(observed['options']['wrapper_cache_info'], diagnostics)
         self.assertNotIn(str(self.source), request['argv'])
         # A credential appearing later in the original never enters staging.
         (self.source / 'nested' / '.env.local').write_text('late secret')
@@ -862,14 +751,11 @@ class LocalWorkspaceSandboxTests(unittest.TestCase):
         self.assertTrue(calls[0][3] & 0x00200000)  # Open reparse object itself.
 
     def test_staging_keeps_declared_mixed_directory_script_and_never_reads_old_runtime(self):
-        import json
         from modport.local_workspace_sandbox import _read_file
         self.fixture()
-        script = '.modport/target-sessions/native-reports.gradle'
-        (self.source / '.modport/functional-contract.json').write_text(json.dumps({
-            'test_evidence': {'TARGET-1': {'test_source_files': [script]}}}))
+        script = '.modport/custom-script.gradle'
         target = self.source / script
-        target.parent.mkdir()
+        target.parent.mkdir(exist_ok=True)
         target.write_text('tasks.register("nativeReports") {}\n')
         old = self.source / '.modport/target-sessions/old/world/region/r.0.0.mca'
         old.parent.mkdir(parents=True)
@@ -931,8 +817,6 @@ import unittest
 
 from unittest.mock import patch
 
-from modport.cleanup import _project_cleanup_workspace
-
 from modport.opencode_shell_mcp import _run
 
 from modport.handlers import _sandboxed_build_command
@@ -965,7 +849,6 @@ class SharedGitSandboxTests(unittest.TestCase):
         self.workspace.parent.mkdir(parents=True)
         self.git(self.root, 'clone', '--shared', '--no-checkout', str(self.root / 'repository.git'), str(self.workspace))
         self.git(self.workspace, 'checkout', '--detach', self.original_head)
-        _project_cleanup_workspace(self.root, self.workspace)
         self.objects = self.root / 'repository.git/objects'
         self.alternates = self.workspace / '.git/objects/info/alternates'
 

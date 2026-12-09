@@ -464,104 +464,10 @@ def _matches(relative: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns)
 
 
-def _mask_java_non_code(source: str) -> str:
-    """Mask comments, strings, chars, and text blocks without changing offsets."""
-
-    masked = list(source)
-    index = 0
-    state = "code"
-    while index < len(source):
-        char = source[index]
-        following = source[index:index + 3]
-        pair = source[index:index + 2]
-        if state == "code":
-            if pair == "//":
-                masked[index:index + 2] = "  "
-                index += 2
-                state = "line"
-                continue
-            if pair == "/*":
-                masked[index:index + 2] = "  "
-                index += 2
-                state = "block"
-                continue
-            if following == '\"\"\"':
-                masked[index:index + 3] = "   "
-                index += 3
-                state = "text"
-                continue
-            if char == '"':
-                masked[index] = " "
-                index += 1
-                state = "string"
-                continue
-            if char == "'":
-                masked[index] = " "
-                index += 1
-                state = "char"
-                continue
-            index += 1
-            continue
-        if state == "line":
-            if char in "\r\n":
-                state = "code"
-            else:
-                masked[index] = " "
-            index += 1
-            continue
-        if state == "block":
-            if pair == "*/":
-                masked[index:index + 2] = "  "
-                index += 2
-                state = "code"
-            else:
-                if char not in "\r\n":
-                    masked[index] = " "
-                index += 1
-            continue
-        if state == "text":
-            if following == '\"\"\"':
-                masked[index:index + 3] = "   "
-                index += 3
-                state = "code"
-            elif char == "\\" and index + 1 < len(source):
-                masked[index] = " "
-                if source[index + 1] not in "\r\n":
-                    masked[index + 1] = " "
-                index += 2
-            else:
-                if char not in "\r\n":
-                    masked[index] = " "
-                index += 1
-            continue
-        quote = '"' if state == "string" else "'"
-        if char == "\\" and index + 1 < len(source):
-            masked[index] = " "
-            if source[index + 1] not in "\r\n":
-                masked[index + 1] = " "
-            index += 2
-        else:
-            if char not in "\r\n":
-                masked[index] = " "
-            index += 1
-            if char == quote:
-                state = "code"
-    return "".join(masked)
-
-
 def _java_import_spans(source: str) -> list[tuple[str, int, int]]:
-    import re
+    from .jvm_ast import java_import_spans
 
-    masked = _mask_java_non_code(source)
-    pattern = re.compile(
-        r"(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?"
-        r"(?P<name>[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+)"
-        r"[ \t]*;"
-    )
-    return [
-        (match.group("name"), match.start("name"), match.end("name"))
-        for match in pattern.finditer(masked)
-    ]
+    return java_import_spans(source)
 
 
 def _unified_patch(path: str, before: str, after: str) -> str:

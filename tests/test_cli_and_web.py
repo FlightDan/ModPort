@@ -301,10 +301,10 @@ class ManagedCliTests(unittest.TestCase):
         run = SimpleNamespace(run_id='r', run_dir=Path('/missing-test-run'),
             status='running', snapshot={'application_state': {}})
         with patch('modport.cli.MigrationOperations') as factory, \
-                patch('modport.run_monitor.driver_snapshot_from_observation', return_value={
+                patch('modport.lifecycle.driver_snapshot_from_observation', return_value={
                     'pid': 123, 'birth': 'old', 'status': 'running',
                     'timestamp': time.time()}), \
-                patch('modport.run_monitor.process_alive', return_value=False), \
+                patch('modport.platform_runtime.process_alive', return_value=False), \
                 patch('builtins.print') as printed:
             factory.return_value.status.return_value = run
             self.assertEqual(0, main(['status', '--run-dir', str(run.run_dir), '--run-id', 'r']))
@@ -317,11 +317,11 @@ class ManagedCliTests(unittest.TestCase):
         run = SimpleNamespace(run_id='r', run_dir=Path('/missing-test-run'),
             status='running', snapshot={'application_state': {}})
         with patch('modport.cli.MigrationOperations') as factory, \
-                patch('modport.run_monitor.driver_snapshot_from_observation', return_value={
+                patch('modport.lifecycle.driver_snapshot_from_observation', return_value={
                     'pid': 123, 'birth': 'boot:1', 'pid_namespace': 'pid:[driver]',
                     'status': 'running', 'timestamp': time.time()}), \
-                patch('modport.run_monitor.pid_namespace', return_value='pid:[observer]'), \
-                patch('modport.run_monitor.process_alive', return_value=True) as alive, \
+                patch('modport.platform_runtime.pid_namespace', return_value='pid:[observer]'), \
+                patch('modport.platform_runtime.process_alive', return_value=True) as alive, \
                 patch('builtins.print') as printed:
             factory.return_value.status.return_value = run
             self.assertEqual(0, main(['status', '--run-dir', str(run.run_dir), '--run-id', 'r']))
@@ -335,9 +335,9 @@ class ManagedCliTests(unittest.TestCase):
         run = SimpleNamespace(run_id='r', run_dir=Path('/missing-test-run'),
             status='running', snapshot={'application_state': {}})
         with patch('modport.cli.MigrationOperations') as factory, \
-                patch('modport.run_monitor.driver_snapshot_from_observation', return_value={
+                patch('modport.lifecycle.driver_snapshot_from_observation', return_value={
                     'pid': 123, 'birth': 'old', 'status': 'running', 'timestamp': 1}), \
-                patch('modport.run_monitor.process_alive', return_value=False), \
+                patch('modport.platform_runtime.process_alive', return_value=False), \
                 patch('builtins.print') as printed:
             factory.return_value.status.return_value = run
             self.assertEqual(0, main(['status', '--run-dir', str(run.run_dir), '--run-id', 'r']))
@@ -543,69 +543,18 @@ from modport.sdk_compat import SDK_VERSION, sdk_state_db_path
 
 from modport.sdk_workflows import open_modport_workflow_engine
 
-from modport.web_data import ProgressStore, _GENERIC_RESULTS, _LIST_SNAPSHOT_MAX_BYTES, _MAX_SNAPSHOT_BYTES, _safe, _step
+from modport.web_data import ProgressStore, _MAX_SNAPSHOT_BYTES, _safe, _step
 
 from modport import MigrationOperations, MigrationRequest
+from tests.support.stage_fakes import registry
 
-try:
-    from tests.support.stage_fakes import registry
-except ImportError:
-    from tests.support.stage_fakes import registry
-
-class DetailCompatibilityStore(ProgressStore):
-    """Exercise the retained full-detail reader used by on-demand step views."""
-
-    def list_runs(self):
-        with self._lock:
-            rows = []
-            for identifier, path in self._discover().items():
-                try:
-                    large = self._database_footprint(path) > _LIST_SNAPSHOT_MAX_BYTES
-                except Exception:
-                    large = False
-                row = self._list_preview(identifier, path) if large else self._get(identifier, path)
-                rows.append(self._with_driver_health(row, path))
-            return sorted(rows, key=lambda row: (row['state'] in {'running', 'waiting'}, row['created_at']), reverse=True)
-
-    def get_run(self, identifier):
-        with self._lock:
-            path = self._discover().get(identifier)
-            if path is None:
-                raise KeyError(identifier)
-            if self._database_footprint(path) > _LIST_SNAPSHOT_MAX_BYTES:
-                return self._with_driver_health(self._large_detail(identifier, path), path)
-            return self._with_driver_health(self._get(identifier, path), path)
-
-    def get_step(self, identifier, step_id):
-        from modport.telemetry import NO_FINAL_AGENT_MESSAGE
-        run = self.get_run(identifier)
-        for group in run['groups']:
-            for step in group['steps']:
-                if step['id'] != step_id:
-                    continue
-                if step['result'] in _GENERIC_RESULTS:
-                    path = self._discover().get(identifier)
-                    for ref in self._summary_refs.get(identifier, {}).get(step_id, []):
-                        try:
-                            summary = self._summary(path, ref)
-                        except (OSError, ValueError, UnicodeError):
-                            step['summary_error'] = '已有摘要不可用（引用无效、校验失败或文件过大）'
-                            continue
-                        if summary and summary.strip() != NO_FINAL_AGENT_MESSAGE:
-                            step['result'] = summary
-                            step.pop('summary_error', None)
-                            break
-                    if step['result'] == NO_FINAL_AGENT_MESSAGE:
-                        step['result'] = '暂无结果'
-                return step
-        raise KeyError(step_id)
 
 class WebDataTests(unittest.TestCase):
     def test_health_refresh_does_not_depend_on_sdk_database_changes(self):
         row = {'state': 'running', 'active_steps': ['迁移执行']}
         health = {'pid': 123, 'birth': 'identity', 'status': 'running', 'timestamp': 100}
-        with patch('modport.run_monitor.driver_snapshot_from_observation', return_value=health), \
-                patch('modport.run_monitor.process_alive', return_value=False):
+        with patch('modport.web_data.driver_snapshot_from_observation', return_value=health), \
+                patch('modport.web_data.process_alive', return_value=False):
             observed = ProgressStore._with_driver_health(row, Path('/unused'))
             with patch('modport.web_data.time.time', return_value=105):
                 recent = ProgressStore._with_driver_health(row, Path('/unused'))
@@ -622,9 +571,9 @@ class WebDataTests(unittest.TestCase):
         row = {'state': 'running', 'active_steps': ['迁移执行']}
         health = {'pid': 123, 'birth': 'identity', 'pid_namespace': 'pid:[driver]',
                   'status': 'running', 'timestamp': 100}
-        with patch('modport.run_monitor.driver_snapshot_from_observation', return_value=health), \
-                patch('modport.run_monitor.pid_namespace', return_value='pid:[observer]'), \
-                patch('modport.run_monitor.process_alive', return_value=True) as alive, \
+        with patch('modport.web_data.driver_snapshot_from_observation', return_value=health), \
+                patch('modport.platform_runtime.pid_namespace', return_value='pid:[observer]'), \
+                patch('modport.web_data.process_alive', return_value=True) as alive, \
                 patch('modport.web_data.time.time', return_value=105):
             observed = ProgressStore._with_driver_health(row, Path('/unused'))
         alive.assert_not_called()
@@ -635,8 +584,8 @@ class WebDataTests(unittest.TestCase):
         row = {'state': 'running', 'active_steps': ['迁移执行']}
         health = {'pid': 123, 'birth': 'identity', 'pid_namespace': 'pid:[driver]',
                   'status': 'running', 'timestamp': 100}
-        with patch('modport.run_monitor.driver_snapshot_from_observation', return_value=health), \
-                patch('modport.run_monitor.pid_namespace', return_value='pid:[observer]'), \
+        with patch('modport.web_data.driver_snapshot_from_observation', return_value=health), \
+                patch('modport.platform_runtime.pid_namespace', return_value='pid:[observer]'), \
                 patch('modport.web_data.time.time', return_value=140):
             observed = ProgressStore._with_driver_health(row, Path('/unused'))
         self.assertEqual('interrupted', observed['state'])
@@ -658,7 +607,7 @@ class WebDataTests(unittest.TestCase):
         self.engine = open_modport_workflow_engine(self.run, enable_dbos=False)
         self.addCleanup(self.engine.close)
         self.engine.store.create_or_get_run('example', 'modport_migration_workflow', self.header)
-        self.store = DetailCompatibilityStore(self.root)
+        self.store = ProgressStore(self.root)
 
     def get_snapshot(self):
         return read_run_snapshot_readonly(self.run, 'example')
@@ -683,6 +632,9 @@ class WebDataTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(database.read_bytes()).hexdigest(), before)
         self.assertEqual(result['groups'][0]['steps'][0]['result'], '暂无结果')
         self.assertEqual(self.store.get_step(result['id'], result['groups'][0]['steps'][0]['id'])['label'], '获取源码')
+        live = self.store.get_live_agents(result['id'])
+        self.assertEqual('example', live['run_id'])
+        self.assertEqual([], live['active_agents'])
 
     def test_singleflight_cache_and_defensive_copies(self):
         with patch.object(self.store, '_read', wraps=self.store._read) as read:
@@ -691,45 +643,6 @@ class WebDataTests(unittest.TestCase):
             self.assertEqual(read.call_count, 1)
             results[0][0]['groups'].clear()
             self.assertTrue(self.store.list_runs()[0]['groups'])
-
-    def test_large_database_list_uses_bounded_header_preview(self):
-        identifier = hashlib.sha256(b'one').hexdigest()
-        with patch.object(self.store, '_database_footprint', return_value=64 * 1024 * 1024 + 1), \
-                patch('modport.web_data.read_run_snapshot_readonly') as backup:
-            row = self.store.list_runs()[0]
-        self.assertEqual(row['id'], identifier)
-        self.assertEqual(row['run_id'], 'example')
-        self.assertTrue(row['stale'])
-        self.assertEqual(row['groups'], [])
-        self.assertIn('数据库较大', row['error'])
-        backup.assert_not_called()
-        # The preview is deliberately not cached: opening the selected Run
-        # still follows the normal authenticated SDK snapshot path.
-        with patch.object(self.store, '_read', wraps=self.store._read) as read:
-            full = self.store.get_run(identifier)
-        self.assertFalse(full['stale'], full['error'])
-        self.assertTrue(full['groups'])
-        read.assert_called_once()
-
-    def test_large_detail_returns_while_snapshot_loads(self):
-        identifier = hashlib.sha256(b'one').hexdigest()
-        started = threading.Event()
-        release = threading.Event()
-
-        def delayed_read(*args):
-            started.set()
-            release.wait(2)
-            return {'id': identifier, 'state': 'running', 'stale': False, 'groups': []}
-
-        try:
-            with patch.object(self.store, '_database_footprint', return_value=64 * 1024 * 1024 + 1), \
-                    patch.object(self.store, '_read', side_effect=delayed_read):
-                row = self.store.get_run(identifier)
-                self.assertTrue(row['detail_pending'])
-                self.assertIn('正在读取', row['error'])
-                self.assertTrue(started.wait(1))
-        finally:
-            release.set()
 
     def test_real_fork_join_dependencies_match_projected_ids(self):
         graph = {'implementation': [], 'coder.a': ['implementation'],
@@ -817,50 +730,11 @@ class WebDataTests(unittest.TestCase):
             refreshed = self.store.list_runs()[0]
         self.assertEqual(refreshed, original)
 
-    def test_large_read_does_not_label_changed_source_as_fresh(self):
-        identifier = hashlib.sha256(b'one').hexdigest()
-        fingerprint = self.store._fingerprint(self.run)
-        self.store._large_loads[identifier] = (fingerprint, 'running', None)
-
-        def changing_read(*args):
-            self.header['started_at'] = 101
-            self.write_header()
-            return {'id': identifier, 'state': 'running', 'stale': False, 'groups': []}
-
-        with patch.object(self.store, '_read', side_effect=changing_read):
-            self.store._load_large(identifier, self.run, fingerprint)
-        self.assertNotIn(identifier, self.store._cache)
-        self.assertEqual(self.store._large_loads[identifier][1], 'error')
-
     def test_snapshot_budget_error_is_visible_without_persistent_cache(self):
-        with patch.object(self.store, '_database_footprint', side_effect=[1024, _MAX_SNAPSHOT_BYTES + 1]):
+        with patch.object(self.store, '_database_footprint', return_value=_MAX_SNAPSHOT_BYTES + 1):
             row = self.store.list_runs()[0]
         self.assertTrue(row['stale'])
         self.assertIn('资源限制', row['error'])
-        self.assertFalse((self.root / '.modport-web-cache').exists())
-
-    def test_large_detail_retries_transient_failure_after_backoff(self):
-        identifier = hashlib.sha256(b'one').hexdigest()
-        fingerprint = self.store._fingerprint(self.run)
-        self.store._large_loads[identifier] = (fingerprint, 'running', None)
-        with patch.object(self.store, '_read', side_effect=OSError('busy')):
-            self.store._load_large(identifier, self.run, fingerprint)
-        retry_at = self.store._large_retry_at[identifier]
-        with patch('modport.web_data.time.monotonic', return_value=retry_at - 1), \
-                patch('modport.web_data.threading.Thread') as worker:
-            row = self.store._large_detail(identifier, self.run)
-        self.assertFalse(row['detail_pending'])
-        worker.assert_not_called()
-        with patch('modport.web_data.time.monotonic', return_value=retry_at + 1), \
-                patch('modport.web_data.threading.Thread') as worker:
-            row = self.store._large_detail(identifier, self.run)
-        self.assertTrue(row['detail_pending'])
-        worker.return_value.start.assert_called_once()
-
-    def test_detail_backups_are_temporary_even_above_list_threshold(self):
-        with patch.object(self.store, '_database_footprint', return_value=65 * 1024 * 1024):
-            with self.store._snapshot('example', self.run) as snapshot_root:
-                self.assertTrue(sdk_state_db_path(snapshot_root).is_file())
         self.assertFalse((self.root / '.modport-web-cache').exists())
 
     def test_terminal_cache_invalidates_on_database_change(self):
@@ -1166,25 +1040,11 @@ class BoundedWebStatusTests(unittest.TestCase):
             run_dir=self.root / 'run', run_id='bounded-web-status')
         self.store = ProgressStore(self.root)
 
-    def test_missing_monitor_keeps_run_visible_with_unknown_wait(self):
+    def test_direct_readonly_projection_keeps_run_visible_and_evidence_fresh(self):
         row = self.store.list_runs()[0]
         self.assertEqual(row['run_id'], self.run.run_id)
-        self.assertEqual(row['state'], 'unknown')
-        self.assertEqual(row['current_wait']['status'], 'unknown')
-        self.assertNotIn('无法读取运行摘要（AttributeError）', row['error'] or '')
-
-    def test_selected_evidence_reads_bounded_sdk_summary(self):
-        monitor = self.run.run_dir / 'artifacts' / 'monitor' / 'monitor-status.json'
-        monitor.parent.mkdir(parents=True)
-        monitor.write_text(json.dumps({
-            'run_id': self.run.run_id, 'revision': 0, 'run_state': 'running',
-            'observed_at': time.time(), 'complete': True,
-            'snapshot_consistency': 'consistent',
-            'counts': {'task_count': 0, 'open_waits': 0},
-            'active_samples': [], 'execution_progress': [],
-        }))
-        row = self.store.list_runs()[0]
-        self.assertEqual(row['current_wait']['status'], 'unknown')
+        self.assertEqual(row['state'], 'running')
+        self.assertEqual(row['current_wait']['status'], 'none')
         evidence = self.store.get_evidence(row['id'])
         self.assertEqual(evidence['run_id'], self.run.run_id)
         self.assertEqual(evidence['revision'], 1)
@@ -1211,8 +1071,8 @@ class BoundedWebStatusTests(unittest.TestCase):
             }))
             health = {'pid': 123, 'birth': 'identity', 'status': 'running', 'timestamp': 100}
             row = {'state': 'running', 'active_steps': ['运行中']}
-            with patch('modport.run_monitor.driver_snapshot_from_observation', return_value=health), \
-                    patch('modport.run_monitor.process_alive', return_value=False):
+            with patch('modport.web_data.driver_snapshot_from_observation', return_value=health), \
+                    patch('modport.web_data.process_alive', return_value=False):
                 obs_sup = ProgressStore._with_driver_health(row, sup_dir)
                 obs_stop = ProgressStore._with_driver_health(row, stop_dir)
                 obs_live = ProgressStore._with_driver_health(row, live_dir)

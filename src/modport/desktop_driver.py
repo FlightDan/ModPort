@@ -1,8 +1,7 @@
-"""Persistent host supervision of an exact registered desktop migration Run."""
+"""Unified persistent host supervision and lightweight watchdog for a registered desktop migration Run."""
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Mapping
 import csv
 import json
@@ -11,12 +10,16 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from typing import Any
 from xml.etree import ElementTree as ET
 
+import click
+
+from . import platform_runtime
 from .desktop_state import (
     TERMINAL,
     DesktopState,
@@ -25,18 +28,23 @@ from .desktop_state import (
     note_desktop_error,
     publish_snapshot_safely,
     read_json,
+    read_sdk_token_budget_readonly,
 )
 from .evidence import atomic_json
-from .lifecycle import read_driver_observation_readonly
-from . import platform_runtime
-from .run_monitor import pid_namespace, read_run_availability
+from .lifecycle import (
+    read_business_progress_key_readonly,
+    read_driver_observation_readonly,
+    read_run_availability,
+)
+from .platform_runtime import driver_namespace_match, pid_namespace, process_identity_state
 from .runner import DriverLeaseBusyError, is_driver_lease_held
+from .sdk_compat import sdk_state_db_path
 from .user_paths import configured_path
 
 HOST_ENV_KEYS = frozenset({
     "PATH", "Path", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
     "TERM", "TMPDIR", "TMP", "TEMP", "NO_COLOR", "XDG_DATA_HOME", "MODPORT_OPENCODE_BIN",
-    "MODPORT_DATA_ROOT", "MODPORT_OUTPUT_ROOT", "MODPORT_SKILL_STORE", "MODPORT_ARCHIVE_ROOT",
+    "MODPORT_DATA_ROOT", "MODPORT_OUTPUT_ROOT", "MODPORT_SKILL_STORE",
     "MODPORT_STORAGE_ROOT", "MODPORT_SDK_STORAGE_LIMIT_MIB", "MODPORT_SDK_STORAGE_SAFETY_MIB",
     "MODPORT_RUN_STORAGE_LIMIT_MIB", "MODPORT_STORAGE_MIN_FREE_MIB", "MODPORT_ENV_FILE",
     "OPENCODE_BIN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION",
@@ -45,7 +53,7 @@ HOST_ENV_KEYS = frozenset({
 })
 _HOST_PATH_OVERRIDES = frozenset({
     "MODPORT_DATA_ROOT", "MODPORT_OUTPUT_ROOT", "MODPORT_STORAGE_ROOT",
-    "MODPORT_SKILL_STORE", "MODPORT_ARCHIVE_ROOT",
+    "MODPORT_SKILL_STORE",
 })
 
 
@@ -147,6 +155,8 @@ def _driver_marker_from_history(instance_id: str, run_id: str, hist: Mapping[str
 
 
 class PersistentSupervisor:
+    """Single-service persistent OS supervision (`modport-<instance>.service` / `ModPort-<instance>`)."""
+
     def __init__(self, state: DesktopState, *, platform_name: str | None = None, execute: Any = subprocess.run):
         self.state = state
         self.platform = platform_name or platform.system()
@@ -182,20 +192,32 @@ class PersistentSupervisor:
         return False, "This desktop package supports Windows and Linux supervision"
 
     def command(self, instance_id: str) -> list[str]:
-        return self._command(instance_id, "desktop_driver")
-
-    def watchdog_command(self, instance_id: str) -> list[str]:
-        return self._command(instance_id, "watchdog_process")
-
-    def _command(self, instance_id: str, module: str) -> list[str]:
         self.state.get(instance_id)
         source = str(Path(__file__).resolve().parents[1])
-        code = "import sys; sys.path.insert(0, " + repr(source) + f"); from modport.{module} import main; raise SystemExit(main())"
+        code = "import sys; sys.path.insert(0, " + repr(source) + "); from modport.desktop_driver import main; raise SystemExit(main())"
         return [sys.executable, "-I", "-c", code, "--data-root", str(self.state.root), "--instance", instance_id]
+
+    def worker_command(self, instance_id: str) -> list[str]:
+        return [*self.command(instance_id), "--worker"]
 
     @staticmethod
     def _unit_argument(value: str) -> str:
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$").replace("\n", "\\n") + '"'
+
+    def _run_header(self, instance_id: str) -> dict[str, Any]:
+        path = self.state.run_dir(instance_id) / "run.json"
+        return read_json(path) if path.exists() else {}
+
+    def _receipt(self, instance_id: str) -> dict[str, Any]:
+        value = self.state.get(instance_id).get("supervisor")
+        return json.loads(value) if value else {}
+
+    def _service_identity(self, instance_id: str) -> dict[str, Any]:
+        if self.platform == "Linux":
+            return {"kind": "systemd", "unit": f"modport-{instance_id}.service", "scope": "user" if self.user else "system"}
+        if self.platform == "Windows":
+            return {"kind": "task_scheduler", "task": f"ModPort-{instance_id}"}
+        raise RuntimeError("No durable supervisor for this platform")
 
     def _assert_not_cancelled(self, instance_id: str) -> None:
         root = self.state.run_dir(instance_id)
@@ -208,6 +230,15 @@ class PersistentSupervisor:
             ctrl_doc = read_json(ctrl_path, limit=65536)
             if ctrl_doc.get("instance") == instance_id and ctrl_doc.get("suppressed") is True and ctrl_doc.get("reason") == "user_cancelled":
                 raise RuntimeError("Independent watchdog is suppressed by cancellation; refusing supervised launch")
+
+    def _check_not_suppressed(self, instance_id: str) -> None:
+        control = self.state.run_dir(instance_id) / "desktop-watchdog-control.json"
+        if control.exists():
+            value = read_json(control, limit=65536)
+            if value.get("instance") != instance_id or type(value.get("suppressed")) is not bool:
+                raise ValueError("Invalid watchdog suppression control")
+            if value["suppressed"]:
+                raise RuntimeError("Independent watchdog is suppressed: " + str(value.get("reason") or "unknown reason"))
 
     def launch(self, instance_id: str, *, environment: Mapping[str, str] | None = None) -> dict[str, Any]:
         from .desktop_model_settings import provider_environment_key
@@ -228,44 +259,32 @@ class PersistentSupervisor:
         save_host_environment(self.state, instance_id, merged_env)
         atomic_json(root / "desktop-watchdog-control.json", {"instance": instance_id, "suppressed": False, "reason": "launch", "at": time.time()})
 
-        driver_error: BaseException | None = None
         try:
-            result = self._launch_driver(instance_id)
+            result = self._launch_service(instance_id, supervised=True)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-            driver_error = error
-            result = {**self._component_identity(instance_id, "driver"), "driver_state": "unconfirmed", "error": str(error)[-3000:], "supervision_ready": False}
-        try:
-            watchdog = self._launch_component(instance_id, "watchdog")
-            if header.get("watchdog_policy", {}).get("enabled") is True and watchdog.get("state") == "running":
-                self._require_watchdog(instance_id)
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-            wd_entry = {**self._component_identity(instance_id, "watchdog"), "state": "unconfirmed", "error": str(error)[-3000:]}
-            result["watchdog"] = wd_entry
-            result["supervision_ready"] = False
-            detail = "Independent watchdog launch was not confirmed: " + str(error)[-3000:]
-            if driver_error is not None:
-                detail = "Driver launch was not confirmed: " + str(driver_error)[-3000:] + "; " + detail
+            detail = "Supervised driver launch was not confirmed: " + str(error)[-3000:]
+            failed_receipt = {
+                **self._service_identity(instance_id),
+                "driver_state": "unconfirmed",
+                "error": str(error)[-3000:],
+                "watchdog": {**self._service_identity(instance_id), "state": "unconfirmed", "error": str(error)[-3000:]},
+                "supervision_ready": False,
+            }
             self.state.update_supervisor_atomic(
                 instance_id,
-                lambda cur, lc: cur if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed") else {**cur, **result, "watchdog": wd_entry, "supervision_ready": False},
+                lambda cur, lc: cur if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed") else {**cur, **failed_receipt},
                 error=detail,
             )
             raise RuntimeError(detail) from error
-        result["watchdog"] = watchdog
-        if driver_error is not None:
-            detail = "Driver launch was not confirmed: " + str(driver_error)[-3000:]
-            result["supervision_ready"] = False
-            self.state.update_supervisor_atomic(
-                instance_id,
-                lambda cur, lc: cur if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed") else {**cur, **result, "watchdog": watchdog, "supervision_ready": False},
-                error=detail,
-            )
-            raise RuntimeError(detail) from driver_error
-        ready = header.get("watchdog_policy", {}).get("enabled") is True
-        result["supervision_ready"] = ready
+
+        wd_entry = {**self._service_identity(instance_id), "state": result["driver_state"]}
+        if "native_acceptance" in result:
+            wd_entry["native_acceptance"] = result["native_acceptance"]
+        result["watchdog"] = wd_entry
+        result["supervision_ready"] = True
         self.state.update_supervisor_atomic(
             instance_id,
-            lambda cur, lc: cur if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed") else {**cur, **result, "watchdog": watchdog, "supervision_ready": ready},
+            lambda cur, lc: cur if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed") else {**cur, **result},
             error=None,
         )
         return result
@@ -275,12 +294,10 @@ class PersistentSupervisor:
         header = self._run_header(instance_id)
         enabled = header.get("watchdog_policy", {}).get("enabled") is True
         if enabled:
-            self._require_watchdog(instance_id)
+            self._check_not_suppressed(instance_id)
         if environment is not None:
             save_host_environment(self.state, instance_id, environment)
-        result = self._launch_driver(instance_id)
-        if enabled:
-            self._require_watchdog(instance_id)
+        result = self._launch_service(instance_id, supervised=enabled)
         result["supervision_ready"] = enabled
         self.state.update_supervisor_atomic(
             instance_id,
@@ -288,64 +305,17 @@ class PersistentSupervisor:
             if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed")
             else {
                 **cur,
-                **{k: v for k, v in result.items() if k != "watchdog"},
-                **({"watchdog": cur["watchdog"]} if cur.get("watchdog") else ({"watchdog": result["watchdog"]} if result.get("watchdog") else {})),
+                **result,
+                **({"watchdog": cur["watchdog"]} if cur.get("watchdog") else {}),
                 "supervision_ready": enabled,
             },
             error=None,
         )
         return result
 
-    def _run_header(self, instance_id: str) -> dict[str, Any]:
-        path = self.state.run_dir(instance_id) / "run.json"
-        return read_json(path) if path.exists() else {}
-
-    def _require_watchdog(self, instance_id: str) -> None:
-        root = self.state.run_dir(instance_id)
-        control = root / "desktop-watchdog-control.json"
-        if control.exists():
-            value = read_json(control, limit=65536)
-            if value.get("instance") != instance_id or type(value.get("suppressed")) is not bool:
-                raise ValueError("Invalid watchdog suppression control")
-            if value["suppressed"]:
-                raise RuntimeError("Independent watchdog is suppressed: " + str(value.get("reason") or "unknown reason"))
-        marker = root / "desktop-watchdog-state.json"
-        value = read_json(marker, limit=65536) if marker.exists() else {}
-        if (
-            value.get("instance") != instance_id
-            or value.get("execution_run_id") != self._run_header(instance_id).get("run_id")
-            or value.get("state") != "running"
-            or not value.get("birth")
-            or platform_runtime.process_birth(value.get("pid")) != value["birth"]
-        ):
-            raise RuntimeError("Independent watchdog readiness was not observed; use a full supervised launch")
-
-    def _launch_driver(self, instance_id: str) -> dict[str, Any]:
-        result = self._launch_component(instance_id, "driver")
-        result["supervision_ready"] = False
-        merged = self.state.update_supervisor_atomic(
-            instance_id,
-            lambda cur, lc: cur if (lc == "cancelled" or (cur.get("watchdog") or {}).get("state") == "suppressed") else {**cur, **result, **({"watchdog": cur["watchdog"]} if cur.get("watchdog") else {})},
-        )
-        if merged.get("watchdog"):
-            result["watchdog"] = merged["watchdog"]
-        return result
-
-    def _receipt(self, instance_id: str) -> dict[str, Any]:
-        value = self.state.get(instance_id).get("supervisor")
-        return json.loads(value) if value else {}
-
-    def _component_identity(self, instance_id: str, component: str) -> dict[str, Any]:
-        suffix = "-watchdog" if component == "watchdog" else ""
-        if self.platform == "Linux":
-            return {"kind": "systemd", "unit": f"modport-{instance_id}{suffix}.service", "scope": "user" if self.user else "system"}
-        if self.platform == "Windows":
-            return {"kind": "task_scheduler", "task": f"ModPort-{instance_id}{suffix}"}
-        raise RuntimeError("No durable supervisor for this platform")
-
-    def _launch_component(self, instance_id: str, component: str) -> dict[str, Any]:
-        argv = self.watchdog_command(instance_id) if component == "watchdog" else self.command(instance_id)
-        result = self._component_identity(instance_id, component)
+    def _launch_service(self, instance_id: str, *, supervised: bool = True) -> dict[str, Any]:
+        argv = self.command(instance_id) if supervised else self.worker_command(instance_id)
+        result = self._service_identity(instance_id)
         requested_at = time.time()
         supervision = self.state.root / "supervision"
         supervision.mkdir(exist_ok=True, mode=0o700)
@@ -355,11 +325,11 @@ class PersistentSupervisor:
             directory = str(self.state.root)
             if any(ord(ch) < 32 for ch in directory):
                 raise ValueError("The desktop data directory contains unsupported control characters")
-            log = str(self.state.run_dir(instance_id) / f"desktop-{component}.log").replace("%", "%%")
+            log = str(self.state.run_dir(instance_id) / "desktop-driver.log").replace("%", "%%")
             content = (
-                f"[Unit]\nDescription=ModPort desktop {component}\nStartLimitIntervalSec=15min\nStartLimitBurst=5\n"
+                "[Unit]\nDescription=ModPort desktop supervisor\nStartLimitIntervalSec=15min\nStartLimitBurst=5\n"
                 "[Service]\nType=simple\nRestart=on-failure\n"
-                + ("RestartPreventExitStatus=78\n" if component == "driver" else "")
+                + ("" if supervised else "RestartPreventExitStatus=78\n")
                 + "RestartSec=30\nKillMode=control-group\nTimeoutStopSec=30\n"
                 f"WorkingDirectory={directory.replace('%', '%%')}\n"
                 f"ExecStart={' '.join(self._unit_argument(arg) for arg in argv)}\n"
@@ -374,14 +344,14 @@ class PersistentSupervisor:
             except RuntimeError:
                 pass
             self._run(self._systemctl("enable", "--now", unit_name))
-            value = self._wait_entry(instance_id, component, requested_at=requested_at)
+            value = self._wait_entry(instance_id, requested_at=requested_at)
             try:
                 active = self._run(self._systemctl("is-active", unit_name)).strip()
             except RuntimeError:
                 active = "inactive"
             if active != "active" and value["state"] != "terminal":
-                raise RuntimeError(f"Persistent {component} did not remain active after launch")
-            result["state" if component == "watchdog" else "driver_state"] = value["state"]
+                raise RuntimeError("Persistent supervisor did not remain active after launch")
+            result["driver_state"] = value["state"]
         elif self.platform == "Windows":
             task_name = result["task"]
             task = supervision / (task_name + ".xml")
@@ -427,48 +397,47 @@ class PersistentSupervisor:
             ET.ElementTree(document).write(task, encoding="utf-16", xml_declaration=True)
             self._run(["schtasks", "/Create", "/TN", task_name, "/XML", str(task), "/F"])
             self._run(["schtasks", "/Run", "/TN", task_name])
-            value = self._wait_entry(instance_id, component, requested_at=requested_at)
-            result.update({("driver_state" if component == "driver" else "state"): value["state"], "native_acceptance": "pending"})
+            value = self._wait_entry(instance_id, requested_at=requested_at)
+            result.update({"driver_state": value["state"], "native_acceptance": "pending"})
         else:
             raise RuntimeError("No durable supervisor for this platform")
         return result
 
-    def _wait_entry(self, instance_id: str, component: str, *, requested_at: float) -> dict[str, Any]:
-        """Verify independently owned process entry via DriverLease + wf_driver_history (driver) or watchdog state."""
+    def _wait_entry(self, instance_id: str, *, requested_at: float) -> dict[str, Any]:
+        """Verify independently owned process entry via watchdog state marker or DriverLease + wf_driver_history."""
         root = self.state.run_dir(instance_id)
         run_id = self._run_header(instance_id).get("run_id")
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
-            if component == "watchdog":
-                marker = root / "desktop-watchdog-state.json"
-                if marker.exists():
-                    value = read_json(marker, limit=65536)
-                    if value.get("instance") == instance_id and value.get("execution_run_id") == run_id:
-                        if value.get("state") == "failed" and value.get("at", 0) >= requested_at:
-                            raise RuntimeError(f"watchdog startup failed: {str(value.get('error') or 'unknown host failure')[:3000]}")
-                        if value.get("state") == "terminal" and value.get("at", 0) >= requested_at and self._terminal_observed(instance_id, value):
+            marker = root / "desktop-watchdog-state.json"
+            if marker.exists():
+                value = read_json(marker, limit=65536)
+                if value.get("instance") == instance_id and value.get("execution_run_id") == run_id:
+                    if value.get("state") == "failed" and value.get("at", 0) >= requested_at:
+                        raise RuntimeError(f"watchdog startup failed: {str(value.get('error') or 'unknown host failure')[:3000]}")
+                    if value.get("state") == "terminal" and value.get("at", 0) >= requested_at and self._terminal_observed(instance_id, value):
+                        return value
+                    if value.get("state") == "running" and value.get("at", 0) >= requested_at:
+                        birth = platform_runtime.process_birth(value.get("pid"))
+                        if birth and birth == value.get("birth"):
                             return value
-                        if value.get("state") == "running" and value.get("at", 0) >= requested_at:
-                            birth = platform_runtime.process_birth(value.get("pid"))
-                            if birth and birth == value.get("birth"):
-                                return value
-            else:
-                obs = read_driver_observation_readonly(root, run_id if isinstance(run_id, str) else None)
-                hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
-                marker_val = _driver_marker_from_history(instance_id, str(run_id or ""), hist) if hist else None
-                if obs.get("lease_held") and marker_val is not None:
-                    birth = platform_runtime.process_birth(marker_val["pid"])
-                    acq = float(hist["acquired_at"]) if hist.get("acquired_at") is not None else 0.0
-                    if birth and birth == marker_val["birth"] and acq >= requested_at - 1.0:
-                        return {**marker_val, "state": "running"}
-                rel_ts = hist["released_at"] if hist.get("released_at") is not None else (hist["acquired_at"] if hist.get("acquired_at") is not None else 0.0)
-                if obs.get("status") in TERMINAL and float(rel_ts) >= requested_at - 1.0:
-                    return {"instance": instance_id, "execution_run_id": run_id, "state": "terminal"}
-                rec_err = self.state.get(instance_id).get("launch_error")
-                if rec_err and not obs.get("lease_held") and obs.get("status") == "failed":
-                    raise RuntimeError(f"driver startup failed: {str(rec_err)[:3000]}")
+
+            obs = read_driver_observation_readonly(root, run_id if isinstance(run_id, str) else None)
+            hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
+            marker_val = _driver_marker_from_history(instance_id, str(run_id or ""), hist) if hist else None
+            if obs.get("lease_held") and marker_val is not None:
+                birth = platform_runtime.process_birth(marker_val["pid"])
+                acq = float(hist["acquired_at"]) if hist.get("acquired_at") is not None else 0.0
+                if birth and birth == marker_val["birth"] and acq >= requested_at - 1.0:
+                    return {**marker_val, "state": "running"}
+            rel_ts = hist["released_at"] if hist.get("released_at") is not None else (hist["acquired_at"] if hist.get("acquired_at") is not None else 0.0)
+            if obs.get("status") in TERMINAL and float(rel_ts) >= requested_at - 1.0:
+                return {"instance": instance_id, "execution_run_id": run_id, "state": "terminal"}
+            rec_err = self.state.get(instance_id).get("launch_error")
+            if rec_err and not obs.get("lease_held") and obs.get("status") == "failed":
+                raise RuntimeError(f"driver startup failed: {str(rec_err)[:3000]}")
             time.sleep(0.2)
-        raise RuntimeError(f"Persistent supervisor accepted launch but {component} entry was not observed")
+        raise RuntimeError("Persistent supervisor accepted launch but service entry was not observed")
 
     def _terminal_observed(self, instance_id: str, marker: Mapping[str, Any]) -> bool:
         root = self.state.run_dir(instance_id)
@@ -478,11 +447,9 @@ class PersistentSupervisor:
         observed = read_run_availability(root, run_id, sample_limit=0, effect_scan_limit=0)
         return observed.run_state in TERMINAL
 
-    def _stop_component(self, instance_id: str, component: str) -> dict[str, Any]:
-        receipt = self._component_identity(instance_id, component)
+    def _stop_service(self, instance_id: str) -> dict[str, Any]:
+        receipt = self._service_identity(instance_id)
         registered = self._receipt(instance_id)
-        if component == "watchdog":
-            registered = registered.get("watchdog") or {}
         if self.platform == "Linux":
             unit = receipt["unit"]
             installed = self.state.root / "supervision" / unit
@@ -498,21 +465,18 @@ class PersistentSupervisor:
                     and facts.get("MainPID") == facts.get("ControlPID") == "0"
                 )
                 if unloaded:
-                    if component == "driver":
-                        previous = registered.get("last_stop") or {}
-                        cleanup = previous.get("host_cleanup")
-                        receipt["host_cleanup"] = (
-                            cleanup
-                            if all(previous.get(k) == v for k, v in receipt.items()) and isinstance(cleanup, dict)
-                            else {"status": "unknown", "reason": "driver_unit_unloaded_containment_unconfirmed"}
-                        )
-                elif component == "driver":
+                    previous = registered.get("last_stop") or {}
+                    cleanup = previous.get("host_cleanup")
+                    receipt["host_cleanup"] = (
+                        cleanup
+                        if all(previous.get(k) == v for k, v in receipt.items()) and isinstance(cleanup, dict)
+                        else {"status": "unknown", "reason": "driver_unit_unloaded_containment_unconfirmed"}
+                    )
+                else:
                     context = self._driver_stop_context(instance_id, unit) or self._crashed_driver_stop_context(instance_id, unit)
                     self._run(self._systemctl("stop", unit))
                     receipt["host_cleanup"] = self._retain_driver_stop(instance_id, unit, context)
                     self._run(self._systemctl("disable", unit))
-                else:
-                    self._run(self._systemctl("disable", "--now", unit))
         elif self.platform == "Windows":
             task = receipt["task"]
             installed = self.state.root / "supervision" / (task + ".xml")
@@ -532,23 +496,38 @@ class PersistentSupervisor:
         output = self._run(self._systemctl("show", unit, *["--property=" + name for name in HOST_STOP_PROPERTIES]))
         return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
 
+    def _active_service_marker(self, root: Path, instance_id: str, run_id: str) -> dict[str, Any] | None:
+        obs = read_driver_observation_readonly(root, run_id)
+        hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
+        marker = _driver_marker_from_history(instance_id, run_id, hist)
+        if marker is not None:
+            return marker
+        wd_file = root / "desktop-watchdog-state.json"
+        if wd_file.is_file() and not wd_file.is_symlink():
+            wd = read_json(wd_file, limit=65536)
+            if wd.get("instance") == instance_id and wd.get("execution_run_id") == run_id:
+                return _driver_marker_from_history(instance_id, run_id, wd)
+        return None
+
     def _driver_stop_context(self, instance_id: str, unit: str) -> dict[str, Any] | None:
         try:
             root = self.state.run_dir(instance_id)
             run_id = self._run_header(instance_id)["run_id"]
-            obs_before = read_driver_observation_readonly(root, run_id)
-            hist_before = obs_before.get("driver_history") if isinstance(obs_before.get("driver_history"), Mapping) else {}
-            marker = _driver_marker_from_history(instance_id, run_id, hist_before)
+            marker = self._active_service_marker(root, instance_id, run_id)
             if marker is None:
                 return None
             observed_before = platform_runtime.process_birth(marker["pid"])
-            if not isinstance(marker.get("pid_namespace"), str) or marker["pid_namespace"] != pid_namespace() or observed_before is None or ":" not in str(marker["birth"]) or observed_before != marker["birth"]:
+            if (
+                not isinstance(marker.get("pid_namespace"), str)
+                or marker["pid_namespace"] != pid_namespace()
+                or observed_before is None
+                or ":" not in str(marker["birth"])
+                or observed_before != marker["birth"]
+            ):
                 return None
             facts = self._driver_stop_facts(unit)
             observed_after = platform_runtime.process_birth(marker["pid"])
-            obs_after = read_driver_observation_readonly(root, run_id)
-            hist_after = obs_after.get("driver_history") if isinstance(obs_after.get("driver_history"), Mapping) else {}
-            current_marker = _driver_marker_from_history(instance_id, run_id, hist_after)
+            current_marker = self._active_service_marker(root, instance_id, run_id)
             if observed_after != observed_before or current_marker is None or any(
                 current_marker.get(k) != marker.get(k) for k in ("instance", "execution_run_id", "pid", "birth", "pid_namespace")
             ):
@@ -573,9 +552,7 @@ class PersistentSupervisor:
 
             root = self.state.run_dir(instance_id)
             run_id = self._run_header(instance_id)["run_id"]
-            obs = read_driver_observation_readonly(root, run_id)
-            hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
-            marker = _driver_marker_from_history(instance_id, run_id, hist)
+            marker = self._active_service_marker(root, instance_id, run_id)
             if marker is None or marker.get("pid_namespace") != pid_namespace() or platform_runtime.process_birth(marker["pid"]) == marker["birth"]:
                 return None
             boot, ticks = marker["birth"].rsplit(":", 1)
@@ -599,25 +576,16 @@ class PersistentSupervisor:
             return None
 
     def disable_terminal_driver_unit(self, instance_id: str) -> None:
-        self._disable_terminal_unit(instance_id, "driver")
-
-    def disable_terminal_watchdog_unit(self, instance_id: str) -> None:
-        self._disable_terminal_unit(instance_id, "watchdog")
-
-    def _disable_terminal_unit(self, instance_id: str, component: str) -> None:
         registered = self._receipt(instance_id)
-        if component == "watchdog":
-            registered = registered.get("watchdog") or {}
-        suffix = "-watchdog" if component == "watchdog" else ""
         if self.platform == "Linux":
-            unit = f"modport-{instance_id}{suffix}.service"
+            unit = f"modport-{instance_id}.service"
             if (self.state.root / "supervision" / unit).exists() or registered.get("unit") == unit:
                 try:
                     self._run(self._systemctl("disable", unit))
                 except Exception:
                     pass
         elif self.platform == "Windows":
-            task = f"ModPort-{instance_id}{suffix}"
+            task = f"ModPort-{instance_id}"
             if (self.state.root / "supervision" / (task + ".xml")).exists() or registered.get("task") == task:
                 try:
                     self._run(["schtasks", "/Change", "/TN", task, "/DISABLE"])
@@ -679,18 +647,11 @@ class PersistentSupervisor:
 
     def suppress_watchdog(self, instance_id: str, *, reason: str = "user_stop") -> dict[str, Any]:
         self.state.get(instance_id)
-        atomic_json(self.state.run_dir(instance_id) / "desktop-watchdog-control.json", {"instance": instance_id, "suppressed": True, "reason": reason, "at": time.time()})
-        try:
-            self._stop_component(instance_id, "watchdog")
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-            wd_entry = {**self._component_identity(instance_id, "watchdog"), "state": "suppressed", "reason": reason, "stop_error": str(error)[-3000:]}
-            self.state.update_supervisor_atomic(
-                instance_id,
-                lambda cur, _lc: {**cur, "watchdog": wd_entry, "supervision_ready": False},
-                error="Watchdog suppression persisted; service stop failed: " + str(error)[-3000:],
-            )
-            return wd_entry
-        wd_entry = {**self._component_identity(instance_id, "watchdog"), "state": "suppressed", "reason": reason}
+        atomic_json(
+            self.state.run_dir(instance_id) / "desktop-watchdog-control.json",
+            {"instance": instance_id, "suppressed": True, "reason": reason, "at": time.time()},
+        )
+        wd_entry = {**self._service_identity(instance_id), "state": "suppressed", "reason": reason}
         self.state.update_supervisor_atomic(instance_id, lambda cur, _lc: {**cur, "watchdog": wd_entry, "supervision_ready": False})
         return wd_entry
 
@@ -704,7 +665,7 @@ class PersistentSupervisor:
 
     def stop_driver(self, instance_id: str) -> dict[str, Any]:
         self.state.get(instance_id)
-        result = self._stop_component(instance_id, "driver")
+        result = self._stop_service(instance_id)
         self.state.update_supervisor_atomic(instance_id, lambda cur, _lc: {**cur, "driver_state": "stopped", "last_stop": result})
         try:
             self._release_workspace_if_terminal_stop(instance_id)
@@ -720,6 +681,499 @@ class PersistentSupervisor:
         except Exception:
             pass
         return result
+
+
+def business_progress_key(root: Path, run_id: str, summary: Mapping[str, Any] | None = None) -> list[list[Any]]:
+    """Return sorted settled `[ticket_id, settled_rev]` pairs for Watchdog zero-progress crash tracking."""
+    if isinstance(summary, Mapping) and isinstance(summary.get("business_progress"), (list, tuple)):
+        return [
+            [str(item[0]), int(item[1])]
+            for item in summary["business_progress"]
+            if isinstance(item, (list, tuple)) and len(item) == 2 and int(item[1] or 0) > 0
+        ]
+    return [[tid, rev] for tid, rev in read_business_progress_key_readonly(root, run_id)]
+
+
+class DesktopWatchdog:
+    """Lightweight read-only SQLite watchdog with 4-strike zero-progress crash circuit breaker."""
+
+    def __init__(
+        self,
+        store: DesktopState,
+        instance_id: str,
+        sdk: Any = None,
+        *,
+        operations: Any = None,
+        supervisor: Any = None,
+        accept_notification: Any = None,
+        clock: Any = time.time,
+        respawn_driver: Any = None,
+    ):
+        del accept_notification
+        store.get(instance_id)
+        self.store = store
+        self.instance_id = instance_id
+        self.root = store.run_dir(instance_id)
+        self.header = read_json(self.root / "run.json")
+        self.run_id = str(self.header["run_id"])
+        self.sdk = sdk
+        self._operations = operations
+        self.supervisor = supervisor or PersistentSupervisor(store)
+        self.clock = clock
+        self.respawn_driver = respawn_driver
+
+        state_file = self.root / "desktop-watchdog-state.json"
+        saved = read_json(state_file, limit=65536) if state_file.is_file() and not state_file.is_symlink() else {}
+        same_run = saved.get("instance") == instance_id and saved.get("execution_run_id") == self.run_id
+        self.last_restart: dict[str, Any] | None = saved.get("last_driver_restart") if same_run and isinstance(saved.get("last_driver_restart"), dict) else None
+        self.driver_restart_retry: dict[str, Any] | None = (
+            saved.get("driver_restart_retry") if same_run and isinstance(saved.get("driver_restart_retry"), dict) else None
+        )
+        saved_tracker = saved.get("crash_tracker") if same_run and isinstance(saved.get("crash_tracker"), dict) else None
+        self.crash_tracker: dict[str, Any] = (
+            dict(saved_tracker)
+            if saved_tracker is not None
+            else {"progress_key": None, "crashes": 0, "restarts": 0, "seen_dead": [], "backoff_until": 0.0, "cooldown_until": 0.0}
+        )
+        self.budget_settlement_driver: str | None = saved.get("budget_settlement_driver") if same_run and isinstance(saved.get("budget_settlement_driver"), str) else None
+        saved_rec = saved.get("recovery") if same_run and isinstance(saved.get("recovery"), dict) else None
+        self.last_recovery_block: dict[str, Any] | None = saved_rec if (saved_rec or {}).get("status") == "blocked" else None
+
+    def _get_operations(self) -> Any:
+        if self._operations is None:
+            from .operations import MigrationOperations
+
+            self._operations = MigrationOperations()
+        return self._operations
+
+    def _is_suppressed(self) -> bool:
+        ctrl_path = self.root / "desktop-watchdog-control.json"
+        if not ctrl_path.is_file() or ctrl_path.is_symlink():
+            return False
+        ctrl = read_json(ctrl_path, limit=65536)
+        return bool(ctrl.get("instance") == self.instance_id and ctrl.get("suppressed") is True)
+
+    def _driver_identity(self, obs: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
+        marker = _driver_marker_from_history(self.instance_id, self.run_id, hist) if hist else None
+        if obs.get("lease_held") or is_driver_lease_held(self.root):
+            return "alive", marker
+        if not hist or marker is None:
+            return "unknown", None
+        ns = hist.get("pid_namespace")
+        if isinstance(ns, str) and ns and driver_namespace_match(hist) is False:
+            return "unknown", marker
+        ident = process_identity_state(marker["pid"], marker["birth"])
+        if ident is True:
+            return "alive", marker
+        if ident is False:
+            return "dead", marker
+        return "unknown", marker
+
+    def _publish(
+        self,
+        *,
+        state: str,
+        reason: str,
+        now: float,
+        business_state: str,
+        driver_identity: str = "unknown",
+        recovery: Mapping[str, Any] | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "instance": self.instance_id,
+            "execution_run_id": self.run_id,
+            "pid": os.getpid(),
+            "birth": platform_runtime.process_birth(os.getpid()),
+            "pid_namespace": pid_namespace(),
+            "state": state,
+            "reason": reason,
+            "business_state": business_state,
+            "driver_identity": driver_identity,
+            "zero_progress_crashes": int(self.crash_tracker.get("crashes", 0)),
+            "crash_tracker": dict(self.crash_tracker),
+            "last_driver_restart": self.last_restart,
+            "driver_restart_retry": self.driver_restart_retry,
+            "budget_settlement_driver": self.budget_settlement_driver,
+            "at": now,
+        }
+        if recovery is not None:
+            payload["recovery"] = dict(recovery)
+        if extra:
+            payload.update(extra)
+        atomic_json(self.root / "desktop-watchdog-state.json", payload)
+        return payload
+
+    def _launch_or_respawn(self) -> Any:
+        if callable(self.respawn_driver):
+            return self.respawn_driver(self.instance_id)
+        return self.supervisor.launch_driver(self.instance_id)
+
+    def step(self) -> dict[str, Any]:
+        now = float(self.clock())
+        obs = read_driver_observation_readonly(self.root, self.run_id)
+        if self.sdk is not None:
+            summary = dict(self.sdk.get_run_summary(self.run_id)) if callable(getattr(self.sdk, "get_run_summary", None)) else {}
+            run_state = str(summary.get("state") or obs.get("status") or "unknown")
+            workflow_status = str(summary.get("sdk_workflow_status") or obs.get("status") or run_state)
+            generation = int(summary.get("generation", obs.get("reopen_epoch", 0)) or 0)
+            revision = int(summary.get("revision", obs.get("revision", 0)) or 0)
+        else:
+            if not sdk_state_db_path(self.root).is_file():
+                raise ValueError("Watchdog requires an existing SDK store: .modport/sdk/state.sqlite3")
+            summary = None
+            raw_status = str(obs.get("status") or "unknown")
+            run_state = "waiting" if raw_status in {"waiting", "parked_action_required"} else raw_status
+            workflow_status = raw_status
+            generation = int(obs.get("reopen_epoch", 0) or 0)
+            revision = int(obs.get("revision", 0) or 0)
+
+        if self._is_suppressed():
+            return self._publish(state="terminal", reason="user_suppressed", now=now, business_state=run_state)
+
+        if run_state in {"succeeded", "cancelled"}:
+            out = self._publish(state="terminal", reason=f"sdk_{run_state}", now=now, business_state=run_state)
+            self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+            return out
+
+        if run_state == "waiting" or workflow_status in {"waiting", "parked_action_required"} or bool(obs.get("open_waits")):
+            return self._publish(state="running", reason="open_coordination_wait", now=now, business_state=run_state)
+
+        driver_state, driver_marker = self._driver_identity(obs)
+        if driver_state in {"alive", "unknown"} or driver_marker is None:
+            return self._publish(
+                state="running",
+                reason=f"driver_{driver_state}",
+                now=now,
+                business_state=run_state,
+                driver_identity=driver_state,
+            )
+
+        dead_id = f"{driver_marker['pid']}:{driver_marker['birth']}"
+        deadline = self.header.get("deadline_epoch")
+        deadline_exhausted = isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and now >= float(deadline)
+        token_exhausted = bool(read_sdk_token_budget_readonly(self.root, self.run_id).get("exhausted"))
+        if deadline_exhausted or token_exhausted:
+            if run_state == "failed" or (self.budget_settlement_driver is not None and self.budget_settlement_driver != dead_id):
+                out = self._publish(
+                    state="terminal",
+                    reason="original_budget_exhausted",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                )
+                if run_state in TERMINAL:
+                    self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+                return out
+            if self.budget_settlement_driver == dead_id:
+                return self._publish(
+                    state="running",
+                    reason="driver_restart_already_requested",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                )
+            self.budget_settlement_driver = dead_id
+            self._launch_or_respawn()
+            self.last_restart = {"pid": driver_marker["pid"], "birth": driver_marker["birth"], "generation": generation, "at": now}
+            return self._publish(
+                state="running",
+                reason="original_budget_settlement_requested",
+                now=now,
+                business_state=run_state,
+                driver_identity="dead",
+            )
+
+        local_ws = (self.header.get("request") or {}).get("local_workspace")
+        if isinstance(local_ws, Mapping) and local_ws.get("mode") == "direct" and local_ws.get("path"):
+            try:
+                self.store.ensure_workspace_reserved(self.instance_id, str(local_ws["path"]))
+            except (ValueError, OSError):
+                return self._publish(
+                    state="terminal",
+                    reason="workspace_reservation_conflict",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                )
+
+        same_retry = (
+            isinstance(self.driver_restart_retry, dict)
+            and self.driver_restart_retry.get("status") == "deferred"
+            and self.driver_restart_retry.get("driver") == {"pid": driver_marker["pid"], "birth": driver_marker["birth"]}
+        )
+        if same_retry and now < float(self.driver_restart_retry.get("retry_after", 0.0)):  # type: ignore[union-attr]
+            return self._publish(
+                state="running",
+                reason="driver_restart_deferred",
+                now=now,
+                business_state=run_state,
+                driver_identity="dead",
+            )
+
+        if (
+            not same_retry
+            and isinstance(self.last_restart, dict)
+            and self.last_restart.get("pid") == driver_marker["pid"]
+            and self.last_restart.get("birth") == driver_marker["birth"]
+        ):
+            return self._publish(
+                state="running",
+                reason="driver_restart_already_requested",
+                now=now,
+                business_state=run_state,
+                driver_identity="dead",
+            )
+
+        prog_key = business_progress_key(self.root, self.run_id, summary)
+        if self.crash_tracker.get("progress_key") != prog_key:
+            self.crash_tracker = {
+                "progress_key": prog_key,
+                "crashes": 0,
+                "restarts": 0,
+                "seen_dead": [],
+                "backoff_until": 0.0,
+                "cooldown_until": 0.0,
+            }
+
+        seen_dead = list(self.crash_tracker.get("seen_dead") or [])
+        restarts = int(self.crash_tracker.get("restarts", 0))
+        crashes = int(self.crash_tracker.get("crashes", 0))
+        if dead_id not in seen_dead:
+            seen_dead.append(dead_id)
+            self.crash_tracker["seen_dead"] = seen_dead[-16:]
+            if restarts > 0:
+                crashes += 1
+                self.crash_tracker["crashes"] = crashes
+                if crashes >= 4:
+                    out = self._publish(
+                        state="terminal",
+                        reason="zero_progress_crash_circuit_breaker",
+                        now=now,
+                        business_state=run_state,
+                        driver_identity="dead",
+                    )
+                    self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+                    return out
+                if crashes == 3:
+                    cooldown_until = now + 1800.0
+                    self.crash_tracker["cooldown_until"] = cooldown_until
+                    return self._publish(
+                        state="running",
+                        reason="zero_progress_crash_cooldown",
+                        now=now,
+                        business_state=run_state,
+                        driver_identity="dead",
+                        extra={"cooldown_until": cooldown_until},
+                    )
+                backoff_until = now + 30.0 * (2 ** (crashes - 1))
+                self.crash_tracker["backoff_until"] = backoff_until
+                return self._publish(
+                    state="running",
+                    reason="driver_restart_deferred",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                    extra={"backoff_until": backoff_until},
+                )
+
+        cooldown_until = float(self.crash_tracker.get("cooldown_until", 0.0) or 0.0)
+        if now < cooldown_until:
+            return self._publish(
+                state="running",
+                reason="zero_progress_crash_cooldown",
+                now=now,
+                business_state=run_state,
+                driver_identity="dead",
+                extra={"cooldown_until": cooldown_until},
+            )
+        backoff_until = float(self.crash_tracker.get("backoff_until", 0.0) or 0.0)
+        if now < backoff_until:
+            return self._publish(
+                state="running",
+                reason="driver_restart_deferred",
+                now=now,
+                business_state=run_state,
+                driver_identity="dead",
+                extra={"backoff_until": backoff_until},
+            )
+
+        recovery_info: dict[str, Any] | None = None
+        if run_state == "failed":
+            if (
+                isinstance(self.last_recovery_block, dict)
+                and self.last_recovery_block.get("generation") == generation
+                and self.last_recovery_block.get("revision") == revision
+                and now < float(self.last_recovery_block.get("recheck_after", 0.0))
+            ):
+                return self._publish(
+                    state="running",
+                    reason="recovery_blocked",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                    recovery=self.last_recovery_block,
+                )
+            rec = dict(self._get_operations().watchdog_recover(self.root, self.run_id))
+            recovery_info = rec
+            if self._is_suppressed():
+                return self._publish(state="terminal", reason="user_suppressed", now=now, business_state=run_state)
+            if rec.get("status") == "terminal":
+                out = self._publish(
+                    state="terminal",
+                    reason=str(rec.get("reason") or "recovery_terminal"),
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                    recovery=rec,
+                )
+                self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+                return out
+            if rec.get("status") == "blocked":
+                block = {**rec, "generation": generation, "revision": revision, "recheck_after": now + 60.0}
+                self.last_recovery_block = block
+                return self._publish(
+                    state="running",
+                    reason="recovery_blocked",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                    recovery=block,
+                )
+            self.last_recovery_block = None
+            if self.sdk is not None and callable(getattr(self.sdk, "get_run_summary", None)):
+                generation = int(self.sdk.get_run_summary(self.run_id).get("generation", rec.get("generation", generation)) or 0)
+            else:
+                generation = int(rec.get("generation", read_driver_observation_readonly(self.root, self.run_id).get("reopen_epoch", generation)) or 0)
+
+        try:
+            self._launch_or_respawn()
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            self.driver_restart_retry = {
+                "status": "deferred",
+                "error": str(error)[:3000],
+                "driver": {"pid": driver_marker["pid"], "birth": driver_marker["birth"]},
+                "failed_at": now,
+                "retry_after": now + 30.0,
+            }
+            return self._publish(
+                state="running",
+                reason="driver_restart_deferred",
+                now=now,
+                business_state=run_state,
+                driver_identity="dead",
+                recovery=recovery_info,
+            )
+
+        if same_retry and isinstance(self.driver_restart_retry, dict):
+            self.driver_restart_retry = {**self.driver_restart_retry, "status": "resolved", "resolved_at": now}
+        self.crash_tracker["restarts"] = int(self.crash_tracker.get("restarts", 0)) + 1
+        self.last_restart = {"pid": driver_marker["pid"], "birth": driver_marker["birth"], "generation": generation, "at": now}
+        return self._publish(
+            state="running",
+            reason="dead_driver_restarted",
+            now=now,
+            business_state=run_state,
+            driver_identity="dead",
+            recovery=recovery_info,
+        )
+
+
+def _terminate_child(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    except OSError:
+        pass
+
+
+def supervise_instance(data_root: str | Path, instance_id: str, *, poll_seconds: float = 2.0) -> int:
+    """Run unified single-service supervision: lightweight watchdog loop + child `--worker` subprocess."""
+    from .sdk_compat import require_compatible_storage
+
+    store = DesktopState(data_root)
+    store.get(instance_id)
+    root = store.run_dir(instance_id)
+    header = read_json(root / "run.json")
+    execution_run_id = str(header["run_id"])
+    try:
+        if managed_instance_id(header) != instance_id or Path(header["run_dir"]).resolve() != root.resolve():
+            raise ValueError("Registered instance does not match the frozen Run")
+        if not sdk_state_db_path(root).is_file():
+            raise ValueError("Watchdog requires an existing SDK store: .modport/sdk/state.sqlite3")
+        require_compatible_storage(root)
+    except BaseException as error:
+        atomic_json(
+            root / "desktop-watchdog-state.json",
+            {
+                "instance": instance_id,
+                "execution_run_id": execution_run_id,
+                "pid": os.getpid(),
+                "birth": platform_runtime.process_birth(os.getpid()),
+                "state": "failed",
+                "error": str(error)[:3000],
+                "at": time.time(),
+            },
+        )
+        store.update_launch(instance_id, error=str(error)[:6000])
+        raise
+
+    supervisor = PersistentSupervisor(store)
+    worker_proc: subprocess.Popen[Any] | None = None
+    stop_requested = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    try:
+        def _spawn_worker(_iid: str) -> dict[str, Any]:
+            nonlocal worker_proc
+            if worker_proc is None or worker_proc.poll() is not None:
+                worker_proc = subprocess.Popen(supervisor.worker_command(instance_id), stdin=subprocess.DEVNULL)
+            return {"kind": "worker_subprocess", "pid": worker_proc.pid}
+
+        watchdog = DesktopWatchdog(store, instance_id, supervisor=supervisor, respawn_driver=_spawn_worker)
+        status = watchdog.step()
+        if status.get("state") == "terminal":
+            if status.get("reason") != "user_suppressed":
+                supervisor.disable_terminal_driver_unit(instance_id)
+            return 0
+
+        obs = read_driver_observation_readonly(root, execution_run_id)
+        if (
+            obs.get("status") not in TERMINAL
+            and obs.get("status") not in {"waiting", "parked_action_required"}
+            and not obs.get("open_waits")
+            and not obs.get("lease_held")
+            and not is_driver_lease_held(root)
+        ):
+            _spawn_worker(instance_id)
+
+        interval = max(0.02, float(poll_seconds))
+        while not stop_requested:
+            time.sleep(interval)
+            if worker_proc is not None and worker_proc.poll() is not None:
+                worker_proc = None
+            status = watchdog.step()
+            if status.get("state") == "terminal":
+                _terminate_child(worker_proc)
+                if status.get("reason") != "user_suppressed":
+                    supervisor.disable_terminal_driver_unit(instance_id)
+                return 0
+        _terminate_child(worker_proc)
+        return 0
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
 
 
 def _scheduler_exit_code(code: int, *, platform_name: str | None = None) -> int:
@@ -857,12 +1311,35 @@ def run_instance(data_root: str | Path, instance_id: str, *, operations: Any = N
         raise
 
 
+@click.command(
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help="Supervise or drive one registered ModPort desktop instance",
+)
+@click.option("--data-root", required=True)
+@click.option("--instance", required=True)
+@click.option("--worker", is_flag=True, help="Run the SDK workflow driver worker directly")
+@click.option("--poll-seconds", type=float, default=2.0)
+def _cli(data_root: str, instance: str, worker: bool, poll_seconds: float) -> int:
+    if worker:
+        return _scheduler_exit_code(run_instance(data_root, instance))
+    store = DesktopState(data_root)
+    header_path = store.run_dir(instance) / "run.json"
+    header = read_json(header_path) if header_path.is_file() else {}
+    if header.get("watchdog_policy", {}).get("enabled") is False:
+        return _scheduler_exit_code(run_instance(data_root, instance))
+    return supervise_instance(data_root, instance, poll_seconds=poll_seconds)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Drive one registered ModPort desktop instance")
-    parser.add_argument("--data-root", required=True)
-    parser.add_argument("--instance", required=True)
-    args = parser.parse_args(argv)
-    return _scheduler_exit_code(run_instance(args.data_root, args.instance))
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        result = _cli.main(args=args, prog_name="modport-desktop-driver", standalone_mode=False)
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code)
+    except click.ClickException as exc:
+        exc.show()
+        return int(exc.exit_code)
+    return 0 if result is None else int(result)
 
 
 if __name__ == "__main__":

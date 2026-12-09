@@ -13,8 +13,7 @@ from dispatcher_sdk.workflows import Decision
 from dispatcher_sdk.workflows.contracts import ContractError, validate_schema
 
 from modport.agent_runtime import StructuredRoleAdapter
-from modport.development import step_implementation
-from modport.execution_plan import _fallback_report, normalize_execution_plan
+from modport.development import _normalize_plan_tasks, step_implementation
 from modport.triad_contracts import AGENT_ROLES, STEPS
 from tests.support.builders import make_run_root, make_step_context
 from tests.support.handoff_contracts import DEGENERATE_HANDOFF_CASES, mutate_snapshot_payload
@@ -62,12 +61,9 @@ class HandoffContractCase(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "non-empty tasks"):
                     step_implementation.fn(ctx, plan={"task_count": 1, "task_ids": ["unit_core"]}, inventory={}, env={})
-                norm_fallback = normalize_execution_plan({"tasks": []})
-                self.assertGreaterEqual(len(norm_fallback["tasks"]), 1)
-                self.assertEqual("Objective only", _fallback_report([], "Objective only"))
         elif cid == "null_task_dependencies":
-            norm = normalize_execution_plan(mutated)
-            self.assertEqual([], norm["tasks"][0]["dependencies"])
+            norm = _normalize_plan_tasks(mutated)
+            self.assertEqual([], norm[0]["dependencies"])
         elif cid == "empty_outputs_dict_preserved":
             with self.assertRaises(ContractError):
                 validate_schema({}, AGENT_ROLES["coder"].output_schema, path="coder.output")

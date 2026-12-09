@@ -1532,7 +1532,6 @@ def _run_probe_side(
     gradle = ["bash", "/workspace/gradlew", "--no-daemon", "--no-configuration-cache", "--init-script", init_arg, *tasks]
     workload = ["python3", "-I", str(launch_script), "--timeout", str(min(900.0, float(timeout_seconds))), "--", *gradle] if side == "client" else gradle
 
-    wrapper_cache_info: dict[str, Any] = {}
     log_path = root / "logs" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.log"
     timed_out = False
     try:
@@ -1543,7 +1542,6 @@ def _run_probe_side(
             workload,
             cache_name=cache_name,
             java_home=java_home,
-            wrapper_cache_info=wrapper_cache_info,
             timeout_seconds=float(timeout_seconds),
             environment={"MODPORT_EXECUTION_ID": execution_id},
             artifact_runtime_directory=(binary_classes_dir.parent if binary_classes_dir is not None else None),
@@ -1587,7 +1585,6 @@ def _run_probe_side(
         completed=completed,
         timed_out=timed_out,
         log_path=log_path,
-        wrapper_cache_info=wrapper_cache_info,
         include_client_diagnostics=(side == "client"),
         package_index=package_index,
     )
@@ -1668,7 +1665,6 @@ def _summarize_probe_result(
     completed: subprocess.CompletedProcess[str],
     timed_out: bool,
     log_path: Path,
-    wrapper_cache_info: Mapping[str, Any],
     include_client_diagnostics: bool,
     package_index: int | None = None,
 ) -> dict[str, Any]:
@@ -1724,7 +1720,6 @@ def _summarize_probe_result(
         "errors": all_errors,
         "resource_errors": resource_errors,
         "log_path": project_relative(root, log_path).as_posix() if log_path.is_relative_to(root) else str(log_path),
-        "wrapper_distribution_cache": dict(wrapper_cache_info),
         "acceptance_evidence": False,
     }
     if side == "client":

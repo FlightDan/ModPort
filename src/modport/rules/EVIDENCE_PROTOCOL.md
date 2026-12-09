@@ -1,7 +1,5 @@
 # ModPort Evidence Protocol (`workflow v1`)
 
-Shared rubric criteria live in `artifacts/acceptance-rubric.json`; do not copy the rubric into prompts or reports.
-
 ## Deterministic Hard Gates
 1. **Build & Static Manifest Alignment (`target_build`)**: Host builds the target JAR (`clean`, optional `runData`, `build`), verifies clean git status, extracts the packaged JAR manifest, and runs `align_manifests(source_manifest, target_manifest, jar_manifest, target_minecraft=...)` (`artifacts/manifest-alignment-report.json`). Mismatched mod IDs, missing static registrations, missing `META-INF/neoforge.mods.toml`, `net.minecraftforge` leftovers, malformed JSON, missing lang/asset/datapack entries, or legacy plural datapack paths (`recipes/`, `loot_tables/`, `tags/blocks/`, etc. on MC 1.21+/26.1) fail hard (`manifest_alignment_failed`).
 2. **NeoForge Server Probe (`acceptance_build`)**: Host injects the host-owned generic `modport_probe` mod into the isolated CoW server game directory, launches headless `runServer` (plus `runGameTestServer` when native `@GameTest` exists), verifies `ModList` loading, dumps live `BuiltInRegistries`, places/saves mod blocks & `EntityBlock`/`BlockEntity` instances in the overworld, exercises `ItemStack` & `CreativeModeTab` initialization, runs `server.saveEverything`, aligns live registries with static manifests, and scans logs for datapack/resource errors (`artifacts/neoforge-server-probe-report.json`).

@@ -38,4 +38,20 @@ class RetryPolicy:
     max_attempts: int = 1
 
 
-__all__ = ["ExecutionError", "FORMAT_VERSION", "RetryPolicy", "json_copy"]
+def target_build_requirements(manifest: Any) -> dict[str, Any]:
+    return {
+        "build_file": "build.gradle",
+        "properties_file": "gradle.properties",
+        "properties": {
+            "minecraft_version": manifest.minecraft_version or manifest.request.target_minecraft,
+            "neo_version": manifest.neoforge_version,
+        },
+        "property_aliases": {
+            "minecraft_version": ["minecraft_version", "mc_version"],
+            "neo_version": ["neo_version", "neoforge_version"],
+        },
+        "java_version": str(manifest.java_version),
+    }
+
+
+__all__ = ["ExecutionError", "FORMAT_VERSION", "RetryPolicy", "json_copy", "target_build_requirements"]

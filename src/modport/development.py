@@ -38,14 +38,6 @@ def _path(value: Any, *, shared: bool = False) -> str:
     return "/".join(parts)
 
 
-def _owned(paths: Iterable[str], task: Mapping[str, Any], *, allow_contract: bool = False, gates_disabled: bool = False) -> None:
-    owned_patterns = [str(p) for p in (task.get("owned_paths") or ())]
-    for raw in paths:
-        norm = _path(raw, shared=True if gates_disabled else allow_contract)
-        if not gates_disabled and not any(matches_owned_pattern(norm, pat) for pat in owned_patterns):
-            raise ValueError(f"coder {task.get('id')} modified unowned path {norm}")
-
-
 def _patterns_overlap(left: str, right: str) -> bool:
     a = left.replace("\\", "/").strip("/")
     b = right.replace("\\", "/").strip("/")
@@ -60,21 +52,6 @@ def _patterns_overlap(left: str, right: str) -> bool:
                 return True
         return a_base == b_base
     return matches_owned_pattern(a_base, b) or matches_owned_pattern(b_base, a)
-
-
-def validate_plan(
-    plan: Mapping[str, Any],
-    *,
-    allow_contract: bool = False,
-    allow_preparation: bool = False,
-    workflow_version: int = 1,
-    model_policy: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Normalize a non-overlapping task DAG into stable topological order."""
-    del allow_contract, allow_preparation
-    from .execution_plan import normalize_execution_plan
-
-    return normalize_execution_plan(plan, workflow_version=workflow_version, model_policy=model_policy)
 
 
 def _normalize_plan_tasks(raw_plan: Mapping[str, Any]) -> list[dict[str, Any]]:

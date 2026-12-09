@@ -177,8 +177,7 @@ def index_jar(path, expected_sha256):
 
 def index_frozen_dependencies(root, refs):
     """Index only the authenticated seed, never silently promote a Gradle cache."""
-    from .dependency_build import REPOSITORY
-    from .dependency_cache import verify_repository
+    from .dependency_cache import REPOSITORY, verify_repository
     from .evidence import verified_path, file_digest
     root = Path(root)
     ref = refs.get('dependency_repository')

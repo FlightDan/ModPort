@@ -826,7 +826,21 @@ def install_handoff(
     }
 
 
+def validate_handoff_request(manifest: Mapping[str, Any], request: Mapping[str, Any]) -> None:
+    source = manifest["source"]
+    prior = source["request"]
+    if request.get("source_revision") != source["source_commit"]:
+        raise ValueError("artifact handoff requires its exact baseline source commit")
+    for key in (
+        "mod_id", "source_repository", "source_minecraft", "target_minecraft",
+        "source_loader", "target_loader", "source_loader_version",
+        "target_loader_version", "source_java", "target_java", "mdk_revision",
+    ):
+        if request.get(key) != prior.get(key):
+            raise ValueError(f"artifact handoff request differs from its provenance: {key}")
+
+
 __all__ = [
     "MAX_FILE_BYTES", "MAX_HANDOFF_BYTES", "MAX_TREE_ENTRIES", "SCHEMA", "VERSION",
-    "install_handoff", "prepare_handoff", "validate_handoff",
+    "install_handoff", "prepare_handoff", "validate_handoff", "validate_handoff_request",
 ]

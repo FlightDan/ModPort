@@ -138,7 +138,7 @@ def _is_unrecoverable_failure(obs: Mapping[str, Any]) -> bool:
 
 
 def _driver_history_process_alive(obs: Mapping[str, Any]) -> bool:
-    from .run_monitor import driver_namespace_match, process_identity_state
+    from .platform_runtime import driver_namespace_match, process_identity_state
 
     hist = obs.get("driver_history")
     if not isinstance(hist, Mapping):
@@ -192,7 +192,7 @@ def publish_observation_binding(header: Mapping[str, Any], runtime: Any = None) 
 
 def _execution_liveness(root: Path, header: Mapping[str, Any], value: dict[str, Any]) -> str | None:
     """Add bounded read-only process facts without changing Run lifecycle state."""
-    from .run_monitor import process_identity_state, read_run_availability
+    from .lifecycle import read_run_availability
 
     now = time.time()
     items = [item for group in value.get("stages", {}).values() for item in group.get("items", [])]
@@ -215,13 +215,10 @@ def _execution_liveness(root: Path, header: Mapping[str, Any], value: dict[str, 
     value["sdk_state"] = value.get("sdk_state", value["status"])
     if active and value["status"] not in TERMINAL:
         try:
-            from .execution_progress import read_execution_progress
-
             observed = read_run_availability(root, header["run_id"], sample_limit=100, effect_scan_limit=0)
             value["sdk_state"] = observed.run_state
             value["sdk_observed_at"] = observed.observed_at
             summaries = {item.execution_id: item for item in observed.summaries}
-            until = time.monotonic() + 0.3
             for item in active[:16]:
                 summary = summaries.get(item.get("execution_id"))
                 if summary is None or summary.task_id != item["id"]:
@@ -231,21 +228,6 @@ def _execution_liveness(root: Path, header: Mapping[str, Any], value: dict[str, 
                 if summary.state != "running":
                     item["sdk_active_agents"] = item["active_agents"] = 0
                     item["worker_process"]["reason"] = "sdk_execution_not_running"
-                    continue
-                if until - time.monotonic() <= 0 or observed.snapshot_consistency == "concurrent_change":
-                    item["worker_process"]["reason"] = "observation_budget_or_consistency_unknown"
-                    continue
-                prog = read_execution_progress(root, summary.execution_id) if summary.execution_id else None
-                w_pid = prog.get("worker_pid") if isinstance(prog, dict) else None
-                w_birth = prog.get("worker_birth") if isinstance(prog, dict) else None
-                if isinstance(w_pid, int) and w_pid > 0 and isinstance(w_birth, str) and w_birth:
-                    alive = process_identity_state(w_pid, w_birth)
-                    if alive is True:
-                        item["worker_process"] = {"state": "alive", "reason": "worker_pid_verified", "identity": {"pid": w_pid, "birth": w_birth}, "observed_at": now}
-                        item["active_agents"] = 1
-                    elif alive is False:
-                        item["worker_process"] = {"state": "exited", "reason": "sdk_process_exit_observed", "identity": {"pid": w_pid, "birth": w_birth}, "observed_at": now}
-                        item["active_agents"] = 0
         except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as error:
             value["execution_observation_error"] = f"{type(error).__name__}: {str(error)[:1000]}"
     live = sum(item["active_agents"] == 1 for item in active)
@@ -265,12 +247,12 @@ def _execution_liveness(root: Path, header: Mapping[str, Any], value: dict[str, 
 
 def note_desktop_error(header: Mapping[str, Any], phase: str, error: BaseException, *, revision: Any = None) -> None:
     try:
-        from .telemetry import record_event, redact
+        import warnings
+        from .telemetry import redact
 
-        record_event(
-            header["run_dir"], f"desktop-error:{header['run_id']}:{phase}:{revision}",
-            "desktop.error", {"phase": phase, "error_type": type(error).__name__, "detail": redact(str(error))},
-            run_id=header["run_id"],
+        warnings.warn(
+            f"desktop.{phase} error ({header.get('run_id')}, rev={revision}): {type(error).__name__}: {redact(str(error))}",
+            RuntimeWarning,
         )
     except Exception:
         pass
@@ -582,7 +564,7 @@ class DesktopState:
                 "observed_at": 0, "workflow_version": header["definition"]["workflow_version"],
             }
         if value.get("execution_run_id", value.get("id")) != header["run_id"]:
-            from .run_monitor import read_run_availability
+            from .lifecycle import read_run_availability
             try:
                 observed = read_run_availability(root, header["run_id"], sample_limit=0, effect_scan_limit=0)
                 current_state = "waiting" if observed.run_state not in TERMINAL and observed.open_waits else observed.run_state
@@ -663,69 +645,8 @@ def group_for_stage(stage: str) -> str:
     return "preparation"
 
 
-def _publish_monitor_status(header: Mapping[str, Any], snapshot: Mapping[str, Any], now: float) -> bool:
-    from .execution_progress import read_execution_progress
-
-    run_root = Path(header["run_dir"])
-    tasks = snapshot.get("tasks") or {}
-    waits = snapshot.get("waits") or {}
-    app = snapshot.get("application_state") or {}
-    active_samples, progress_rows = [], []
-    active_leases = queued_ready = recovery_req = 0
-    for tid, task in sorted(tasks.items()):
-        atts = (task or {}).get("attempts") or ()
-        if not atts:
-            continue
-        cur = atts[-1]
-        st = str(cur.get("state") or "")
-        if st in {"running", "leased"}:
-            active_leases += 1
-            exec_id = str((cur.get("command") or {}).get("execution_id") or "")[:128]
-            if len(active_samples) < 8:
-                active_samples.append({"task_id": tid[:256], "execution_id": exec_id, "state": st})
-            if exec_id and len(progress_rows) < 8:
-                prog_doc = read_execution_progress(run_root, exec_id)
-                if isinstance(prog_doc, dict):
-                    progress_rows.append(prog_doc)
-        elif st in {"queued", "pending_dispatch"}:
-            queued_ready += 1
-        elif st == "recovery_required":
-            recovery_req += 1
-    open_waits = sum(1 for w in waits.values() if isinstance(w, dict) and w.get("state") == "open")
-    run_state = str(snapshot.get("state") or "running")
-    overall = run_state if run_state in TERMINAL else ("waiting" if open_waits > 0 else ("running" if tasks else "queued"))
-    acc = str(app.get("acceptance_status") or "unverified")
-    err_reason = app.get("terminal_reason") or app.get("stop_reason")
-    monitor_doc = {
-        "run_id": header["run_id"],
-        "generation": int(snapshot.get("generation", 1) or 1),
-        "revision": snapshot.get("revision"),
-        "run_state": run_state, "overall_status": overall, "observed_at": now,
-        "complete": True, "snapshot_consistency": "consistent",
-        "acceptance": {"status": acc if acc in {"unverified", "verified", "failed"} else "unverified", "source": "modport_run_index"},
-        "counts": {"task_count": len(tasks), "active_leases": active_leases, "queued_ready": queued_ready, "open_waits": open_waits, "recovery_required": recovery_req},
-        "active_samples": active_samples, "execution_progress": progress_rows,
-        **({"error": str(err_reason)[:300]} if err_reason else {}),
-    }
-    try:
-        monitor_path = run_root / "artifacts" / "monitor" / "monitor-status.json"
-        if not monitor_path.is_symlink():
-            prev_mon = read_json(monitor_path, limit=524288) if monitor_path.is_file() else None
-            if _is_stale_projection(
-                prev_mon, run_id=header["run_id"], run_id_key="run_id", state_key="run_state", rev_key="revision",
-                new_gen=int(snapshot.get("generation", 1) or 1),
-                new_rev=snapshot.get("revision") if type(snapshot.get("revision")) is int else None,
-                new_state=run_state,
-            ):
-                return False
-            atomic_json(monitor_path, monitor_doc)
-    except (OSError, ValueError):
-        pass
-    return True
-
-
 def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, force: bool = False) -> None:
-    """Publish monotonic read-only desktop-status.json and monitor-status.json projections."""
+    """Publish monotonic read-only desktop-status.json projections."""
     if snapshot.get("run_id", header["run_id"]) != header["run_id"]:
         raise ValueError("desktop snapshot names a different execution Run")
     now = time.time()
@@ -741,8 +662,6 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
     lock_dir = run_root / ".locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     with FileLock(lock_dir / "projection.lock"):
-        if not _publish_monitor_status(header, snapshot, now):
-            return
         state = managed_state(header)
         if state is None:
             return

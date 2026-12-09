@@ -75,19 +75,23 @@ def validate_manifest(manifest: LockedManifest) -> None:
     manifest.validate()
 
 
+from packaging.version import InvalidVersion, Version
+
 _VERSION_PART = re.compile(r"\d+(?:\.\d+)*")
 
 
-def _version_key(version: str) -> tuple[tuple[int, ...], tuple[int, ...], str]:
-    """Sort Minecraft/NeoForge versions without depending on packaging."""
+def _version_key(version: str) -> tuple[int, Any, tuple[int, ...], str]:
+    """Order Minecraft/NeoForge versions via ``packaging.version`` with safe fallback."""
 
     text = version.strip().lower()
-    numbers = _VERSION_PART.search(text)
-    numeric = tuple(int(part) for part in numbers.group(0).split(".")) if numbers else ()
-    suffix_numbers = tuple(int(part) for part in re.findall(r"\d+", text[numbers.end() :] if numbers else ""))
-    # The final text tie-breaker makes selection deterministic for unusual
-    # metadata while keeping normal semver ordering intuitive.
-    return numeric, suffix_numbers, text
+    pep440_candidate = re.sub(r"[-_]?beta\.?(\d*)", lambda m: f"b{m.group(1) or '0'}", text)
+    try:
+        return (1, Version(pep440_candidate), (), text)
+    except InvalidVersion:
+        numbers = _VERSION_PART.search(text)
+        numeric = tuple(int(part) for part in numbers.group(0).split(".")) if numbers else ()
+        suffix_numbers = tuple(int(part) for part in re.findall(r"\d+", text[numbers.end() :] if numbers else ""))
+        return (0, numeric, suffix_numbers, text)
 
 
 def _candidate(value: Any) -> NeoForgeVersionCandidate:

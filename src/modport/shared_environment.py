@@ -19,8 +19,8 @@ import threading
 import time
 from typing import Any
 
-from .atomic_resource import atomic_publish_file, hold_flock
-from .platform_files import assert_host_owned, assert_no_reparse, make_private_directory, safe_open
+from .atomic_resource import atomic_publish_file, hold_flock, read_bounded_bytes, read_bounded_json
+from .platform_files import assert_host_owned, assert_no_reparse, make_private_directory
 from .platform_runtime import capture_started_process, process_birth, spawn_trusted, terminate_tree
 
 
@@ -133,15 +133,36 @@ def _provenance_path(root: Path, value: str) -> Path:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    path = _safe_path(path)
-    descriptor = safe_open(path.parent, path.name)
-    with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-        if os.fstat(stream.fileno()).st_size > 1024 * 1024:
-            raise ValueError("shared environment metadata is too large")
-        value = json.load(stream)
-    if not isinstance(value, dict):
-        raise ValueError("shared environment metadata must be an object")
-    return value
+    return read_bounded_json(_safe_path(path), max_bytes=1024 * 1024, require_object=True)
+
+
+def parse_wrapper_gradle_version(wrapper_properties: Path) -> str | None:
+    """Decode Java .properties continuations/escapes and extract the Gradle version from distributionUrl."""
+    raw = read_bounded_bytes(_safe_path(wrapper_properties), max_bytes=65536).decode("latin-1")
+    lines: list[str] = []
+    pending = ""
+    for physical in raw.splitlines():
+        line = physical.lstrip(" \t\f")
+        pending = (pending + line) if pending else line
+        if (len(pending) - len(pending.rstrip("\\"))) % 2:
+            pending = pending[:-1]
+            continue
+        lines.append(pending)
+        pending = ""
+    if pending:
+        lines.append(pending)
+    for line in lines:
+        stripped = line.lstrip(" \t\f")
+        if not stripped or stripped.startswith(("#", "!")):
+            continue
+        m = re.match(r"distributionUrl(?:\s*[=:]\s*|\s+)(.*)\Z", stripped)
+        if not m:
+            continue
+        val = re.sub(r"\\(.)", r"\1", m.group(1)).strip()
+        vm = re.search(r"/gradle-([A-Za-z0-9.+-]+)-(?:bin|all)\.zip\Z", val)
+        if vm:
+            return vm.group(1)
+    return None
 
 
 @dataclass(frozen=True)
@@ -201,16 +222,7 @@ def shared_environment_layout(
     if not gradle and worktree is not None:
         wrapper = _safe_path(Path(worktree) / "gradle/wrapper/gradle-wrapper.properties")
         if wrapper.is_file():
-            descriptor = safe_open(wrapper.parent, wrapper.name)
-            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
-                text = stream.read(65537)
-            if len(text) > 65536:
-                raise ValueError("Gradle wrapper properties are too large")
-            match = re.search(
-                r"^distributionUrl\s*=.*?/gradle-([A-Za-z0-9.+-]+)-(?:bin|all)\.zip\s*$",
-                text, re.MULTILINE,
-            )
-            gradle = match.group(1) if match else None
+            gradle = parse_wrapper_gradle_version(wrapper)
     gradle_home = cache / "gradle" / _version(gradle) if gradle else None
     minecraft, loader = manifest.get("minecraft_version"), manifest.get("neoforge_version")
     environment = artifacts = project = None
@@ -559,25 +571,25 @@ def _enable_subreaper() -> None:
 
 
 def _cleanup_descendants() -> bool:
-    """Reap a dedicated Linux wrapper's adopted children after group cleanup."""
+    """Reap a dedicated POSIX wrapper's adopted children after group cleanup via psutil."""
     if os.name == "nt":
         return True
-    if not sys.platform.startswith("linux"):
-        return False
+    import psutil
+
     until = time.monotonic() + 5.0
     empty = 0
     while time.monotonic() < until:
         try:
-            children = [int(pid) for pid in Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").read_text().split()]
-        except (OSError, ValueError):
+            children = psutil.Process(os.getpid()).children(recursive=True)
+        except (psutil.Error, OSError):
             return False
-        for pid in children:
+        for child in children:
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
+                child.kill()
+            except (psutil.NoSuchProcess, psutil.Error, OSError):
                 pass
             try:
-                os.waitpid(pid, os.WNOHANG)
+                os.waitpid(child.pid, os.WNOHANG)
             except ChildProcessError:
                 pass
         empty = empty + 1 if not children else 0

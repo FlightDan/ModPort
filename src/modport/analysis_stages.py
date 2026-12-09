@@ -1,4 +1,4 @@
-"""Deterministic source preparation, project topology initialization, and analysis schema validators."""
+"""Deterministic source preparation and project topology initialization steps."""
 
 from __future__ import annotations
 
@@ -10,12 +10,6 @@ from typing import Any
 
 from dispatcher_sdk.workflows import StepContext
 
-from .analysis_contract import (
-    ANALYSIS_SCHEMA_VERSION, CANDIDATE_STATUSES, GAP_KINDS, GAP_STATUSES,
-    HOST_GAP_FIELDS, VERIFICATION_STAGES, encoded_gap_id,
-)
-from .project_gaps import gap_id, license_header_only
-from .skill_tools.scan import knowledge_entries
 from .triad_contracts import triad_step
 
 
@@ -55,151 +49,6 @@ def validate_preparation(data: dict[str, Any], baseline: Path, request: Mapping[
         if not supported:
             raise ValueError(f"{field} has no matching fixed-source line")
     return data
-
-
-def _validate_project_gap(row: dict[str, Any], baseline: Path | None) -> None:
-    gap_id(row)
-    for field in ("entry_id", "gap_id", "question", "existing_answer", "missing_information"):
-        if not isinstance(row.get(field), str) or not row[field].strip():
-            raise ValueError(f"project gap requires concrete {field}")
-    locations = row.get("usage_locations")
-    if not isinstance(locations, list) or (row["applicable"] and not locations):
-        raise ValueError("applicable project gap requires usage_locations")
-    for loc in locations:
-        if not isinstance(loc, dict):
-            raise ValueError("invalid usage location")
-        rel, line = loc.get("path"), loc.get("line")
-        if (not isinstance(rel, str) or not rel or Path(rel).is_absolute()
-                or any(p in ("", ".", "..") for p in rel.split("/")) or "\\" in rel
-                or type(line) is not int or line < 1 or baseline is None):
-            raise ValueError("invalid usage location path or line")
-        path = baseline / rel
-        if path.resolve() != path.absolute() or not path.is_file():
-            raise ValueError("usage location file unavailable")
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if line > len(lines):
-            raise ValueError("usage location line unavailable")
-        sym = loc.get("symbol")
-        if sym is not None and (not isinstance(sym, str) or not sym.strip() or sym not in lines[line - 1]):
-            raise ValueError("usage location symbol not present on referenced line")
-    if row["status"] == "not_applicable":
-        scope = row.get("checked_scope")
-        if not isinstance(scope, list) or not scope or any(not isinstance(i, str) or not i.strip() for i in scope):
-            raise ValueError("not_applicable requires checked_scope")
-        if locations or row.get("used") is True or row.get("usage_status") == "used":
-            raise ValueError("not_applicable conflicts with used evidence")
-    if row.get("applicability_disputed") and row["status"] != "unresolved":
-        raise ValueError("disputed applicability requires independent review")
-
-
-def analysis_catalog(scan: Mapping[str, Any], historical_rows: tuple[Any, ...] | list[Any] = ()) -> list[dict[str, Any]]:
-    entries: dict[tuple[str, str], int | None] = {}
-    for skill, value in scan["skills"].items():
-        for index, item in enumerate(value["report"]["known_gaps"]):
-            for entry in knowledge_entries({"known_gaps": [item]}):
-                entries[(skill, entry["id"])] = index
-        for entry in value["report"].get("knowledge_entries", []):
-            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                entries.setdefault((skill, entry["id"]), None)
-    historical = {row.get("gap_id"): (row.get("kind"), row.get("skill"), row.get("entry_id")) for row in historical_rows if isinstance(row, dict) and row.get("gap_id")}
-    return [
-        {
-            "skill": skill, "index": index, "entry_id": entry,
-            "gap_ids": [
-                encoded_gap_id(k, skill, entry) if (f"{k}:{skill}:{entry}" in historical and historical[f"{k}:{skill}:{entry}"] != (k, skill, entry)) else f"{k}:{skill}:{entry}"
-                for k in GAP_KINDS
-            ],
-        }
-        for (skill, entry), index in sorted(entries.items())
-    ]
-
-
-def validate_analysis(data: dict[str, Any], scan: Mapping[str, Any], baseline: Path | None = None, *, strict: bool = False) -> list[dict[str, Any]]:
-    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != ANALYSIS_SCHEMA_VERSION:
-        raise ValueError(f"analysis.schema_version: expected integer {ANALYSIS_SCHEMA_VERSION}")
-    blockers: list[dict[str, Any]] = []
-    for section, source_key in (("candidates", "findings"), ("gap_assessments", "known_gaps")):
-        rows = data.get(section)
-        if not isinstance(rows, list):
-            raise ValueError(f"analysis.{section}: expected array")
-        expected: set[Any] = {(kind, idx) for kind, val in scan["skills"].items() for idx, _ in enumerate(val["report"][source_key])}
-        entry_indexes: dict[tuple[str, str], int] = {}
-        if section == "gap_assessments":
-            for sname, val in scan["skills"].items():
-                for sidx, item in enumerate(val["report"][source_key]):
-                    for entry in (knowledge_entries({"known_gaps": [item]}) if strict else [item]):
-                        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                            entry_indexes[(sname, entry["id"])] = sidx
-            if strict:
-                expected = set(entry_indexes)
-        required = set(expected)
-        optional_entries = {(sname, e["id"]) for sname, val in scan["skills"].items() for e in val["report"].get("knowledge_entries", []) if isinstance(e, dict) and isinstance(e.get("id"), str)}
-        seen, seen_gap_ids, seen_gap_kinds = set(), set(), set()
-        for pos, row in enumerate(rows):
-            if not isinstance(row, dict):
-                raise ValueError(f"analysis.{section}[{pos}]: expected object")
-            skill, index = row.get("skill"), row.get("index")
-            if section == "gap_assessments":
-                if HOST_GAP_FIELDS.intersection(row):
-                    raise ValueError(f"analysis.{section}[{pos}]: host-owned fields forbidden")
-                entry = row.get("entry_id")
-                matches = [k for k in entry_indexes.keys() | optional_entries if k[1] == entry]
-                if skill is None and len(matches) == 1:
-                    skill = matches[0][0]
-                if (skill, entry) in entry_indexes:
-                    sidx = entry_indexes[(skill, entry)]
-                    if index is not None and index != sidx:
-                        raise ValueError("entry_id conflicts with legacy scan identity")
-                    index = sidx
-                elif strict and isinstance(entry, str) and ((skill, entry) in optional_entries or row.get("new_entry") is True):
-                    skill, index = skill or "project", (index if type(index) is int else 0)
-                    expected.add((skill, entry))
-                if strict and len({n for n, _ in matches}) > 1 and row.get("gap_id") not in (f"{row.get('kind')}:{skill}:{entry}", encoded_gap_id(row.get("kind"), skill, entry)):
-                    raise ValueError("colliding catalog entry requires gap_id=kind:skill:entry_id")
-            if not isinstance(skill, str) or type(index) is not int:
-                raise ValueError(f"analysis.{section}[{pos}]: expected skill string and index integer")
-            strict_gap = strict and section == "gap_assessments"
-            identity = (skill, row.get("entry_id")) if strict_gap else (skill, index)
-            if identity not in expected or (identity in seen and not strict_gap):
-                raise ValueError(f"analysis.{section}[{pos}]: duplicate or unknown scan identity")
-            if strict_gap:
-                sem = (skill, row.get("entry_id"), row.get("kind"))
-                if sem in seen_gap_kinds:
-                    raise ValueError("duplicate gap kind for catalog entry")
-                seen_gap_kinds.add(sem)
-                st_id = gap_id(row)
-                if st_id in seen_gap_ids:
-                    raise ValueError("duplicate gap_id")
-                seen_gap_ids.add(st_id)
-            ev = row.get("evidence")
-            if not isinstance(ev, list) or not ev or any(not isinstance(i, str) or not i.strip() for i in ev):
-                raise ValueError("evidence must be nonempty array of nonblank strings")
-            if row.get("status") not in (GAP_STATUSES if section == "gap_assessments" else CANDIDATE_STATUSES):
-                raise ValueError(f"invalid status {row.get('status')!r}")
-            if section == "gap_assessments":
-                if type(row.get("applicable")) is not bool:
-                    raise ValueError("applicable must be boolean")
-                if (row["applicable"] and row["status"] == "not_applicable") or (not row["applicable"] and row["status"] != "not_applicable"):
-                    raise ValueError("applicable conflicts with status")
-                if row.get("kind") not in GAP_KINDS:
-                    raise ValueError("kind must be knowledge or verification")
-                allowed_stages = ("mod_analysis",) if row["kind"] == "knowledge" else VERIFICATION_STAGES
-                if row.get("resolution_stage") not in allowed_stages:
-                    raise ValueError(f"resolution_stage must be one of {allowed_stages}")
-                for fld in ("closure_criteria", "affected_tasks"):
-                    vals = row.get(fld)
-                    if not isinstance(vals, list) or (row["applicable"] and not vals) or any(not isinstance(v, str) or not v.strip() for v in vals):
-                        raise ValueError(f"{fld} must be string array")
-                if strict:
-                    _validate_project_gap(row, baseline)
-                    row.setdefault("skill", skill)
-                    row.setdefault("index", index)
-                if row["applicable"] and row["status"] == "unresolved" and not license_header_only(row) and row["kind"] == "knowledge":
-                    blockers.append(row)
-            seen.add(identity)
-        if not required.issubset(seen):
-            raise ValueError(f"analysis.{section}: omitted scan identities {sorted(required - seen)!r}")
-    return blockers
 
 
 _LOADER_PATS = (

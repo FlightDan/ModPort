@@ -42,8 +42,6 @@ from modport.opencode_provider import (
     ModPortModelClient,
     is_non_transient_provider_failure,
     managed_provider_config,
-    opencode_context_config,
-    provider_catalog_from_cli,
     provider_failure_kind,
     resolve_model_id,
 )
@@ -223,15 +221,6 @@ class MountedAgentControlTests(unittest.TestCase):
                 app.close()
 
     def test_live_opencode_1_19_6_loopback_and_supervisor_readonly_cache_mounts(self) -> None:
-        exe = Path("/root/modport/build/desktop/tools/opencode")
-        if exe.is_file():
-            cli_out = subprocess.check_output([str(exe), "models", "--verbose"], text=True, timeout=20)
-            catalog = provider_catalog_from_cli(cli_out)
-            self.assertGreater(len(catalog), 0)
-        else:
-            snippet = 'bailian/mock-model\n{"id": "mock-model", "limit": {"context": 128000, "output": 8192}}\n'
-            self.assertIn("bailian", provider_catalog_from_cli(snippet))
-
         class _MockLLMHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 return None
@@ -358,24 +347,6 @@ class MountedAgentControlTests(unittest.TestCase):
             server.server_close()
 
     def test_opencode_context_policy_overlay_written_and_stripped(self) -> None:
-        overlay = opencode_context_config("bailian/deepseek-v4-flash-0731")
-        self.assertEqual({"auto": True, "prune": True, "reserved": 20000}, overlay["compaction"])
-        self.assertEqual(
-            {"context": 272000, "input": 240000, "output": 32000},
-            overlay["provider"]["bailian"]["models"]["deepseek-v4-flash-0731"]["limit"],
-        )
-
-        capped = opencode_context_config(
-            "custom/small-model",
-            {"max_tokens": 272000, "max_output_tokens": 32000, "compaction": {"mode": "native", "reserved_tokens": 20000}},
-            providers={"custom": {"models": {"small-model": {"limit": {"context": 64000, "input": 48000, "output": 16000}}}}},
-        )
-        self.assertEqual(
-            {"context": 64000, "input": 48000, "output": 16000},
-            capped["provider"]["custom"]["models"]["small-model"]["limit"],
-        )
-        self.assertEqual(20000, capped["compaction"]["reserved"])
-
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "run"
             root.mkdir()

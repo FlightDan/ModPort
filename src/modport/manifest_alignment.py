@@ -8,7 +8,10 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import struct
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib  # type: ignore[no-redef]
 from typing import Any
 from zipfile import BadZipFile, ZipFile
 
@@ -27,8 +30,8 @@ _PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z0-9_.-]+)\}")
 _FML_RUNTIME_PLACEHOLDERS = frozenset({
     "file.jarVersion", "global.mcVersion", "global.neoForgeVersion", "global.forgeVersion",
 })
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+from .jvm_ast import JvmSourceFacts, extract_jvm_manifest_facts
 
 _DATAPACK_SINGULAR_MAP: tuple[tuple[str, str, bool], ...] = (
     ("tags/blocks/", "tags/block", True),
@@ -106,35 +109,6 @@ _TYPE_ARG_KIND_MAP: dict[str, str] = {
     "FluidType": "fluid_type",
 }
 
-_DEFERRED_DECL_RE = re.compile(
-    r"\bDeferredRegister(?:\.(?P<subhelper>Blocks|Items|DataComponents|Entities))?"
-    r"(?:\s*<(?P<type_arg>(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*)>)?\s+(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
-    r"(?:[A-Za-z0-9_.]+\s*\.\s*)?(?P<factory>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<args>[^;{}]{0,300})\)",
-    re.DOTALL,
-)
-_KOTLIN_DEFERRED_DECL_RE = re.compile(
-    r"\b(?:val|var)\s+(?P<var>[A-Za-z_][A-Za-z0-9_]*)\b(?:"
-    r"\s*:\s*DeferredRegister(?:\.(?P<subhelper>Blocks|Items|DataComponents|Entities))?"
-    r"(?:\s*<(?P<type_arg>(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*)>)?\s*=\s*"
-    r"(?:[A-Za-z0-9_.]+\s*\.\s*)?(?P<factory>[A-Za-z_][A-Za-z0-9_]*)"
-    r"|\s*=\s*DeferredRegister(?:\.(?P<subhelper2>Blocks|Items|DataComponents|Entities))?"
-    r"\s*\.\s*(?P<factory2>[A-Za-z_][A-Za-z0-9_]*)"
-    r")\s*\((?P<args>[^\n;{}]{0,300})\)",
-)
-_REGISTER_CALL_RE = re.compile(
-    r"(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*"
-    r"(?P<method>register(?:SimpleBlockItem|SimpleBlock|SimpleItem|Block|Item)?)\s*\(\s*"
-    r"(?P<first_arg>[^,)\n]{1,200}?)\s*(?P<delim>[,)])",
-)
-_LITERAL_STR_RE = re.compile(r'^"([a-z0-9_./-]+)"\s*$')
-_CONST_STR_RE = re.compile(
-    r"\b(?:(?:static\s+final|final\s+static)\s+String|const\s+val)\s+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*String)?\s*=\s*\"(?P<val>[a-z0-9_./-]+)\""
-)
-_CONST_REF_RE = re.compile(r"^(?:(?P<qual>[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)$")
-_OUTER_TYPE_RE = re.compile(r"^\s*(?:[A-Za-z0-9_.]+\.)?([A-Za-z_][A-Za-z0-9_]*)")
-_DATAGEN_HINT_RE = re.compile(r"\b(?:GatherDataEvent|implements\s+DataProvider|extends\s+[A-Za-z0-9_]*Provider)\b")
-_GAMETEST_HINT_RE = re.compile(r"(?:@GameTest\b|RegisterGameTestsEvent\b)")
 _FORBIDDEN_FORGE_RE = re.compile(r"net\.minecraftforge", re.IGNORECASE)
 _CLIENT_CLASS_PREFIXES = (
     "net/minecraft/client/",
@@ -603,14 +577,10 @@ def normalize_asset_path(rel_under_ns: str) -> tuple[str, str] | None:
     return None
 
 
-def _strip_comments(source: str) -> str:
-    return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", source))
-
-
 def _infer_registry_kind(
     subhelper: str | None,
     factory: str,
-    args: str,
+    arg_identifiers: Sequence[str],
     var_name: str,
     type_arg: str | None = None,
 ) -> str:
@@ -622,14 +592,12 @@ def _infer_registry_kind(
         return "data_component_type"
     if subhelper == "Entities" or factory == "createEntities":
         return "entity_type"
-    upper_args = args.upper()
+    upper_args = {ident.upper() for ident in arg_identifiers}
     for token, kind in _REGISTRY_TOKEN_MAP.items():
-        if re.search(rf"(?<![A-Z0-9_]){re.escape(token)}(?![A-Z0-9_])", upper_args):
+        if token in upper_args:
             return kind
-    if type_arg:
-        match = _OUTER_TYPE_RE.match(type_arg)
-        if match and match.group(1) in _TYPE_ARG_KIND_MAP:
-            return _TYPE_ARG_KIND_MAP[match.group(1)]
+    if type_arg and type_arg in _TYPE_ARG_KIND_MAP:
+        return _TYPE_ARG_KIND_MAP[type_arg]
     upper_var = var_name.upper()
     for token, kind in _REGISTRY_TOKEN_MAP.items():
         if token in upper_var:
@@ -807,7 +775,7 @@ def extract_tree_manifest(
     has_datagen_providers = False
     has_native_gametests = [False]
     java_kotlin_files = 0
-    main_sources: list[tuple[str, str]] = []
+    main_sources: list[tuple[str, JvmSourceFacts]] = []
     qualified_consts: dict[tuple[str, str], str | None] = {}
     unambiguous_consts: dict[str, str | None] = {}
 
@@ -833,18 +801,16 @@ def extract_tree_manifest(
 
             if fname.endswith((".java", ".kt")) and size <= MAX_TEXT_FILE_BYTES:
                 text = fpath.read_text(encoding="utf-8", errors="replace")
-                if "gametest" in rel_parts or _GAMETEST_HINT_RE.search(text):
+                facts = extract_jvm_manifest_facts(text, is_kotlin=fname.endswith(".kt"))
+                if "gametest" in rel_parts or facts.has_gametest_hint:
                     has_native_gametests[0] = True
                 if _is_main_source_file(rel_parts):
                     java_kotlin_files += 1
-                    cleaned = _strip_comments(text)
-                    if _DATAGEN_HINT_RE.search(cleaned):
+                    if facts.has_datagen_hint:
                         has_datagen_providers = True
-                    main_sources.append((rel_posix, cleaned))
+                    main_sources.append((rel_posix, facts))
                     file_stem = PurePosixPath(rel_posix).stem
-                    for const_match in _CONST_STR_RE.finditer(cleaned):
-                        cname = const_match.group("name")
-                        cval = const_match.group("val")
+                    for cname, cval in facts.string_constants:
                         qkey = (file_stem, cname)
                         if qkey not in qualified_consts:
                             qualified_consts[qkey] = cval
@@ -905,49 +871,38 @@ def extract_tree_manifest(
                             invalid_json_paths.append(rel_posix)
                     break
 
-    for rel_posix, cleaned in main_sources:
+    for rel_posix, facts in main_sources:
         file_stem = PurePosixPath(rel_posix).stem
         receivers: dict[str, str] = {}
-        for pattern in (_DEFERRED_DECL_RE, _KOTLIN_DEFERRED_DECL_RE):
-            for m in pattern.finditer(cleaned):
-                gd = m.groupdict()
-                var_name = gd["var"]
-                subhelper = gd.get("subhelper") or gd.get("subhelper2")
-                factory = gd.get("factory") or gd.get("factory2") or ""
-                receivers[var_name] = _infer_registry_kind(
-                    subhelper,
-                    factory,
-                    gd["args"],
-                    var_name,
-                    type_arg=gd.get("type_arg"),
-                )
+        for decl in facts.deferred_decls:
+            receivers[decl.var_name] = _infer_registry_kind(
+                decl.subhelper,
+                decl.factory,
+                decl.arg_identifiers,
+                decl.var_name,
+                type_arg=decl.type_arg,
+            )
         if not receivers:
             continue
-        for call in _REGISTER_CALL_RE.finditer(cleaned):
-            var_name = call.group("var")
-            if var_name not in receivers:
+        for call in facts.register_calls:
+            if call.var_name not in receivers:
                 continue
-            if call.group("method") == "register" and call.group("delim") == ")":
+            if call.method == "register" and call.arg_count <= 1:
                 # 1-arg DeferredRegister.register(IEventBus) binds the register to the mod bus, not a game entry.
                 continue
-            first_arg = call.group("first_arg").strip()
-            kind = _infer_call_kind(receivers[var_name], call.group("method"))
-            lit = _LITERAL_STR_RE.match(first_arg)
-            entry_name: str | None = lit.group(1) if lit else None
-            if entry_name is None:
-                const_ref = _CONST_REF_RE.match(first_arg)
-                if const_ref:
-                    qual = const_ref.group("qual")
-                    cname = const_ref.group("name")
-                    lookup_stem = qual if (qual and qual != "this") else file_stem
-                    entry_name = qualified_consts.get((lookup_stem, cname))
-                    if entry_name is None:
-                        entry_name = unambiguous_consts.get(cname)
+            kind = _infer_call_kind(receivers[call.var_name], call.method)
+            entry_name: str | None = call.literal_arg
+            if entry_name is None and call.const_ref is not None:
+                qual, cname = call.const_ref
+                lookup_stem = qual if (qual and qual != "this") else file_stem
+                entry_name = qualified_consts.get((lookup_stem, cname))
+                if entry_name is None:
+                    entry_name = unambiguous_consts.get(cname)
             if entry_name:
                 by_category.setdefault(kind, set()).add(entry_name)
                 all_entry_names.add(entry_name)
             else:
-                dynamic_registrations.append(f"{var_name}.{call.group('method')}@{rel_posix}")
+                dynamic_registrations.append(f"{call.var_name}.{call.method}@{rel_posix}")
 
     return {
         "schema_version": 1,

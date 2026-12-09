@@ -15,7 +15,6 @@ from dispatcher_sdk.workflows import DirtyWorkspaceError, GitMergeConflictError
 
 from modport import Budget, MigrationOperations, MigrationRequest
 from modport.agent_runtime import StructuredRoleAdapter
-from modport.cleanup import _project_cleanup_workspace, validate_cleanup_changed_paths
 from modport.development import step_development_integrate
 from modport.producer_evidence import (
     MAX_EVIDENCE_BYTES,
@@ -235,40 +234,6 @@ class DevelopmentIntegrationMergeTests(unittest.TestCase):
 
 
 class CleanupEphemeralContractTests(unittest.TestCase):
-    def test_project_cleanup_workspace_accepts_contained_ephemeral_workspace_and_rejects_symlinks_or_outside(self) -> None:
-        with TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            root = base / "run"
-            ephem = root / ".modport/sdk/.sdk/workspaces/clean-1/workspace"
-            ephem.mkdir(parents=True)
-            self.assertEqual(ephem, _project_cleanup_workspace(root, ephem))
-            outside = base / "outside"
-            outside.mkdir()
-            with self.assertRaisesRegex(ValueError, "outside isolated Run workspaces"):
-                _project_cleanup_workspace(root, outside)
-            link = root / "workspaces/link-ws"
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(ephem, target_is_directory=True)
-            with self.assertRaisesRegex(ValueError, "non-symlink"):
-                _project_cleanup_workspace(root, link)
-
-    def test_validate_cleanup_changed_paths_enforces_protected_boundaries(self) -> None:
-        allowed = validate_cleanup_changed_paths(
-            ["src/Example.java", ".modport/code-cleanup.md", ".modport/final-cleanup.md"],
-            protected_paths=["src/frozen/Contract.java"],
-        )
-        self.assertEqual([".modport/code-cleanup.md", ".modport/final-cleanup.md", "src/Example.java"], allowed)
-        for forbidden in (
-            ".modport/in/locked-manifest.json",
-            ".modport/evidence/test.json",
-            ".modport/functional-contract.json",
-            "gradle/wrapper/gradle-wrapper.jar",
-            "src/frozen/Contract.java",
-            "../escape.java",
-        ):
-            with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
-                validate_cleanup_changed_paths([forbidden], protected_paths=["src/frozen/Contract.java"])
-
     def test_structured_role_adapter_cleanup_roles_extract_summaries_and_harvest_cleanly(self) -> None:
         with TemporaryDirectory() as tmp:
             root, base_sha = make_run_root(Path(tmp), run_id="r-cleanup", files={"src/Example.java": "class Example {}\n"})

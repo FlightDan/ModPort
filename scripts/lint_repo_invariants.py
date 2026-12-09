@@ -22,11 +22,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Rule 1: target modules where unsolicited hash/checksum/fingerprint gates are forbidden
 NO_HASH_IMPORT_MODULES = (
     "src/modport/client_harness.py",
-    "src/modport/author_contracts.py",
+    "src/modport/contracts.py",
 )
 NO_HASH_GATE_MODULES = (
     "src/modport/client_harness.py",
-    "src/modport/author_contracts.py",
+    "src/modport/contracts.py",
     "src/modport/prompts.py",
     "src/modport/neoforge_probe.py",
     "src/modport/manifest_alignment.py",
@@ -104,7 +104,6 @@ SDK_DATABASE_NAMES = (
     "state.sqlite3",
 )
 MODPORT_OWNED_DB_NAMES = (
-    "audit.sqlite3",
     "desktop.sqlite3",
     "context-graph.sqlite3",
     "wiki-graph.sqlite3",
@@ -372,43 +371,6 @@ def check_no_unsolicited_hash_verification(root: Path, *, check_runtime: bool = 
                 violations.append(
                     Violation(rule, rel_path, lineno, f"invariant enforcement must not import '{mod}'")
                 )
-
-    # 1d. Import-time runtime check on characterization_evidence_schema(workflow_version=1)
-    if check_runtime and (root / "src" / "modport" / "author_contracts.py").is_file():
-        src_dir = str((root / "src").resolve())
-        inserted = src_dir not in sys.path
-        if inserted:
-            sys.path.insert(0, src_dir)
-        try:
-            from modport.author_contracts import characterization_evidence_schema
-
-            schema = characterization_evidence_schema(workflow_version=1)
-            if "source_fingerprint" in schema.get("runtime_required_record_fields", ()):
-                violations.append(
-                    Violation(
-                        rule,
-                        "src/modport/author_contracts.py",
-                        None,
-                        "workflow v1 runtime_required_record_fields must not require 'source_fingerprint'",
-                    )
-                )
-            runtime_req = schema.get("record_schemas", {}).get("runtime", {}).get("required", ())
-            if "source_fingerprint" in runtime_req:
-                violations.append(
-                    Violation(
-                        rule,
-                        "src/modport/author_contracts.py",
-                        None,
-                        "workflow v1 record_schemas.runtime.required must not require 'source_fingerprint'",
-                    )
-                )
-        except Exception as exc:
-            violations.append(
-                Violation(rule, "src/modport/author_contracts.py", None, f"runtime schema check failed: {exc}")
-            )
-        finally:
-            if inserted and src_dir in sys.path:
-                sys.path.remove(src_dir)
 
     return violations
 

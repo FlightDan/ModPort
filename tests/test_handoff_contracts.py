@@ -15,12 +15,10 @@ from dispatcher_sdk.workflows.convergence import apply_unified_decision
 from dispatcher_sdk.workspace import BlobStore, GitStore
 
 from modport.agent_runtime import StructuredRoleAdapter
-from modport.build_environment import _resolve_artifact_ref, discover_package_jars
-from modport.cleanup import validate_cleanup_changed_paths
+from modport.build_environment import discover_package_jars
 from modport.desktop_driver import _result_marker
 from modport.deterministic_stages import step_migration_inventory
 from modport.development import _normalize_plan_tasks, step_development_integrate, step_implementation
-from modport.execution_plan import _fallback_report, normalize_execution_plan, retain_inventory_issues
 from modport.goal_planning import step_goal_prepare
 from modport.lifecycle import read_business_progress_key_readonly
 from modport.models import Budget, MigrationRequest
@@ -469,26 +467,6 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
             self.assertGreaterEqual(len(coder_atts), 2)
 
 
-class RubricReferenceSelectionTests(unittest.TestCase):
-    def test_artifact_resolver_reads_only_selected_reference_and_rejects_missing_ref(self) -> None:
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "artifacts").mkdir()
-            rubric = {
-                "rubric_id": "selected-host-rubric",
-                "rubric_version": 7,
-                "requirements": ["preserve this actual host requirement"],
-            }
-            (root / "artifacts/rubric.json").write_text(json.dumps(rubric), encoding="utf-8")
-            refs = {f"historical:{index}": {"path": f"artifacts/retired-{index}.json"} for index in range(1000)}
-            refs["acceptance_rubric"] = {"path": "artifacts/rubric.json"}
-            resolved_path, resolved_ref = _resolve_artifact_ref(root, refs["acceptance_rubric"], "acceptance_rubric")
-            self.assertEqual(rubric, json.loads(resolved_path.read_text(encoding="utf-8")))
-            self.assertEqual("artifacts/rubric.json", resolved_ref["path"])
-            with self.assertRaisesRegex(ValueError, "required artifact ref is missing: acceptance_rubric"):
-                _resolve_artifact_ref(root, None, "acceptance_rubric")
-
-
 class OutputSnapshotTests(unittest.TestCase):
     def test_blob_store_same_basename_outputs_keep_distinct_task_relative_paths(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -523,7 +501,7 @@ class HandoffContractMatrixTests(unittest.TestCase):
         self.assertIsNone(mutate_snapshot_payload("none"))
         self.assertEqual({"status": "completed", "outputs": {}, "detail": ""}, mutate_snapshot_payload("empty_outputs"))
 
-    def test_normalize_execution_plan_defaults_null_dependencies_and_preserves_fallback_context(self) -> None:
+    def test_normalize_plan_tasks_defaults_null_dependencies(self) -> None:
         raw = {
             "schema_version": 1,
             "tasks": [
@@ -536,13 +514,8 @@ class HandoffContractMatrixTests(unittest.TestCase):
                 }
             ],
         }
-        plan = normalize_execution_plan(raw)
-        self.assertEqual([], plan["tasks"][0]["dependencies"])
-        report = _fallback_report({"tasks": [{"id": "t1"}]}, "Fallback summary")
-        self.assertIn("Fallback summary", report)
-        self.assertIn("t1", report)
-        self.assertEqual("Only objective", _fallback_report([], "Only objective"))
-        self.assertEqual("Only objective", _fallback_report({}, "Only objective"))
+        tasks = _normalize_plan_tasks(raw)
+        self.assertEqual([], tasks[0]["dependencies"])
 
     def test_deterministic_inventory_emits_issues_for_scan_findings_gaps_and_failed_compile(self) -> None:
         with TemporaryDirectory() as raw:
@@ -600,9 +573,6 @@ class HandoffContractMatrixTests(unittest.TestCase):
             self.assertTrue(any("gap:platform:gap.network" == iid for iid in issue_ids))
             self.assertFalse(any("gap.skip" in iid for iid in issue_ids))
             self.assertIn("early_compile:javac_missing_symbol", issue_ids)
-
-            plan = retain_inventory_issues({"tasks": [{"id": "t1", "objective": "Do work", "issue_ids": []}]}, {"migration_inventory": inv_doc})
-            self.assertEqual(4, len(plan["issue_coverage"]["omitted_issue_ids"]))
 
     def test_implementation_normalizes_plan_units_topological_order_and_rejects_cycles(self) -> None:
         topo = _normalize_plan_tasks(
@@ -677,7 +647,7 @@ class HandoffContractMatrixTests(unittest.TestCase):
                 out = adapter._finalize_output(req, dec_obj.to_dict())
                 self.assertEqual(act, Decision.coerce(out).action)
 
-    def test_discover_package_jars_subproject_and_cleanup_changed_paths_gates(self) -> None:
+    def test_discover_package_jars_subproject(self) -> None:
         with TemporaryDirectory() as raw:
             worktree = Path(raw) / "worktree"
             sub_libs = worktree / "neoforge" / "build" / "libs"
@@ -686,17 +656,6 @@ class HandoffContractMatrixTests(unittest.TestCase):
             (sub_libs / "examplemod-1.0.jar").write_bytes(b"mod")
             jars = discover_package_jars(worktree)
             self.assertEqual(["examplemod-1.0.jar"], [p.name for p in jars])
-
-            self.assertEqual(
-                [".modport/final-cleanup.md", "src/Main.java"],
-                validate_cleanup_changed_paths(["src/Main.java", ".modport/final-cleanup.md"]),
-            )
-            with self.assertRaisesRegex(ValueError, "undeclared .modport path"):
-                validate_cleanup_changed_paths([".modport/functional-contract.json"])
-            with self.assertRaisesRegex(ValueError, "protected directory"):
-                validate_cleanup_changed_paths([".modport/in/locked-manifest.json"])
-            with self.assertRaisesRegex(ValueError, "protected path"):
-                validate_cleanup_changed_paths(["gradle/wrapper/gradle-wrapper.jar"])
 
     def test_workflow_store_excludes_unsettled_and_invalidated_ticket_snapshots(self) -> None:
         with TemporaryDirectory() as raw:

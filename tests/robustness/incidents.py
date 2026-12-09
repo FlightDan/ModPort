@@ -34,7 +34,8 @@ INCIDENTS = (
         'A durable launch is admitted but misses its entry observation window; '
         'confirmation must preserve the same driver/watchdog and original failure.',
         ('devdoc/validation/check-20261029T1954Z/RESULTS.md',), (
-            'test_runner_and_watchdog.PartialLaunchTests',)),
+            'test_runner_and_watchdog.WatchdogServiceTests.test_service_start_failure_is_visible_in_receipt',
+            'test_runner_and_watchdog.WatchdogServiceTests.test_actual_process_handshake_rejects_marker_after_process_exit')),
     Incident('managed-test-role-session',
         'A test author or reviewer resumes a selected stopped session under a fresh '
         'SDK execution budget. A returned child failure retains its original cause.',
@@ -45,8 +46,7 @@ INCIDENTS = (
         'Claim diagnostics, delivery readback or entry budget admission fails before '
         'the handler starts. The original lease must publish its bounded failure.',
         ('devdoc/SDK_DEFECTS.md#2026-11-19',), (
-            'test_workflow_compilation.ExecutionBudgetTests.test_unknown_sdk_clock_refuses_entry',
-            'test_workflow_compilation.ExecutionBudgetTests.test_runtime_lease_is_independent_of_budget_source')),
+            'test_workflow_compilation.ExecutionBudgetTests.test_absolute_deadline_api_applies_reserve_once_and_bounds_remaining_timeout',)),
     Incident('late-parent-and-effect-settlement',
         'A worker returns or parks an effect before its parent confirms settlement. '
         'Recovery needs the original budget sample and matching effect evidence.',
@@ -56,8 +56,8 @@ INCIDENTS = (
         'Cancellation is delivered while the exact worker tree proof is delayed '
         'or unavailable. Only matching original cleanup may release custody.',
         ('devdoc/SDK_DEFECTS.md#2026-11-19', 'devdoc/SDK_DEFECTS.md#2026-11-20'), (
-            'test_runner_and_watchdog.MissingWorkerCleanupTests.test_exact_observed_ready_and_later_journal_stop_prove_only_host_cleanup',
-            'test_runner_and_watchdog.MissingWorkerCleanupTests.test_inaccessible_worker_and_missing_journal_leave_cleanup_unknown')),
+            'test_desktop_and_platform.HostDriverStopTests.test_stop_retains_bound_containment_before_unlink_and_reader_survives_unload',
+            'test_desktop_and_platform.HostDriverStopTests.test_unconfirmed_stop_preserves_unknown_and_does_not_prevent_disable')),
     Incident('agent-invocation-wait-and-stream',
         'Agent IPC must return the specified invocation while its Run is still '
         'open, and provider streaming must close after revocation or accept failure.',

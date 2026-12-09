@@ -35,7 +35,3 @@ def runs_root(path: str | os.PathLike[str] | None = None) -> Path:
 
 def skill_store(path: str | os.PathLike[str] | None = None) -> Path:
     return configured_path(path or os.environ.get("MODPORT_SKILL_STORE") or data_root() / "migration-skills")
-
-
-def archives_root(path: str | os.PathLike[str] | None = None) -> Path:
-    return configured_path(path or os.environ.get("MODPORT_ARCHIVE_ROOT") or data_root() / "archives")

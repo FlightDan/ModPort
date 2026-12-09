@@ -28,8 +28,8 @@ def _assert_active_owner(session):
     """A persisted tool descriptor is not current SDK execution authority."""
     if session.get('operation') is None and session.get('shared_environment_owner') is None:
         return  # Explicit host diagnostic preparation, outside an agent assignment.
+    from .lifecycle import read_run_availability
     from .shared_environment import _owner
-    from .run_monitor import read_run_availability
     owner = _owner(session.get('shared_environment_owner'))
     if owner is None or Path(owner['run_dir']) != Path(session['root']):
         raise ValueError('source preparation requires the active host SDK execution binding')

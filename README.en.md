@@ -61,7 +61,7 @@ python -m pip install --upgrade pip "setuptools>=77" wheel
 git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
 python -m pip wheel --no-deps ./dispatcher-sdk -w .
 python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-python -m pip install --no-deps -e .
+python -m pip install -e .
 python -m pip check
 
 modport --lang en --help
@@ -83,7 +83,7 @@ py -3 -m venv .venv
 git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
 .\.venv\Scripts\python.exe -m pip wheel --no-deps ./dispatcher-sdk -w .
 .\.venv\Scripts\python.exe -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-.\.venv\Scripts\python.exe -m pip install --no-deps -e .
+.\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe -m pip check
 
 .\.venv\Scripts\modport.exe --lang en --help
@@ -198,9 +198,9 @@ By default, the CLI stores data in the current user's application data directory
 | Windows | `%LOCALAPPDATA%\ModPort`; if unset, `%USERPROFILE%\AppData\Local\ModPort` |
 | macOS | `~/Library/Application Support/ModPort` (platform testing is pending) |
 
-`MODPORT_DATA_ROOT` overrides the application data directory. `MODPORT_OUTPUT_ROOT`, `MODPORT_SKILL_STORE`, and `MODPORT_ARCHIVE_ROOT` override the Run, migration skill, and archive directories, respectively. The desktop app uses Electron's user data directory; set `MODPORT_DESKTOP_DATA_ROOT` to override it.
+`MODPORT_DATA_ROOT` overrides the application data directory. `MODPORT_OUTPUT_ROOT` and `MODPORT_SKILL_STORE` override the Run and migration skill directories, respectively. The desktop app uses Electron's user data directory; set `MODPORT_DESKTOP_DATA_ROOT` to override it.
 
-Run data may contain source code, logs, and migration results, so keep it in a private directory. To archive data and free space, configure the archive directory on a separate filesystem; the default location is not guaranteed to meet this requirement.
+Run data may contain source code, logs, and migration results, so keep it in a private directory.
 
 Example: bind the read-only page to the local machine address:
 

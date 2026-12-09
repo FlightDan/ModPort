@@ -21,7 +21,6 @@ import sys
 import time
 from typing import Any
 from uuid import uuid4
-from xml.etree import ElementTree
 import zipfile
 import zlib
 
@@ -37,12 +36,6 @@ MAX_SOURCE_DIRECTORY_BYTES = 8 * 1024 * 1024
 MAX_SOURCE_MEMBER_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_ARCHIVE_ENTRIES = 100_000
 SOURCE_ARCHIVE_MOUNT = "/modport-minecraft-artifacts"
-MAX_RESULT_TREE_ENTRIES = 100_000
-MAX_RESULT_TREE_DEPTH = 64
-MAX_JUNIT_XML_FILES = 500
-MAX_JUNIT_XML_FILE_BYTES = 16 * 1024 * 1024
-MAX_JUNIT_XML_TOTAL_BYTES = 128 * 1024 * 1024
-_GENERATED_PARTS = frozenset({".git", ".gradle", "build", "out", "target", "node_modules", ".venv", "venv", "__pycache__"})
 _RESULT_PARTS = HARNESS_OUTPUT_DIRS | HARNESS_HOST_OUTPUTS
 _READ_ONLY_ROLES = frozenset({"code_review", "platform_skill_review", "java_skill_review", "supervisor"})
 
@@ -241,35 +234,6 @@ def _direct_gradle_wrapper(command: str) -> bool:
     return words[0] in wrapper or (len(words) >= 2 and words[0] in {"sh", "/bin/sh", "bash", "/bin/bash"} and words[1] in (wrapper | {"gradlew"}))
 
 
-def _seed_wrapper_for_project_command(session: Mapping[str, Any], command: str, timeout_seconds: float) -> dict[str, Any] | None:
-    if not _direct_gradle_wrapper(command):
-        return None
-    root, ws = Path(session["root"]), Path(session["workspace"])
-    from .shared_environment import storage_root_context
-    from .shared_gradle import shared_layout
-
-    with storage_root_context(session.get("host_storage_root")):
-        try:
-            layout = shared_layout(root, ws)
-            if layout is not None:
-                return None
-        except TypeError:
-            pass
-    run_file = root / "run.json"
-    if not run_file.is_file():
-        return None
-    header = json.loads(run_file.read_text(encoding="utf-8"))
-    cmd_id = str(session.get("command_id") or "")
-    if isinstance(header, Mapping) and header.get("run_id") and ":" in cmd_id and cmd_id.split(":", 1)[0] != str(header["run_id"]):
-        raise ValueError("sandbox command identity does not match frozen Run header")
-    request = header.get("request") if isinstance(header, Mapping) else None
-    if not isinstance(request, Mapping):
-        return None
-    from .handlers import _seed_gradle_wrapper_from_request
-
-    return _seed_gradle_wrapper_from_request(request, root, ws, "gradle-cache", timeout_seconds=min(300.0, timeout_seconds))
-
-
 def _run(session: Mapping[str, Any], command: str, timeout_seconds: int) -> dict[str, Any]:
     root, workspace = Path(session["root"]), Path(session["workspace"])
     if not root.is_dir() or root.is_symlink() or root.resolve() != root or not workspace.is_dir() or workspace.is_symlink() or workspace.resolve() != workspace:
@@ -284,7 +248,6 @@ def _run(session: Mapping[str, Any], command: str, timeout_seconds: int) -> dict
         raise TimeoutError("assignment deadline is exhausted")
     actual_timeout = min(float(timeout_seconds), remaining)
     command_deadline = time.monotonic() + actual_timeout
-    wrapper_cache = _seed_wrapper_for_project_command(session, command, actual_timeout)
     if min(command_deadline - time.monotonic(), float(session["deadline_epoch"]) - time.time()) <= 0:
         raise TimeoutError("project command deadline exhausted before sandbox execution")
     from .handlers import _sandboxed_build_command
@@ -347,8 +310,6 @@ def _run(session: Mapping[str, Any], command: str, timeout_seconds: int) -> dict
         "workspace": str(project_relative(root, workspace)), "timeout_seconds": actual_timeout,
         "execution_nonce": writer_env["MODPORT_EVIDENCE_NONCE"], **output,
     }
-    if wrapper_cache is not None:
-        record["wrapper_distribution_cache"] = wrapper_cache
     tool_dir = root / ".modport" / "tool-runs" / str(session["command_id"])
     receipt_file = tool_dir / f"{execution_id}.json"
     rel_artifact = receipt_file.relative_to(root).as_posix()
@@ -798,109 +759,6 @@ def _bounded_command(
         "stderr_truncated": sizes["stderr"] > limit,
         **({"timed_out": True} if timed_out else {}),
     }
-
-
-def _read_bounded_file(path: Path, limit: int) -> bytes:
-    desc = _fos.open(path, _fos.O_RDONLY | getattr(_fos, "O_NOFOLLOW", 0))
-    try:
-        before = _fos.fstat(desc)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
-            raise ValueError("JUnit result output exceeds the file size limit")
-        chunks, total = [], 0
-        while block := _fos.read(desc, min(1024 * 1024, limit + 1 - total)):
-            total += len(block)
-            if total > limit:
-                raise ValueError("JUnit result output exceeds the file size limit")
-            chunks.append(block)
-        after = _fos.fstat(desc)
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError("JUnit result output changed while it was read")
-        return b"".join(chunks)
-    finally:
-        _fos.close(desc)
-
-
-def _result_tree_entries(workspace: Path):
-    stack: list[tuple[Path, int, str]] = [(workspace, 0, "workspace")]
-    count = 0
-    while stack:
-        cur, depth, mode = stack.pop()
-        if depth > MAX_RESULT_TREE_DEPTH:
-            raise ValueError("test-result directory tree exceeds the depth limit")
-        try:
-            with _fos.scandir(cur) as entries:
-                for entry in entries:
-                    count += 1
-                    if count > MAX_RESULT_TREE_ENTRIES:
-                        raise ValueError("test-result directory tree exceeds the entry limit")
-                    if entry.is_symlink():
-                        raise ValueError("candidate contains a symbolic link while locating test results")
-                    p, is_dir = Path(entry.path), entry.is_dir(follow_symlinks=False)
-                    if mode == "workspace":
-                        if is_dir and (entry.name == "build" or entry.name not in _GENERATED_PARTS):
-                            stack.append((p, depth + 1, "build" if entry.name == "build" else "workspace"))
-                    elif mode == "build":
-                        if is_dir and entry.name == "test-results":
-                            stack.append((p, depth + 1, "results"))
-                    else:
-                        yield p, p.relative_to(workspace).as_posix(), is_dir
-                        if is_dir:
-                            stack.append((p, depth + 1, "results"))
-        except OSError as exc:
-            raise ValueError(f"test-result directory could not be inspected: {exc}") from exc
-
-
-def _read_junit_result(workspace: Path, test_id: str, identity: Mapping[str, Any], *, require_isolated: bool = True, include_xml_digest: bool = False) -> dict[str, Any]:
-    del include_xml_digest
-    task_name = str(identity["gradle_task"]).split(":")[-1]
-    if len([seg for seg in str(identity["gradle_task"]).split(":") if seg]) != 1:
-        raise ValueError("JUnit result binding for a subproject task is unsupported without a project-directory map")
-    matches: list[dict[str, Any]] = []
-    task_cases = scanned = total = 0
-    for p, rel, is_dir in _result_tree_entries(workspace):
-        if is_dir or p.suffix.lower() != ".xml" or Path(rel).parts[:-1] != ("build", "test-results", task_name):
-            continue
-        scanned += 1
-        if scanned > MAX_JUNIT_XML_FILES:
-            raise ValueError("JUnit result output exceeds the file count limit")
-        if p.is_symlink() or not p.is_file():
-            raise ValueError("JUnit result output is unsafe")
-        data = _read_bounded_file(p, MAX_JUNIT_XML_FILE_BYTES)
-        total += len(data)
-        if total > MAX_JUNIT_XML_TOTAL_BYTES:
-            raise ValueError("JUnit result output exceeds the size limit")
-        if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
-            raise ValueError("JUnit result output contains a forbidden XML declaration")
-        try:
-            root_el = ElementTree.fromstring(data)
-        except ElementTree.ParseError as exc:
-            raise ValueError(f"JUnit result XML is malformed: {exc}") from exc
-        if root_el.tag.rsplit("}", 1)[-1] not in {"testsuite", "testsuites"}:
-            raise ValueError("JUnit result XML must have a testsuite or testsuites root")
-        for case in root_el.iter():
-            if case.tag.rsplit("}", 1)[-1] != "testcase":
-                continue
-            task_cases += 1
-            if case.get("classname") != identity["classname"] or case.get("name") != identity["name"]:
-                continue
-            failure = next((c for c in case if c.tag.rsplit("}", 1)[-1] == "failure"), None)
-            error = next((c for c in case if c.tag.rsplit("}", 1)[-1] == "error"), None)
-            skipped = next((c for c in case if c.tag.rsplit("}", 1)[-1] == "skipped"), None)
-            outcome = "error" if error is not None else ("failed" if failure is not None else ("skipped" if skipped is not None else "passed"))
-            matches.append({
-                "test_id": test_id, "outcome": outcome, "classname": case.get("classname"), "name": case.get("name"),
-                "task": identity["gradle_task"], "xml_path": rel,
-                "failure_type": failure.get("type") if failure is not None else None,
-                "failure_message": (failure.get("message") or "")[:2000] if failure is not None else None,
-                "error_type": error.get("type") if error is not None else None,
-                "error_message": (error.get("message") or "")[:2000] if error is not None else None,
-            })
-    if len(matches) != 1:
-        raise ValueError(f"exact JUnit result identity for {test_id!r} matched {len(matches)} results")
-    if require_isolated and task_cases != 1:
-        raise ValueError(f"selected Gradle task emitted {task_cases} test results; selection was not isolated")
-    matches[0]["task_testcase_count"] = task_cases
-    return matches[0]
 
 
 def list_sandbox_tool_specs(session: Mapping[str, Any]) -> list[dict[str, Any]]:

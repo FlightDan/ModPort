@@ -1,200 +1,6 @@
 """Source input preparation, archive reading, analysis, gaps, codemod, and GraphRAG tests."""
 from __future__ import annotations
 
-# --- Source: test_input_preparation.py ---
-import json
-
-import signal
-
-import tempfile
-
-import threading
-
-import time
-
-import unittest
-
-from pathlib import Path
-
-from unittest.mock import patch
-
-from modport.input_preparation import (
-    InputPreparationTimeout,
-    model_work,
-    preparation_checkpoint,
-    preparation_phase,
-    prepare_inputs,
-)
-from tests.support.builders import make_run_root, make_step_context
-
-class Handler:
-    def __init__(self, work):
-        self.work = work
-
-    @prepare_inputs
-    def _step(self, ctx):
-        self.work(ctx)
-        return {'status': 'completed', 'error_code': None, 'detail': ''}
-
-    def __call__(self, ctx):
-        try:
-            return self._step(ctx)
-        except InputPreparationTimeout as exc:
-            return {'status': 'failed', 'error_code': exc.code, 'detail': str(exc)}
-        except ValueError as exc:
-            return {'status': 'failed', 'error_code': 'input_preparation_configuration_invalid', 'detail': str(exc)}
-
-class InputPreparationTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root, _ = make_run_root(Path(self.tmp.name), run_id='run', with_git=False)
-        self.command = make_step_context(self.root, ticket_id='command', role='source')
-
-    def progress(self):
-        return json.loads((self.root / 'artifacts/input-preparation/command.json').read_text())
-
-    def test_slow_host_operation_interrupts_with_precise_phase(self):
-        if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL:
-            self.skipTest('process already owns SIGALRM')
-        def work(command):
-            with preparation_phase('reference_validation'):
-                preparation_checkpoint(count='reference_checks', amount=3)
-                time.sleep(2)
-        started = time.monotonic()
-        with patch.dict('os.environ', {'MODPORT_INPUT_PREPARATION_TIMEOUT_SECONDS': '0.08'}):
-            result = Handler(work)(self.command)
-        self.assertEqual(result['error_code'], 'input_preparation_timeout')
-        self.assertLess(time.monotonic() - started, 1.5)
-        self.assertIn('reference_validation', result['detail'])
-        record = self.progress()
-        self.assertEqual(record['status'], 'timed_out')
-        self.assertEqual(record['interrupt_mode'], 'signal')
-        self.assertEqual(record['counters']['reference_checks'], 3)
-        self.assertEqual(signal.getsignal(signal.SIGALRM), signal.SIG_DFL)
-        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
-
-    def test_summary_and_coder_time_are_excluded_from_host_budget(self):
-        def work(command):
-            with preparation_phase('prompt_build'):
-                preparation_checkpoint(count='prompt_bytes', amount=50)
-                with model_work('summary_model'):
-                    time.sleep(0.2)
-                with model_work('coding_model'):
-                    time.sleep(0.2)
-        with patch.dict('os.environ', {'MODPORT_INPUT_PREPARATION_TIMEOUT_SECONDS': '0.15'}):
-            result = Handler(work)(self.command)
-        self.assertEqual(result['status'], 'completed')
-        record = self.progress()
-        self.assertGreaterEqual(record['excluded_model_seconds'], 0.4)
-        self.assertLess(record['host_seconds'], 0.15)
-        self.assertEqual(record['phases']['prompt_build']['calls'], 1)
-
-    def test_thread_workers_check_deadline_between_operations(self):
-        def work(command):
-            with preparation_phase('manifest_build'):
-                time.sleep(0.05)
-                preparation_checkpoint()
-        outcomes = []
-        with patch.dict('os.environ', {'MODPORT_INPUT_PREPARATION_TIMEOUT_SECONDS': '0.02'}):
-            thread = threading.Thread(target=lambda: outcomes.append(Handler(work)(self.command)))
-            thread.start()
-            thread.join(2)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(outcomes[0]['error_code'], 'input_preparation_timeout')
-        self.assertEqual(self.progress()['interrupt_mode'], 'checkpoints')
-
-    def test_nested_handler_cannot_reset_host_budget(self):
-        def child(command):
-            with preparation_phase('child_prompt'):
-                time.sleep(0.2)
-        def parent(command):
-            with preparation_phase('manifest_build'):
-                time.sleep(0.04)
-                return Handler(child)._step(command)
-        with patch.dict('os.environ', {'MODPORT_INPUT_PREPARATION_TIMEOUT_SECONDS': '0.08'}):
-            result = Handler(parent)(self.command)
-        self.assertEqual(result['error_code'], 'input_preparation_timeout')
-        self.assertEqual(self.progress()['phase'], 'child_prompt')
-
-    def test_run_deadline_prevents_preparation_before_work(self):
-        (self.root / 'run.json').write_text(json.dumps({'run_id': 'run', 'run_dir': str(self.root), 'deadline_epoch': time.time() - 1}))
-        work = unittest.mock.Mock()
-        result = Handler(work)(self.command)
-        self.assertEqual(result['error_code'], 'budget_exhausted')
-        work.assert_not_called()
-
-    def test_existing_signal_handler_is_preserved(self):
-        original = signal.getsignal(signal.SIGALRM)
-        def existing(signum, frame):
-            pass
-        signal.signal(signal.SIGALRM, existing)
-        try:
-            result = Handler(lambda command: preparation_checkpoint())(self.command)
-            self.assertEqual(result['status'], 'completed')
-            self.assertIs(signal.getsignal(signal.SIGALRM), existing)
-            self.assertEqual(self.progress()['interrupt_mode'], 'checkpoints')
-        finally:
-            signal.signal(signal.SIGALRM, original)
-
-    def test_invalid_configuration_never_starts_work(self):
-        for value in ('0', '-1', 'nan', 'inf', 'unlimited', 'bad', '301', '1e100'):
-            with self.subTest(value=value), patch.dict('os.environ', {
-                    'MODPORT_INPUT_PREPARATION_TIMEOUT_SECONDS': value}):
-                work = unittest.mock.Mock()
-                result = Handler(work)(self.command)
-                self.assertEqual(result['error_code'], 'input_preparation_configuration_invalid')
-                work.assert_not_called()
-
-    def test_slow_initial_and_final_audit_remain_bounded(self):
-        if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL:
-            self.skipTest('process already owns SIGALRM')
-        import modport.input_preparation as ip_mod
-        original = ip_mod.atomic_publish_file
-        for slow_call in (1, 2):
-            calls = []
-            def slow_write(path, *args, **kwargs):
-                if Path(path).name == 'command.json':
-                    calls.append(path)
-                    if len(calls) == slow_call:
-                        time.sleep(2)
-                return original(path, *args, **kwargs)
-            with self.subTest(slow_call=slow_call), patch.object(ip_mod, 'atomic_publish_file', slow_write), patch.dict(
-                    'os.environ', {'MODPORT_INPUT_PREPARATION_TIMEOUT_SECONDS': '0.08'}):
-                started = time.monotonic()
-                result = Handler(lambda command: None)(self.command)
-            self.assertEqual(result['error_code'], 'input_preparation_timeout')
-            self.assertLess(time.monotonic() - started, 1)
-            self.assertEqual(len(calls), slow_call)
-            self.assertEqual(signal.getsignal(signal.SIGALRM), signal.SIG_DFL)
-            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
-
-    def test_model_installed_signal_handler_and_timer_survive_cleanup(self):
-        original = signal.getsignal(signal.SIGALRM)
-        original_timer = signal.getitimer(signal.ITIMER_REAL)
-        if original != signal.SIG_DFL or original_timer != (0.0, 0.0):
-            self.skipTest('process already owns SIGALRM')
-        def backend_alarm(signum, frame):
-            pass
-        def work(command):
-            with model_work('summary_model'):
-                self.assertEqual(signal.getsignal(signal.SIGALRM), signal.SIG_DFL)
-                signal.signal(signal.SIGALRM, backend_alarm)
-                signal.setitimer(signal.ITIMER_REAL, 30, 30)
-            preparation_checkpoint()
-        try:
-            result = Handler(work)(self.command)
-            self.assertEqual(result['status'], 'completed')
-            self.assertIs(signal.getsignal(signal.SIGALRM), backend_alarm)
-            remaining, interval = signal.getitimer(signal.ITIMER_REAL)
-            self.assertGreater(remaining, 20)
-            self.assertEqual(interval, 30)
-            self.assertEqual(self.progress()['interrupt_mode'], 'checkpoints')
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, original)
-
-
 # --- Source: test_source_archive_reader.py ---
 from pathlib import Path
 
@@ -641,7 +447,7 @@ class SourceContextTests(unittest.TestCase):
         session = {'root': str(self.root), 'operation': {}, 'shared_environment_owner': owner,
                    'deadline_epoch': time.time() + 60,
                    'source_archive_contexts': static_source_contexts(self.root)}
-        with patch('modport.run_monitor.read_run_availability', return_value=report), \
+        with patch('modport.lifecycle.read_run_availability', return_value=report), \
                 patch('modport.platform_runtime.capture_process') as capture:
             with self.assertRaisesRegex(RuntimeError, "SDK execution state is 'cancelled'"):
                 prepare_original_sources(session)
@@ -760,17 +566,12 @@ class SourceContextTests(unittest.TestCase):
 
 # --- Source: test_analysis_stages.py ---
 from pathlib import Path
-
 import json
-
 import tempfile
-
 import unittest
+from modport.analysis_stages import step_preparation, step_project_init, validate_preparation
+from tests.support.builders import make_run_root, make_step_context
 
-from unittest.mock import patch
-
-from modport.analysis_contract import CANDIDATE_STATUSES, GAP_STATUSES
-from modport.analysis_stages import step_preparation, step_project_init, validate_analysis, validate_preparation
 
 class AnalysisTests(unittest.TestCase):
     def test_preparation_malformed_wire_types_have_actionable_diagnostics(self):
@@ -787,72 +588,21 @@ class AnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gradle.properties").write_text("forge_version=47.0.1\njava_version=17\n")
-            data = {"schema_version": 1, "source_loader_version": "47.0.1", "source_java": "17",
-                    "version_evidence": [{"field": field, "value": value, "path": "gradle.properties", "line": line}
-                        for field, value, line in (("source_loader_version", "47.0.1", 1), ("source_java", "17", 2))]}
+            data = {
+                "schema_version": 1,
+                "source_loader_version": "47.0.1",
+                "source_java": "17",
+                "version_evidence": [
+                    {"field": field, "value": value, "path": "gradle.properties", "line": line}
+                    for field, value, line in (("source_loader_version", "47.0.1", 1), ("source_java", "17", 2))
+                ],
+            }
             self.assertEqual(validate_preparation(data, root, {}), data)
             with self.assertRaisesRegex(ValueError, "conflicts"):
                 validate_preparation(data, root, {"source_java": "21"})
             data["version_evidence"][0]["line"] = 2
             with self.assertRaisesRegex(ValueError, "matching"):
                 validate_preparation(data, root, {})
-
-    def test_triage_requires_all_candidates_and_keeps_knowledge_gaps_pending(self):
-        scan = {"skills": {"platform": {"report": {"findings": [{}], "known_gaps": ["unknown behavior"]}},
-                           "java": {"report": {"findings": [], "known_gaps": []}}}}
-        gap = {"skill": "platform", "index": 0, "applicable": True, "status": "unresolved", "evidence": ["uses affected API"],
-               "kind": "knowledge", "resolution_stage": "mod_analysis", "closure_criteria": ["pin the target declaration"],
-               "affected_tasks": ["state migration"]}
-        data = {"schema_version": 2, "candidates": [{"skill": "platform", "index": 0, "status": "candidate", "evidence": ["source line"]}],
-                "gap_assessments": [gap]}
-        self.assertEqual(validate_analysis(data, scan), [gap])
-        gap["status"] = "not_applicable"
-        with self.assertRaisesRegex(ValueError, "applicable"):
-            validate_analysis(data, scan)
-        gap["status"] = "resolved"
-        self.assertEqual(validate_analysis(data, scan), [])
-        data["candidates"] = []
-        with self.assertRaisesRegex(ValueError, "omitted"):
-            validate_analysis(data, scan)
-
-    def test_candidate_vocabulary_and_precise_diagnostics(self):
-        scan = {"skills": {"platform": {"report": {"findings": [{}], "known_gaps": []}}}}
-        row = {"skill": "platform", "index": 0, "status": "confirmed", "evidence": ["build.gradle:111"]}
-        data = {"schema_version": 2, "candidates": [row], "gap_assessments": []}
-        for status in CANDIDATE_STATUSES:
-            row["status"] = status
-            self.assertEqual(validate_analysis(data, scan), [])
-        for invalid in ("confirmed_change", None, [], {}):
-            row["status"] = invalid
-            with self.assertRaisesRegex(ValueError, "invalid status"):
-                validate_analysis(data, scan)
-        data["candidates"] = [None]
-        with self.assertRaisesRegex(ValueError, "expected object"):
-            validate_analysis(data, scan)
-
-    def test_verification_is_deferred_without_claiming_it_resolved(self):
-        scan = {"skills": {"platform": {"report": {"findings": [], "known_gaps": ["old saves"]}}}}
-        gap = {"skill": "platform", "index": 0, "applicable": True, "status": "unresolved",
-               "kind": "verification", "resolution_stage": "test_execute", "evidence": ["source writes player NBT"],
-               "closure_criteria": ["reopen an upgraded source save twice and compare fields"],
-               "affected_tasks": ["state migration"]}
-        data = {"schema_version": 2, "candidates": [], "gap_assessments": [gap]}
-        self.assertEqual(validate_analysis(data, scan), [])
-        self.assertEqual(gap["status"], "unresolved")
-        gap["resolution_stage"] = "delivery"
-        with self.assertRaisesRegex(ValueError, "resolution_stage"):
-            validate_analysis(data, scan)
-        gap["resolution_stage"] = "test_execute"
-        gap["applicable"] = False
-        with self.assertRaisesRegex(ValueError, "applicable conflicts"):
-            validate_analysis(data, scan)
-        gap["status"] = "not_applicable"
-        self.assertEqual(validate_analysis(data, scan), [])
-        gap["closure_criteria"] = []
-        self.assertEqual(validate_analysis(data, scan), [])
-        gap.update(applicable=True, status="unresolved")
-        with self.assertRaisesRegex(ValueError, "closure_criteria"):
-            validate_analysis(data, scan)
 
     def test_step_preparation_and_step_project_init_extract_versions_and_topology(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -888,153 +638,6 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(["common", "neoforge"], proj_out["subprojects"])
             self.assertTrue(proj_out["has_gradle_wrapper"])
             self.assertIn("common/build.gradle", proj_out["build_files"])
-
-    def test_strict_analysis_separates_unresolved_knowledge_blockers_and_unused_gaps(self):
-        with tempfile.TemporaryDirectory() as directory:
-            baseline = Path(directory)
-            (baseline / "Source.java").write_text("class Source { OldApi value; }\n", encoding="utf-8")
-            scan = {
-                "schema_version": 1,
-                "scan_complete": True,
-                "skills": {
-                    "platform": {
-                        "report": {
-                            "scan_complete": True,
-                            "findings": [],
-                            "known_gaps": [
-                                {"id": "gap.api", "summary": "API"},
-                                {"id": "gap.client", "summary": "client"},
-                                {"id": "gap.menu", "summary": "menu"},
-                            ],
-                            "knowledge_entries": [],
-                        }
-                    }
-                },
-            }
-            k_gap = {
-                "entry_id": "gap.api", "gap_id": "knowledge:platform:gap.api", "skill": "platform", "index": 0,
-                "applicable": True, "status": "unresolved", "kind": "knowledge", "resolution_stage": "mod_analysis",
-                "closure_criteria": ["concrete proof"], "affected_tasks": ["migration"], "evidence": ["source symbol"],
-                "question": "How is it adapted?", "existing_answer": "Source uses OldApi.", "missing_information": "Target mapping",
-                "usage_locations": [{"path": "Source.java", "line": 1, "symbol": "OldApi"}],
-            }
-            v_gap = {
-                "entry_id": "gap.client", "gap_id": "verification:platform:gap.client", "skill": "platform", "index": 1,
-                "applicable": True, "status": "unresolved", "kind": "verification", "resolution_stage": "client_smoke",
-                "closure_criteria": ["verify smoke"], "affected_tasks": ["client"], "evidence": ["client screen"],
-                "question": "Does client smoke pass?", "existing_answer": "Uses screen.", "missing_information": "Runtime check",
-                "usage_locations": [{"path": "Source.java", "line": 1, "symbol": "OldApi"}],
-            }
-            na_gap = {
-                "entry_id": "gap.menu", "gap_id": "knowledge:platform:gap.menu", "skill": "platform", "index": 2,
-                "applicable": False, "status": "not_applicable", "kind": "knowledge", "resolution_stage": "mod_analysis",
-                "closure_criteria": [], "affected_tasks": [], "question": "Uses menu?", "existing_answer": "Checked.",
-                "missing_information": "None", "usage_locations": [], "checked_scope": ["src/main"],
-                "evidence": ["Inspected source; no custom menu protocol involved."],
-            }
-            data = {"schema_version": 2, "candidates": [], "gap_assessments": [k_gap, v_gap, na_gap]}
-            blockers = validate_analysis(data, scan, baseline, strict=True)
-            self.assertEqual([k_gap], blockers)
-            k_gap["status"] = "resolved"
-            self.assertEqual([], validate_analysis(data, scan, baseline, strict=True))
-
-
-# --- Source: test_project_gaps.py ---
-from copy import deepcopy
-
-from pathlib import Path
-
-import tempfile
-
-import unittest
-
-from modport.analysis_stages import validate_analysis
-
-from modport.evidence import atomic_json, read_json
-
-from modport.project_gaps import gap_id, project_gap_rows, write_gap_files
-
-class ProjectGapTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        (self.root / "Source.java").write_text("class Source { Input event; }\n")
-        self.scan = {"skills": {"platform": {"report": {"findings": [], "known_gaps": [{"id": "gap.input"}]}}}}
-        self.row = {"entry_id": "gap.input", "gap_id": "knowledge:gap.input", "kind": "knowledge",
-                    "status": "unresolved", "applicable": True, "resolution_stage": "mod_analysis",
-                    "closure_criteria": ["Verify exact input API signature"], "affected_tasks": ["input"],
-                    "question": "Which target input signature preserves event behavior?", "existing_answer": "Source uses Input",
-                    "missing_information": "Target declaration", "evidence": ["Source.java:1"],
-                    "usage_locations": [{"path": "Source.java", "line": 1, "symbol": "Input"}]}
-
-    def validate(self, row=None):
-        return validate_analysis({"schema_version": 2, "candidates": [], "gap_assessments": [row or self.row]},
-                                 self.scan, self.root, strict=True)
-
-    def test_entry_identity_survives_reordering(self):
-        self.assertEqual(self.validate(), [self.row])
-        self.assertEqual(gap_id(self.row), "knowledge:gap.input")
-        self.row["gap_id"] = "knowledge:wrong"
-        with self.assertRaisesRegex(ValueError, "kind:entry_id"):
-            self.validate()
-
-    def test_references_must_exist_and_symbol_must_match_line(self):
-        for location in ({"path": "Source.java", "line": 2}, {"path": "../Source.java", "line": 1},
-                         {"path": "Source.java", "line": 1, "symbol": "Menu"}):
-            with self.subTest(location=location), self.assertRaises(ValueError):
-                self.validate({**self.row, "usage_locations": [location]})
-
-    def test_absence_needs_scope_and_cannot_hide_actual_use_or_dispute(self):
-        absent = {**self.row, "applicable": False, "status": "not_applicable", "usage_locations": []}
-        with self.assertRaisesRegex(ValueError, "checked_scope"):
-            self.validate(absent)
-        absent["checked_scope"] = ["Source.java: all input consumers"]
-        self.assertEqual(self.validate(absent), [])
-        for changes in ({"used": True}, {"usage_locations": self.row["usage_locations"]},
-                        {"applicability_disputed": True}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.validate({**absent, **changes})
-
-    def test_root_license_header_issue_does_not_trigger_research(self):
-        self.row["issue_type"] = "license_header_conflict"
-        self.row["root_license"] = {"path": "LICENSE"}
-        self.assertEqual(self.validate(), [])
-        self.assertEqual(project_gap_rows([self.row]), ([], []))
-
-    def test_projection_is_host_owned_and_pending_does_not_pass(self):
-        research, verification = project_gap_rows([self.row, {**self.row, "kind": "verification", "gap_id": "verification:gap.input"}])
-        self.assertEqual(verification[0]["verification_status"], "pending")
-        app = {"project_research_gaps": {research[0]["gap_id"]: research[0]},
-               "project_verification_gaps": {verification[0]["gap_id"]: verification[0]}}
-        before = deepcopy(app)
-        write_gap_files(self.root, app, "run")
-        atomic_json(self.root / "artifacts/research-gaps.json", {"gaps": [{"project_status": "resolved"}]})
-        write_gap_files(self.root, app, "run")
-        self.assertEqual(app, before)
-        self.assertEqual(read_json(self.root / "artifacts/research-gaps.json")["gaps"][0]["project_status"], "unresolved")
-
-    def test_new_project_questions_and_known_answers_can_add_fine_grained_gaps(self):
-        optional = {**self.row, 'entry_id': 'rule.input.signature', 'gap_id': 'knowledge:rule.input.signature'}
-        self.scan['skills']['platform']['report']['knowledge_entries'] = [{'id': 'rule.input.signature'}]
-        data = {'schema_version': 2, 'candidates': [], 'gap_assessments': [self.row, optional]}
-        self.assertEqual(len(validate_analysis(data, self.scan, self.root, strict=True)), 2)
-        optional.update(entry_id='project.custom_input', gap_id='knowledge:project.custom_input', new_entry=True)
-        self.assertEqual(len(validate_analysis(data, self.scan, self.root, strict=True)), 2)
-        del optional['new_entry']
-        with self.assertRaises(ValueError):
-            validate_analysis(data, self.scan, self.root, strict=True)
-
-    def test_composite_gap_does_not_make_menu_and_chat_used_when_only_input_is_used(self):
-        self.scan['skills']['platform']['report']['known_gaps'] = ['menu/input/chat protocol details']
-        rows = []
-        for topic in ('menu', 'input', 'chat'):
-            row = {**self.row, 'entry_id': 'gap.' + topic, 'gap_id': 'knowledge:gap.' + topic}
-            if topic != 'input':
-                row.update(status='not_applicable', applicable=False, usage_locations=[], checked_scope=['Source.java'])
-            rows.append(row)
-        data = {'schema_version': 2, 'candidates': [], 'gap_assessments': rows}
-        self.assertEqual(validate_analysis(data, self.scan, self.root, strict=True), [rows[1]])
 
 
 # --- Source: test_codemod.py ---
@@ -1409,106 +1012,45 @@ class CodemodTests(unittest.TestCase):
 
 # --- Source: test_graph_rag.py ---
 from contextlib import redirect_stdout
-
 import io
-
 import json
-
 from pathlib import Path
-
-import subprocess
-
 from tempfile import TemporaryDirectory
-
-from types import SimpleNamespace
-
 import unittest
 
 from modport import wiki_knowledge
-
 from modport.graph_rag import (
-    correlate_fault,
     ingest_wiki_pages,
     query_context_graph,
-    record_repair_attempt,
     run_graph_path,
     sync_run_graph,
     wiki_graph_path,
 )
-
 from modport.knowledge_library import project_entries
-
 from modport.opencode_shell_mcp import _dispatch
 
-from modport.prompts import role_prompt_text
-
-def _git_init_and_commit(workspace: Path, files: dict[str, str], message: str) -> None:
-    if not (workspace / ".git").exists():
-        subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=workspace, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=workspace, check=True)
-    for rel, content in files.items():
-        target = workspace / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        subprocess.run(["git", "add", rel], cwd=workspace, check=True)
-    subprocess.run(["git", "commit", "-qm", message], cwd=workspace, check=True)
 
 def _seed_run_artifacts(root: Path) -> None:
     (root / "artifacts").mkdir(parents=True, exist_ok=True)
-
-    (root / "artifacts" / "behavior-requirements.json").write_text(json.dumps({
-        "schema_version": 1,
-        "behaviors": [
+    (root / "artifacts" / "development-plan.json").write_text(
+        json.dumps(
             {
-                "behavior_id": "B-001",
-                "description": "Portal block teleports player on SubscribeEvent tick",
-                "side": "both",
-                "source_anchors": [{
-                    "path": "src/main/java/com/example/PortalBlock.java",
-                    "symbol": "PortalBlock#tick",
-                    "line": 42,
-                }],
-                "assertions": [
-                    {"assertion_id": "A-001", "expected": "Portal block registers cleanly"},
-                    {"assertion_id": "A-002", "expected": "Player teleports when SubscribeEvent fires"},
+                "schema_version": 1,
+                "tasks": [
+                    {
+                        "id": "portal-logic",
+                        "objective": "Migrate PortalBlock and SubscribeEvent listener",
+                        "owned_paths": ["src/main/java/com/example/PortalBlock.java"],
+                        "dependencies": [],
+                        "issue_ids": ["I-001"],
+                        "acceptance": ["Compiles cleanly"],
+                    }
                 ],
-            },
-        ],
-    }), encoding="utf-8")
+            }
+        ),
+        encoding="utf-8",
+    )
 
-    (root / "artifacts" / "development-plan.json").write_text(json.dumps({
-        "schema_version": 1,
-        "tasks": [
-            {
-                "id": "portal-logic",
-                "objective": "Migrate B-001 PortalBlock and SubscribeEvent listener",
-                "owned_paths": ["src/main/java/com/example/PortalBlock.java"],
-                "dependencies": [],
-                "issue_ids": ["A-001", "A-002"],
-                "acceptance": ["Teleport behavior matches source"],
-            },
-        ],
-    }), encoding="utf-8")
-
-    (root / "artifacts" / "functional-contract.lock.json").write_text(json.dumps({
-        "contract": {
-            "behaviors": [{
-                "id": "B-001",
-                "side": "both",
-                "source_evidence": "Portal block",
-                "source_anchors": [{"path": "src/main/java/com/example/PortalBlock.java", "symbol": "PortalBlock#tick"}],
-                "assertion_contracts": [
-                    {"assertion_id": "A-001", "test_ids": ["T-portal-reg"], "text": "Portal block registers cleanly"},
-                    {"assertion_id": "A-002", "test_ids": ["T-portal-tp"], "text": "Player teleports when SubscribeEvent fires"},
-                ],
-            }],
-            "test_evidence": {
-                "T-portal-reg": {"executor": "junit", "path": ".modport/evidence/T-portal-reg.json"},
-                "T-portal-tp": {"executor": "gametest", "path": ".modport/evidence/T-portal-tp.json"},
-            },
-        },
-    }), encoding="utf-8")
 
 class GraphRagTests(unittest.TestCase):
     def test_run_traceability_ingestion_and_multihop_query(self):
@@ -1520,12 +1062,9 @@ class GraphRagTests(unittest.TestCase):
             self.assertGreater(stats["edges"], 0)
             self.assertEqual(stats, sync_run_graph(root))
 
-            res = query_context_graph(run_graph_path(root), seed_ids=["A-002"], hops=2, limit=20)
+            res = query_context_graph(run_graph_path(root), seed_ids=["portal-logic"], hops=2, limit=20)
             node_ids = {n["node_id"] for n in res["nodes"]}
-            self.assertIn("assertion:A-002", node_ids)
-            self.assertIn("behavior:B-001", node_ids)
             self.assertIn("task:portal-logic", node_ids)
-            self.assertIn("test:T-portal-tp", node_ids)
             self.assertIn("file:src/main/java/com/example/PortalBlock.java", node_ids)
 
     def test_wiki_triples_pack_cache_graph_and_symbol_bridging(self):
@@ -1537,26 +1076,23 @@ class GraphRagTests(unittest.TestCase):
             "migration": "Replace net.minecraftforge.eventbus.api.SubscribeEvent with net.neoforged.bus.api.SubscribeEvent",
             "compat": "Use NeoForge bus annotations",
             "verification": "Verify event subscriber class compiles",
-            "evidence": [{
-                "source": "https://docs.neoforged.net/docs/concepts/events",
-                "locator": "EventBus section",
-                "supports": "Package move",
-            }],
+            "evidence": [
+                {
+                    "source": "https://docs.neoforged.net/docs/concepts/events",
+                    "locator": "EventBus section",
+                    "supports": "Package move",
+                }
+            ],
             "triples": [
                 {
                     "subject": "net.minecraftforge.eventbus.api.SubscribeEvent",
                     "predicate": "replaced_by",
                     "object": "net.neoforged.bus.api.SubscribeEvent",
-                },
+                }
             ],
         }
         validated = project_entries([entry])
         self.assertEqual(1, len(validated))
-        self.assertEqual("replaced_by", validated[0]["triples"][0]["predicate"])
-
-        bad = dict(entry, extra_private="nope")
-        with self.assertRaisesRegex(ValueError, "unsupported/project fields"):
-            project_entries([bad])
 
         with TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1579,8 +1115,7 @@ class GraphRagTests(unittest.TestCase):
             imported = wiki_knowledge.import_pack(pack_zip, cache_root=cache_root)
             self.assertEqual("available", imported["status"])
             current = json.loads((cache_root / "current.json").read_text(encoding="utf-8"))
-            cached_graph = wiki_graph_path(cache_root / current["path"])
-            self.assertTrue(cached_graph.is_file())
+            self.assertTrue(wiki_graph_path(cache_root / current["path"]).is_file())
 
             run_root = base / "run"
             _seed_run_artifacts(run_root)
@@ -1592,7 +1127,6 @@ class GraphRagTests(unittest.TestCase):
             )
             self.assertIn("wiki:platform", refs)
 
-            # Punctuation-heavy FTS5 BM25 query must work safely and return the Wiki entry + triple concept.
             q_res = query_context_graph(
                 run_graph_path(run_root),
                 query="net.neoforged.bus.api.SubscribeEvent",
@@ -1604,126 +1138,7 @@ class GraphRagTests(unittest.TestCase):
             self.assertIn("wiki:platform:events-26.1:neoforge.eventbus.package", q_ids)
             self.assertIn("concept:net.minecraftforge.eventbus.api.SubscribeEvent", q_ids)
 
-            # Fault correlation creates a fault node linked via symbol:SubscribeEvent -> 2-hop bridges to Wiki!
-            digest = correlate_fault(
-                run_root,
-                fault_id="f-sym-1",
-                stage_id="test_execute",
-                error_code="target_contract_failed",
-                detail="SubscribeEvent failure in src/main/java/com/example/PortalBlock.java:42",
-                outputs={
-                    "assertion_results": {"A-001": {"status": "passed"}, "A-002": {"status": "failed"}},
-                    "case_results": {"T-portal-reg": {"status": "passed"}, "T-portal-tp": {"status": "failed"}},
-                },
-            )
-            self.assertEqual(["A-002"], digest["unresolved_assertions"])
-            self.assertIn("portal-logic", digest["implicated_tasks"])
-            bridged = query_context_graph(
-                run_graph_path(run_root),
-                seed_ids=[digest["fault_node"]],
-                hops=2,
-                limit=40,
-            )
-            b_ids = {n["node_id"] for n in bridged["nodes"]}
-            self.assertIn("wiki:platform:events-26.1:neoforge.eventbus.package", b_ids)
-
-            # Compact prompt_context in both research and coder stages.
-            for stage in ("migration_plan", "coder"):
-                cmd = SimpleNamespace(stage_id=stage, command_id=f"c-{stage}")
-                snippet = wiki_knowledge.prompt_context(cmd, run_root)
-                self.assertIn("modport_sandbox_query_context_graph", snippet)
-                self.assertLess(len(snippet.encode("utf-8")), 400)
-                self.assertNotIn("events-26.1.json", snippet)
-
-    def test_repair_attempt_outcome_delta_and_git_touched_paths(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp) / "run"
-            worktree = root / "workspaces" / "coder-attempt"
-            worktree.mkdir(parents=True, exist_ok=True)
-            _seed_run_artifacts(root)
-            _git_init_and_commit(worktree, {"src/main/java/com/example/PortalBlock.java": "class PortalBlock {}\n"}, "init")
-            _git_init_and_commit(worktree, {"src/main/java/com/example/PortalBlock.java": "class PortalBlock { int v = 1; }\n"}, "attempt1")
-
-            r1 = record_repair_attempt(
-                root,
-                scope_key="coder:portal-logic",
-                author_task_id="coder.g1.portal-logic",
-                author_stage="coder",
-                author_execution_id="exec-1",
-                hypothesis="First try",
-                workspace=worktree,
-                error_code="target_contract_failed",
-                failure_stage="test_execute",
-                unresolved_assertions=["A-001", "A-002"],
-                failing_tests=["T-portal-reg", "T-portal-tp"],
-                rejection_reason="Both failed",
-            )
-            self.assertEqual("initial", r1["outcome_delta"])
-            self.assertEqual(["src/main/java/com/example/PortalBlock.java"], r1["touched_paths"])
-
-            r2 = record_repair_attempt(
-                root,
-                scope_key="coder:portal-logic",
-                author_task_id="coder.g1.portal-logic",
-                author_stage="coder",
-                author_execution_id="exec-2",
-                hypothesis="Second try",
-                workspace=worktree,
-                error_code="target_contract_failed",
-                failure_stage="test_execute",
-                unresolved_assertions=["A-001", "A-002"],
-                failing_tests=["T-portal-reg", "T-portal-tp"],
-                rejection_reason="Still stuck",
-            )
-            self.assertEqual("unchanged", r2["outcome_delta"])
-
-            r3 = record_repair_attempt(
-                root,
-                scope_key="coder:portal-logic",
-                author_task_id="coder.g1.portal-logic",
-                author_stage="coder",
-                author_execution_id="exec-3",
-                hypothesis="Third try",
-                workspace=worktree,
-                error_code="target_contract_failed",
-                failure_stage="test_execute",
-                unresolved_assertions=["A-002"],
-                failing_tests=["T-portal-tp"],
-                rejection_reason="A-001 fixed, A-002 still fails",
-            )
-            self.assertEqual("progressed", r3["outcome_delta"])
-
-            r4 = record_repair_attempt(
-                root,
-                scope_key="coder:portal-logic",
-                author_task_id="coder.g1.portal-logic",
-                author_stage="coder",
-                author_execution_id="exec-4",
-                hypothesis="Fourth try",
-                workspace=worktree,
-                error_code="target_contract_failed",
-                failure_stage="test_execute",
-                unresolved_assertions=["A-001", "A-002"],
-                failing_tests=["T-portal-reg", "T-portal-tp"],
-                rejection_reason="Regressed",
-            )
-            self.assertEqual("regressed", r4["outcome_delta"])
-
-            digest = correlate_fault(
-                root,
-                fault_id="f-prog",
-                stage_id="test_execute",
-                error_code="target_contract_failed",
-                detail="PortalBlock.java:42 failed",
-                outputs={"assertion_results": {"A-001": {"status": "passed"}, "A-002": {"status": "failed"}}},
-                workspace=worktree,
-                scope_key="coder:portal-logic",
-            )
-            self.assertEqual(4, digest["prior_failed_attempts"])
-            self.assertEqual(1, digest["stagnant_rounds"])
-            self.assertLess(len(json.dumps(digest)), 600)
-
-    def test_mcp_query_context_graph_and_compact_prompt_digest(self):
+    def test_mcp_query_context_graph_and_artifact_compile_filter(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "run"
             _seed_run_artifacts(root)
@@ -1733,63 +1148,49 @@ class GraphRagTests(unittest.TestCase):
                 "kind": "java",
                 "source": {"java": "17"},
                 "target": {"java": "25"},
-                "entries": [{
-                    "id": "java.test",
-                    "category": "api",
-                    "summary": "Java 25 record update",
-                    "applicability": "Uses records",
-                    "migration": "Use PortalBlock helper",
-                    "compat": "Keep signature",
-                    "verification": "Compile check",
-                    "evidence": [{"source": "https://openjdk.org/", "locator": "JEP", "supports": "Spec"}],
-                }],
+                "entries": [
+                    {
+                        "id": "java.test",
+                        "category": "api",
+                        "summary": "Java 25 record update",
+                        "applicability": "Uses records",
+                        "migration": "Use PortalBlock helper",
+                        "compat": "Keep signature",
+                        "verification": "Compile check",
+                        "evidence": [{"source": "https://openjdk.org/", "locator": "JEP", "supports": "Spec"}],
+                    }
+                ],
             }
             ingest_wiki_pages(run_graph_path(root), [page_sample])
-            lib_dir = Path(tmp) / "wiki-lib-sample" / "java"
-            lib_dir.mkdir(parents=True)
-            (lib_dir / "sample.json").write_text(json.dumps(page_sample), encoding="utf-8")
-            pack_zip = Path(tmp) / "sample-pack.zip"
-            wiki_knowledge.build_pack(lib_dir.parent, pack_zip, revision="sample-v1")
-            cache_dir = Path(tmp) / "wiki-cache-sample"
-            wiki_knowledge.import_pack(pack_zip, cache_root=cache_dir)
-            wiki_knowledge.prepare_references(
-                root,
-                {"java": {"source": {"java": "17"}, "target": {"java": "25"}}},
-                cache_root=cache_dir,
-                offline=True,
-            )
             session = {"root": str(root), "workspace": str(root / "worktree"), "command_id": "c-1", "deadline_epoch": 9e9}
 
             out = io.StringIO()
             with redirect_stdout(out):
                 _dispatch(session, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-                _dispatch(session, {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "query_context_graph",
-                        "arguments": {"seed_ids": ["A-002"], "hops": 2, "limit": 20},
+                _dispatch(
+                    session,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "query_context_graph",
+                            "arguments": {"seed_ids": ["portal-logic"], "hops": 2, "limit": 20},
+                        },
                     },
-                })
-            lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
-            tool_names = [t["name"] for t in lines[0]["result"]["tools"]]
+                )
+            out_lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+            tool_names = [t["name"] for t in out_lines[0]["result"]["tools"]]
             self.assertIn("query_context_graph", tool_names)
-            payload = json.loads(lines[1]["result"]["content"][0]["text"])
-            self.assertEqual(["assertion:A-002"], payload["seeds"])
-            self.assertTrue(any(n["node_id"] == "behavior:B-001" for n in payload["nodes"]))
+            payload = json.loads(out_lines[1]["result"]["content"][0]["text"])
+            self.assertEqual(["task:portal-logic"], payload["seeds"])
 
-            # artifact_compile session excludes query_context_graph.
             out_ac = io.StringIO()
             with redirect_stdout(out_ac):
                 _dispatch({**session, "kind": "artifact_compile"}, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
             ac_tools = [t["name"] for t in json.loads(out_ac.getvalue())["result"]["tools"]]
             self.assertEqual(["compile_artifact_harness"], ac_tools)
 
-            cmd = SimpleNamespace(stage_id="coder", command_id="exec-c1")
-            snippet = wiki_knowledge.prompt_context(cmd, root)
-            rendered = role_prompt_text("coder") + "\n" + snippet
-            self.assertIn("modport_sandbox_query_context_graph", rendered)
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 from typing import Any
 
 
@@ -16,14 +15,9 @@ WIKI_GRAPH_FILENAME = "wiki-graph.sqlite3"
 MAX_SEED_IDS = 32
 MAX_LIMIT = 64
 MAX_HOPS = 2
-MAX_ATTEMPTS_PER_SCOPE = 32
-_LOG_TAIL_BYTES = 64 * 1024
 
 _SYMBOL_RE = re.compile(
     r"\b(?:[A-Z][A-Za-z0-9_]{3,}|[a-z_][a-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){1,})\b"
-)
-_FRAME_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_./-]+\.(?:java|kt|gradle|kts)):(\d+)\b"
 )
 _STOPWORDS = frozenset({
     "String", "Object", "Integer", "Boolean", "Double", "Float", "Long", "Short", "Byte",
@@ -442,76 +436,9 @@ def _file_stat_token(path: Path | None) -> list[int] | None:
         return None
 
 
-def _ingest_behavior_requirements(
-    conn: sqlite3.Connection,
-    doc: Mapping[str, Any],
-    *,
-    has_fts: bool,
-) -> tuple[dict[str, set[str]], dict[str, str]]:
-    """Ingest behavior requirements; return (anchor_paths_by_behavior, assertion_to_behavior)."""
-    anchor_paths_by_behavior: dict[str, set[str]] = {}
-    assertion_to_behavior: dict[str, str] = {}
-    payload = doc.get("requirements", doc)
-    rows = payload.get("behaviors") if isinstance(payload, Mapping) else None
-    if not isinstance(rows, list):
-        return anchor_paths_by_behavior, assertion_to_behavior
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        bid = str(row.get("behavior_id") or "").strip()
-        if not bid:
-            continue
-        b_node = f"behavior:{bid}"
-        desc = str(row.get("description") or bid)
-        anchors = [a for a in (row.get("source_anchors") or ()) if isinstance(a, Mapping)]
-        assertions = [a for a in (row.get("assertions") or ()) if isinstance(a, Mapping)]
-        body_bits = [desc] + [
-            f"{a.get('path', '')} {a.get('symbol', '')}" for a in anchors
-        ] + [str(a.get("expected") or "") for a in assertions]
-        _upsert_node(
-            conn,
-            node_id=b_node,
-            domain="run",
-            kind="behavior",
-            title=desc[:240],
-            body="\n".join(bit for bit in body_bits if bit),
-            props={
-                "behavior_id": bid,
-                "side": row.get("side"),
-                "source_anchors": anchors[:8],
-            },
-            has_fts=has_fts,
-        )
-        paths_for_b: set[str] = set()
-        for anchor in anchors:
-            apath = str(anchor.get("path") or "").strip()
-            asym = str(anchor.get("symbol") or "").strip()
-            if apath:
-                paths_for_b.add(apath)
-                f_node = f"file:{apath}"
-                _upsert_node(conn, node_id=f_node, domain="run", kind="file", title=apath, body=apath.replace("/", " "), props={"path": apath, "role": "source_anchor"}, has_fts=has_fts)
-                _upsert_edge(conn, b_node, "anchored_at", f_node, {"symbol": asym})
-            if asym:
-                for sym in extract_symbols(asym, limit=6) or [asym]:
-                    _ensure_symbol_edge(conn, b_node, sym, domain="run", has_fts=has_fts)
-        anchor_paths_by_behavior[bid] = paths_for_b
-        for assertion in assertions:
-            aid = str(assertion.get("assertion_id") or "").strip()
-            if not aid:
-                continue
-            assertion_to_behavior[aid] = bid
-            a_node = f"assertion:{aid}"
-            expected = str(assertion.get("expected") or aid)
-            _upsert_node(conn, node_id=a_node, domain="run", kind="assertion", title=f"{aid}: {expected[:200]}", body=f"{aid} {expected}", props={"assertion_id": aid, "behavior_id": bid, "expected": expected}, has_fts=has_fts)
-            _upsert_edge(conn, b_node, "has_assertion", a_node)
-    return anchor_paths_by_behavior, assertion_to_behavior
-
-
 def _ingest_development_plan(
     conn: sqlite3.Connection,
     doc: Mapping[str, Any],
-    anchor_paths_by_behavior: Mapping[str, set[str]],
-    assertion_to_behavior: Mapping[str, str],
     *,
     has_fts: bool,
 ) -> None:
@@ -558,97 +485,17 @@ def _ingest_development_plan(
                 _upsert_edge(conn, t_node, "depends_on", f"task:{dep.strip()}")
         for sym in extract_symbols(text_blob, limit=12):
             _ensure_symbol_edge(conn, t_node, sym, domain="run", has_fts=has_fts)
-        covered_bids: set[str] = set()
-        for aid, bid in assertion_to_behavior.items():
-            if aid in text_blob:
-                covered_bids.add(bid)
-        for bid, apaths in anchor_paths_by_behavior.items():
-            if bid in text_blob:
-                covered_bids.add(bid)
-                continue
-            for owned_path in owned:
-                norm_owned = owned_path.rstrip("/")
-                if any(
-                    ap == norm_owned or ap.startswith(norm_owned + "/") or norm_owned.endswith("/" + Path(ap).name)
-                    for ap in apaths
-                ):
-                    covered_bids.add(bid)
-                    break
-        for bid in sorted(covered_bids):
-            _upsert_edge(conn, t_node, "covers_behavior", f"behavior:{bid}")
-
-
-def _ingest_functional_contract(
-    conn: sqlite3.Connection,
-    doc: Mapping[str, Any],
-    *,
-    has_fts: bool,
-) -> None:
-    contract = doc.get("contract", doc) if isinstance(doc, Mapping) else None
-    if not isinstance(contract, Mapping):
-        return
-    test_evidence = contract.get("test_evidence") if isinstance(contract.get("test_evidence"), Mapping) else {}
-    behaviors = contract.get("behaviors") if isinstance(contract.get("behaviors"), list) else []
-    for beh in behaviors:
-        if not isinstance(beh, Mapping):
-            continue
-        bid = str(beh.get("id") or beh.get("behavior_id") or "").strip()
-        if bid:
-            b_node = f"behavior:{bid}"
-            if conn.execute("SELECT 1 FROM nodes WHERE node_id = ?", (b_node,)).fetchone() is None:
-                anchors = [a for a in (beh.get("source_anchors") or ()) if isinstance(a, Mapping)]
-                desc = str(beh.get("source_evidence") or beh.get("description") or bid)
-                _upsert_node(
-                    conn,
-                    node_id=b_node,
-                    domain="run",
-                    kind="behavior",
-                    title=desc[:240],
-                    body=desc,
-                    props={"behavior_id": bid, "side": beh.get("side"), "source_anchors": anchors[:8]},
-                    has_fts=has_fts,
-                )
-        for ac in (beh.get("assertion_contracts") or ()):
-            if not isinstance(ac, Mapping):
-                continue
-            aid = str(ac.get("assertion_id") or "").strip()
-            if aid:
-                a_node = f"assertion:{aid}"
-                if conn.execute("SELECT 1 FROM nodes WHERE node_id = ?", (a_node,)).fetchone() is None:
-                    text = str(ac.get("text") or ac.get("expected") or aid)
-                    _upsert_node(conn, node_id=a_node, domain="run", kind="assertion", title=f"{aid}: {text[:200]}", body=f"{aid} {text}", props={"assertion_id": aid, "behavior_id": bid, "expected": text}, has_fts=has_fts)
-                if bid:
-                    _upsert_edge(conn, f"behavior:{bid}", "has_assertion", a_node)
-            for tid in (ac.get("test_ids") or ()):
-                if not isinstance(tid, str) or not tid.strip():
-                    continue
-                t_node = f"test:{tid}"
-                decl = test_evidence.get(tid) if isinstance(test_evidence.get(tid), Mapping) else {}
-                _upsert_node(conn, node_id=t_node, domain="run", kind="test_case", title=tid, body=f"{tid} {aid} {bid} {decl.get('executor', '')} {decl.get('path', '')}", props={"test_id": tid, "behavior_id": bid, "executor": decl.get("executor"), "evidence_path": decl.get("path")}, has_fts=has_fts)
-                if aid:
-                    _upsert_edge(conn, f"assertion:{aid}", "verified_by", t_node)
-                if bid:
-                    _upsert_edge(conn, t_node, "covers_behavior", f"behavior:{bid}")
-                ev_path = decl.get("path")
-                if isinstance(ev_path, str) and ev_path.strip():
-                    f_node = f"file:{ev_path}"
-                    _upsert_node(conn, node_id=f_node, domain="run", kind="file", title=ev_path, body=ev_path.replace("/", " "), props={"path": ev_path, "role": "test_evidence"}, has_fts=has_fts)
-                    _upsert_edge(conn, t_node, "declares_evidence", f_node)
 
 
 def sync_run_graph(
     root: Path | str, command: Any = None, *, workspace: Path | str | None = None
 ) -> dict[str, int]:
-    """Incrementally sync Run behavior/plan/contract/Wiki artifacts into ``context-graph.sqlite3``."""
+    """Incrementally sync Run development plan and Wiki artifacts into ``context-graph.sqlite3``."""
     base = Path(root).resolve()
     ws = Path(workspace).resolve() if workspace is not None else None
     db_path = run_graph_path(base)
-    ws_req = ((ws / ".modport/in/behavior-requirements.json", ws / ".modport/behavior-requirements.json") if ws else ())
     ws_plan = ((ws / ".modport/in/development-plan.json", ws / ".modport/out/development-plan.json", ws / ".modport/development-plan.json") if ws else ())
-    ws_contract = ((ws / ".modport/in/functional-contract.json", ws / ".modport/functional-contract.json") if ws else ())
-    req_path = _candidate_artifact_path(base, command, "behavior_requirements", (*ws_req, base / "artifacts/behavior-requirements.json", base / "baseline/.modport/behavior-requirements.json"))
     plan_path = _candidate_artifact_path(base, command, "development_plan", (*ws_plan, base / "artifacts/development-plan.json"))
-    contract_path = _candidate_artifact_path(base, command, "functional_contract_lock", (*ws_contract, base / "artifacts/functional-contract.lock.json"))
     wiki_pages_dir = base / "artifacts" / "wiki" / "pages"
     wiki_files: list[Path] = []
     if wiki_pages_dir.is_dir() and not wiki_pages_dir.is_symlink():
@@ -657,12 +504,10 @@ def sync_run_graph(
             if p.is_file() and not p.is_symlink()
         )
     desired_state = {
-        "req": [str(req_path), _file_stat_token(req_path)] if req_path else None,
         "plan": [str(plan_path), _file_stat_token(plan_path)] if plan_path else None,
-        "contract": [str(contract_path), _file_stat_token(contract_path)] if contract_path else None,
         "wiki": [[p.name, _file_stat_token(p)] for p in wiki_files],
     }
-    if not any((req_path, plan_path, contract_path, wiki_files)) and not db_path.is_file():
+    if not any((plan_path, wiki_files)) and not db_path.is_file():
         return {"nodes": 0, "edges": 0, "wiki_entries": 0, "attempts": 0}
 
     wiki_docs: list[Mapping[str, Any]] = []
@@ -672,28 +517,14 @@ def sync_run_graph(
             if isinstance(loaded, Mapping) and isinstance(loaded.get("entries"), list):
                 wiki_docs.append(loaded)
 
-    # Sync all artifacts AND wiki pages in a single BEGIN IMMEDIATE transaction,
-    # updating meta['sync_state'] only after every ingestion succeeds.
     with _open_graph_db(db_path) as conn:
         prev_row = conn.execute("SELECT value FROM meta WHERE key='sync_state'").fetchone()
         prev_state = json.loads(prev_row["value"]) if prev_row else None
         if prev_state != desired_state:
             has_fts = _fts5_available(conn)
-            anchor_paths: dict[str, set[str]] = {}
-            assertion_to_behavior: dict[str, str] = {}
-            req_doc = _safe_read_json(req_path) if req_path else None
-            if isinstance(req_doc, Mapping):
-                anchor_paths, assertion_to_behavior = _ingest_behavior_requirements(
-                    conn, req_doc, has_fts=has_fts
-                )
             plan_doc = _safe_read_json(plan_path) if plan_path else None
             if isinstance(plan_doc, Mapping):
-                _ingest_development_plan(
-                    conn, plan_doc, anchor_paths, assertion_to_behavior, has_fts=has_fts
-                )
-            contract_doc = _safe_read_json(contract_path) if contract_path else None
-            if isinstance(contract_doc, Mapping):
-                _ingest_functional_contract(conn, contract_doc, has_fts=has_fts)
+                _ingest_development_plan(conn, plan_doc, has_fts=has_fts)
             if wiki_docs and (prev_state is None or prev_state.get("wiki") != desired_state["wiki"]):
                 _ingest_wiki_pages_conn(conn, wiki_docs, has_fts=has_fts)
             conn.execute(
@@ -702,457 +533,6 @@ def sync_run_graph(
                 (json.dumps(desired_state, sort_keys=True),),
             )
     return graph_stats(db_path)
-
-
-def _git_changed_paths(workspace: Path | None, *, limit: int = 16) -> list[str]:
-    if workspace is None or not workspace.is_dir() or workspace.is_symlink():
-        return []
-    if not (workspace / ".git").exists():
-        return []
-    for args in (
-        ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
-        ["git", "status", "--porcelain"],
-    ):
-        try:
-            proc = subprocess.run(
-                args,
-                cwd=workspace,
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return []
-        if proc.returncode != 0:
-            continue
-        paths: list[str] = []
-        for raw in proc.stdout.splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            if args[1] == "status":
-                line = line[3:].strip() if len(raw) >= 4 else line
-                if " -> " in line:
-                    line = line.split(" -> ", 1)[1].strip()
-            line = line.strip('"').replace("\\", "/")
-            if line and line not in paths:
-                paths.append(line)
-                if len(paths) >= limit:
-                    return paths
-        if paths:
-            return paths
-    return []
-
-
-def _compute_outcome_delta(
-    prev_props: Mapping[str, Any] | None,
-    *,
-    error_code: str,
-    unresolved_assertions: Sequence[str],
-    failing_tests: Sequence[str],
-) -> str:
-    if prev_props is None:
-        return "initial"
-    prev_err = str(prev_props.get("error_code") or "")
-    prev_ua = set(prev_props.get("unresolved_assertions") or ())
-    prev_ft = set(prev_props.get("failing_tests") or ())
-    cur_ua = set(unresolved_assertions)
-    cur_ft = set(failing_tests)
-    if prev_err and error_code and prev_err != error_code and not (prev_ua and cur_ua):
-        return "new_error"
-    if cur_ua == prev_ua and cur_ft == prev_ft and error_code == prev_err:
-        return "unchanged"
-    if prev_ua and len(cur_ua) < len(prev_ua):
-        return "progressed"
-    if prev_ft and not cur_ua and not prev_ua and len(cur_ft) < len(prev_ft):
-        return "progressed"
-    if len(cur_ua) > len(prev_ua) or (not cur_ua and not prev_ua and len(cur_ft) > len(prev_ft)):
-        return "regressed"
-    if error_code != prev_err:
-        return "new_error"
-    return "unchanged"
-
-
-def record_repair_attempt(
-    root: Path | str,
-    *,
-    scope_key: str,
-    author_task_id: str,
-    author_stage: str,
-    author_execution_id: str,
-    hypothesis: str = "",
-    workspace: Path | None = None,
-    error_code: str = "",
-    failure_stage: str = "",
-    unresolved_assertions: Sequence[str] = (),
-    failing_tests: Sequence[str] = (),
-    rejection_reason: str = "",
-    error_excerpt: str = "",
-    touched_paths: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Persist one rejected/failed repair attempt and compute its convergence delta."""
-    base = Path(root).resolve()
-    db_path = run_graph_path(base)
-    scope = str(scope_key or "global")
-    ua_list = sorted({str(x) for x in unresolved_assertions if isinstance(x, str) and x.strip()})
-    ft_list = sorted({str(x) for x in failing_tests if isinstance(x, str) and x.strip()})
-    files = (
-        [str(p) for p in touched_paths if isinstance(p, str) and p.strip()][:16]
-        if touched_paths is not None
-        else _git_changed_paths(workspace, limit=16)
-    )
-    with _open_graph_db(db_path) as conn:
-        has_fts = _fts5_available(conn)
-        rows = conn.execute(
-            "SELECT node_id, props_json FROM nodes WHERE domain='run' AND kind='attempt'"
-        ).fetchall()
-        scoped_rows: list[tuple[int, str, dict[str, Any]]] = []
-        for r in rows:
-            try:
-                props = json.loads(r["props_json"])
-            except ValueError:
-                continue
-            if props.get("scope_key") == scope:
-                scoped_rows.append((int(props.get("attempt_seq", 0)), r["node_id"], props))
-        scoped_rows.sort(key=lambda item: item[0])
-        for _, dup_nid, dup_props in scoped_rows:
-            if author_execution_id and dup_props.get("author_execution_id") == author_execution_id:
-                return dup_props
-        prev_seq, _, prev_props = scoped_rows[-1] if scoped_rows else (0, "", None)
-        attempt_seq = prev_seq + 1
-        delta = _compute_outcome_delta(
-            prev_props,
-            error_code=str(error_code or ""),
-            unresolved_assertions=ua_list,
-            failing_tests=ft_list,
-        )
-        nid = f"attempt:{scope}:{attempt_seq}"
-        props = {
-            "attempt_seq": attempt_seq,
-            "scope_key": scope,
-            "author_task_id": str(author_task_id),
-            "author_stage": str(author_stage),
-            "author_execution_id": str(author_execution_id),
-            "hypothesis_summary": str(hypothesis or "")[:400],
-            "touched_paths": files,
-            "error_code": str(error_code or ""),
-            "failure_stage": str(failure_stage or ""),
-            "unresolved_assertions": ua_list[:16],
-            "failing_tests": ft_list[:16],
-            "rejection_reason": str(rejection_reason or "")[:500],
-            "error_excerpt": str(error_excerpt or "")[:400],
-            "outcome_delta": delta,
-        }
-        title = f"{author_task_id} #{attempt_seq} ({delta})"
-        body = "\n".join(
-            part for part in (
-                scope, author_task_id, author_stage, props["hypothesis_summary"],
-                props["rejection_reason"], props["error_excerpt"], *files, *ua_list, *ft_list,
-            ) if part
-        )
-        _upsert_node(
-            conn,
-            node_id=nid,
-            domain="run",
-            kind="attempt",
-            title=title,
-            body=body,
-            props=props,
-            has_fts=has_fts,
-        )
-        _upsert_edge(conn, nid, "targets_task", f"task:{author_task_id}")
-        _upsert_edge(conn, nid, "in_scope", f"scope:{scope}")
-        for fp in files:
-            _upsert_edge(conn, nid, "touched_path", f"file:{fp}")
-        for aid in ua_list[:16]:
-            _upsert_edge(conn, nid, "rejected_for", f"assertion:{aid}")
-        for tid in ft_list[:16]:
-            _upsert_edge(conn, nid, "rejected_for", f"test:{tid}")
-        if len(scoped_rows) + 1 > MAX_ATTEMPTS_PER_SCOPE:
-            for _, old_nid, _ in scoped_rows[: len(scoped_rows) + 1 - MAX_ATTEMPTS_PER_SCOPE]:
-                _delete_node(conn, old_nid, has_fts=has_fts)
-        return props
-
-
-def _extract_unresolved_from_report(
-    report: Mapping[str, Any] | None,
-    contract_doc: Mapping[str, Any] | None = None,
-) -> tuple[list[str], list[str]]:
-    unresolved_assertions: set[str] = set()
-    failing_tests: set[str] = set()
-    if not isinstance(report, Mapping):
-        return [], []
-    assertion_results = report.get("assertion_results")
-    if isinstance(assertion_results, Mapping):
-        for aid, row in assertion_results.items():
-            if not isinstance(row, Mapping) or row.get("status") != "passed":
-                unresolved_assertions.add(str(aid))
-    case_results = report.get("case_results")
-    if isinstance(case_results, Mapping):
-        for tid, row in case_results.items():
-            status = row.get("status") if isinstance(row, Mapping) else None
-            outcome = row.get("test_outcome") if isinstance(row, Mapping) else None
-            if status != "passed" or (outcome is not None and outcome != "passed"):
-                failing_tests.add(str(tid))
-    for tid in (report.get("missing_tests") or ()):
-        if isinstance(tid, str) and tid.strip():
-            failing_tests.add(tid.strip())
-    if isinstance(report.get("required_behavior_assessments"), Mapping):
-        for bid, row in report["required_behavior_assessments"].items():
-            if isinstance(row, Mapping) and row.get("status") != "passed":
-                for aid in (row.get("missing_assertions") or row.get("unresolved_assertions") or ()):
-                    if isinstance(aid, str) and aid.strip():
-                        unresolved_assertions.add(aid.strip())
-                if not (row.get("missing_assertions") or row.get("unresolved_assertions")):
-                    unresolved_assertions.add(f"behavior:{bid}")
-    if failing_tests and isinstance(contract_doc, Mapping):
-        contract = contract_doc.get("contract", contract_doc)
-        for beh in (contract.get("behaviors") or () if isinstance(contract, Mapping) else ()):
-            if not isinstance(beh, Mapping):
-                continue
-            for ac in (beh.get("assertion_contracts") or ()):
-                if not isinstance(ac, Mapping):
-                    continue
-                tids = {str(t) for t in (ac.get("test_ids") or ())}
-                if tids & failing_tests and isinstance(ac.get("assertion_id"), str):
-                    unresolved_assertions.add(ac["assertion_id"])
-    return sorted(unresolved_assertions), sorted(failing_tests)
-
-
-def _tail_text(path: Path, limit: int = _LOG_TAIL_BYTES) -> str:
-    if not path.is_file() or path.is_symlink():
-        return ""
-    try:
-        with path.open("rb") as fh:
-            fh.seek(0, 2)
-            size = fh.tell()
-            fh.seek(max(0, size - limit))
-            return fh.read(limit).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
-def _parse_frames_and_symbols(text: str) -> tuple[list[str], list[str]]:
-    frames: list[str] = []
-    seen_f: set[str] = set()
-    for match in _FRAME_RE.finditer(text):
-        rel = match.group(1).lstrip("./")
-        if rel.startswith("workspace/"):
-            rel = rel[len("workspace/"):]
-        if rel not in seen_f:
-            seen_f.add(rel)
-            frames.append(rel)
-            if len(frames) >= 12:
-                break
-    symbols = extract_symbols(text, limit=16)
-    return frames, symbols
-
-
-def correlate_fault(
-    root: Path | str,
-    *,
-    fault_id: str,
-    stage_id: str,
-    error_code: str = "",
-    detail: str = "",
-    outputs: Mapping[str, Any] | None = None,
-    log_paths: Sequence[Path] = (),
-    workspace: Path | None = None,
-    scope_key: str = "global",
-    command: Any = None,
-) -> dict[str, Any]:
-    """Deterministically correlate failure logs, contract gaps, graph topology, and recent edits."""
-    base = Path(root).resolve()
-    sync_run_graph(base, command=command, workspace=workspace)
-    db_path = run_graph_path(base)
-
-    contract_doc = (
-        (_safe_read_json(workspace / ".modport/functional-contract.json") if workspace else None)
-        or _safe_read_json(base / "artifacts" / "functional-contract.lock.json")
-    )
-    ua_out, ft_out = _extract_unresolved_from_report(outputs, contract_doc)
-    unresolved_set = set(ua_out)
-    failing_test_set = set(ft_out)
-
-    if stage_id in {"test_execute", "acceptance_build", "client_smoke", "target_build", "artifact_test_execute"}:
-        report_doc = _safe_read_json(base / "artifacts" / "target-contract-report.json")
-        ua_rep, ft_rep = _extract_unresolved_from_report(report_doc, contract_doc)
-        unresolved_set.update(ua_rep)
-        failing_test_set.update(ft_rep)
-        if not report_doc and outputs and isinstance(outputs.get("artifact_refs"), Mapping):
-            ref = outputs["artifact_refs"].get("independent_test_result")
-            if isinstance(ref, Mapping) and isinstance(ref.get("path"), str):
-                ind_doc = _safe_read_json(base / ref["path"])
-                ua_ind, ft_ind = _extract_unresolved_from_report(ind_doc, contract_doc)
-                unresolved_set.update(ua_ind)
-                failing_test_set.update(ft_ind)
-
-    text_chunks = [str(detail or "")]
-    candidate_logs = list(log_paths)
-    if stage_id in {"test_execute", "acceptance_build", "client_smoke", "target_build", "artifact_test_execute"}:
-        default_log = base / "logs" / "target-contract-tests.log"
-        if default_log not in candidate_logs:
-            candidate_logs.append(default_log)
-    for lp in candidate_logs[:4]:
-        chunk = _tail_text(Path(lp))
-        if chunk:
-            text_chunks.append(chunk)
-    frames, symbols = _parse_frames_and_symbols("\n".join(text_chunks))
-
-    recent_edits = _git_changed_paths(workspace, limit=24) if workspace is not None else []
-    recent_set = set(recent_edits)
-
-    unresolved_assertions = sorted(unresolved_set)
-    failing_tests = sorted(failing_test_set)
-    implicated_behaviors: list[str] = []
-    implicated_tasks: list[str] = []
-    suspect_files: list[str] = []
-    prior_failed_attempts = 0
-    stagnant_rounds = 0
-
-    with _open_graph_db(db_path) as conn:
-        has_fts = _fts5_available(conn)
-        f_node = f"fault:{fault_id}"
-        seed_nodes: set[str] = set()
-        for aid in unresolved_assertions:
-            a_node = aid if aid.startswith("behavior:") else f"assertion:{aid}"
-            seed_nodes.add(a_node)
-            _upsert_edge(conn, f_node, "unresolved_assertion", a_node)
-        for tid in failing_tests:
-            t_node = f"test:{tid}"
-            seed_nodes.add(t_node)
-            _upsert_edge(conn, f_node, "failed_test", t_node)
-        for frame in frames:
-            fl_node = f"file:{frame}"
-            seed_nodes.add(fl_node)
-            _upsert_edge(conn, f_node, "failed_at_frame", fl_node)
-        for sym in symbols:
-            _ensure_symbol_edge(conn, f_node, sym, domain="run", has_fts=has_fts)
-
-        if seed_nodes:
-            placeholders = ",".join("?" for _ in seed_nodes)
-            edge_rows = conn.execute(
-                f"SELECT src, rel, dst FROM edges WHERE src IN ({placeholders}) OR dst IN ({placeholders})",
-                (*seed_nodes, *seed_nodes),
-            ).fetchall()
-            beh_set: set[str] = set()
-            task_set: set[str] = set()
-            for er in edge_rows:
-                for endpoint in (er["src"], er["dst"]):
-                    if endpoint.startswith("behavior:"):
-                        beh_set.add(endpoint.split(":", 1)[1])
-                    elif endpoint.startswith("task:"):
-                        task_set.add(endpoint.split(":", 1)[1])
-            if beh_set:
-                b_nodes = [f"behavior:{b}" for b in beh_set]
-                b_ph = ",".join("?" for _ in b_nodes)
-                for tr in conn.execute(
-                    f"SELECT src, dst FROM edges WHERE rel='covers_behavior' AND dst IN ({b_ph})",
-                    b_nodes,
-                ).fetchall():
-                    if tr["src"].startswith("task:"):
-                        task_set.add(tr["src"].split(":", 1)[1])
-            implicated_behaviors = sorted(beh_set)
-            implicated_tasks = sorted(task_set)
-
-        for tid in implicated_tasks:
-            _upsert_edge(conn, f_node, "implicates_task", f"task:{tid}")
-
-        for rp in recent_edits:
-            if rp in frames or any(rp.endswith("/" + Path(f).name) for f in frames):
-                suspect_files.append(rp)
-        if not suspect_files and implicated_tasks:
-            t_nodes = [f"task:{t}" for t in implicated_tasks]
-            t_ph = ",".join("?" for _ in t_nodes)
-            for orow in conn.execute(
-                f"SELECT dst FROM edges WHERE rel='owns_path' AND src IN ({t_ph})",
-                t_nodes,
-            ).fetchall():
-                owned = orow["dst"].split(":", 1)[1]
-                for rp in recent_edits:
-                    if rp == owned or rp.startswith(owned.rstrip("/") + "/") or rp in recent_set:
-                        if rp not in suspect_files:
-                            suspect_files.append(rp)
-        if not suspect_files:
-            suspect_files = frames[:4]
-        for sf in suspect_files[:8]:
-            _upsert_edge(conn, f_node, "suspect_recent_edit", f"file:{sf}")
-
-        att_rows = conn.execute(
-            "SELECT props_json FROM nodes WHERE domain='run' AND kind='attempt'"
-        ).fetchall()
-        scoped_attempts: list[dict[str, Any]] = []
-        for ar in att_rows:
-            try:
-                props = json.loads(ar["props_json"])
-            except ValueError:
-                continue
-            if props.get("scope_key") == scope_key:
-                scoped_attempts.append(props)
-        scoped_attempts.sort(key=lambda x: int(x.get("attempt_seq", 0)))
-        prior_failed_attempts = len(scoped_attempts)
-        for item in reversed(scoped_attempts):
-            if item.get("outcome_delta") in {"unchanged", "regressed"}:
-                stagnant_rounds += 1
-            else:
-                break
-
-        digest = {
-            "fault_node": f_node,
-            "stage": str(stage_id),
-            "error_code": str(error_code or ""),
-            "unresolved_assertions": unresolved_assertions[:6],
-            "unresolved_assertion_count": len(unresolved_assertions),
-            "implicated_behaviors": implicated_behaviors[:4],
-            "implicated_tasks": implicated_tasks[:4],
-            "suspect_files": suspect_files[:4],
-            "stagnant_rounds": stagnant_rounds,
-            "prior_failed_attempts": prior_failed_attempts,
-        }
-        _upsert_node(
-            conn,
-            node_id=f_node,
-            domain="run",
-            kind="fault",
-            title=f"{stage_id}: {error_code or 'failed'}",
-            body="\n".join(
-                part for part in (
-                    stage_id, error_code, str(detail or "")[:400],
-                    *unresolved_assertions, *failing_tests, *frames, *symbols,
-                ) if part
-            ),
-            props=digest,
-            has_fts=has_fts,
-        )
-    return digest
-
-
-def read_fault_digest(
-    root: Path | str,
-    *,
-    fault_id: str | None = None,
-) -> dict[str, Any] | None:
-    """Read an existing compact fault digest from ``context-graph.sqlite3`` if present."""
-    path = run_graph_path(root)
-    if not path.is_file() or path.is_symlink():
-        return None
-    try:
-        with _open_graph_db(path, readonly=True) as conn:
-            if fault_id:
-                row = conn.execute(
-                    "SELECT props_json FROM nodes WHERE node_id = ? AND kind='fault'",
-                    (f"fault:{fault_id}",),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT props_json FROM nodes WHERE kind='fault' ORDER BY rowid DESC LIMIT 1"
-                ).fetchone()
-            if row is None:
-                return None
-            return json.loads(row["props_json"])
-    except (OSError, sqlite3.Error, ValueError):
-        return None
 
 
 def _resolve_seed_ids(conn: sqlite3.Connection, seed_ids: Sequence[str]) -> list[str]:
@@ -1339,56 +719,3 @@ def query_context_graph(
             "stats": graph_stats(path),
             "truncated": len(visited) > len(kept_ids),
         }
-
-
-def prior_repairs_for_report(root: Path | str, *, limit: int = 12) -> list[dict[str, Any]]:
-    """Return bounded prior repair attempts sorted chronologically for diagnostic reports."""
-    path = run_graph_path(root)
-    if not path.is_file() or path.is_symlink():
-        return []
-    try:
-        with _open_graph_db(path, readonly=True) as conn:
-            rows = conn.execute(
-                "SELECT props_json FROM nodes WHERE domain='run' AND kind='attempt'"
-            ).fetchall()
-            items: list[dict[str, Any]] = []
-            for r in rows:
-                try:
-                    items.append(json.loads(r["props_json"]))
-                except ValueError:
-                    continue
-            items.sort(key=lambda x: (str(x.get("scope_key", "")), int(x.get("attempt_seq", 0))))
-            return items[-limit:]
-    except (OSError, sqlite3.Error, ValueError):
-        return []
-
-
-def behavior_context_from_graph(root: Path | str, behavior_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
-    """Return source anchors and implicated tasks for each requested ``behavior_id``."""
-    path = run_graph_path(root)
-    if not behavior_ids or not path.is_file() or path.is_symlink():
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    try:
-        with _open_graph_db(path, readonly=True) as conn:
-            for bid in behavior_ids:
-                b_node = f"behavior:{bid}"
-                row = conn.execute("SELECT props_json FROM nodes WHERE node_id = ?", (b_node,)).fetchone()
-                anchors: list[Any] = []
-                if row is not None:
-                    try:
-                        anchors = list(json.loads(row["props_json"]).get("source_anchors") or ())
-                    except ValueError:
-                        anchors = []
-                tasks = sorted(
-                    r["src"].split(":", 1)[1]
-                    for r in conn.execute(
-                        "SELECT src FROM edges WHERE rel='covers_behavior' AND dst = ?",
-                        (b_node,),
-                    ).fetchall()
-                    if r["src"].startswith("task:")
-                )
-                out[str(bid)] = {"source_anchors": anchors, "implicated_tasks": tasks}
-    except (OSError, sqlite3.Error, ValueError):
-        return out
-    return out

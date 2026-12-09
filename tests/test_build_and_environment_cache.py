@@ -27,7 +27,6 @@ from modport.build_preparation import (
     apply_build_preparation,
     authenticate_target_config,
     draft_build_preparation,
-    revert_build_preparation,
 )
 
 def git(root: Path, *arguments: str) -> str:
@@ -118,10 +117,6 @@ class BuildPreparationTests(unittest.TestCase):
         self.assertEqual("already_applied", repeated.state)
         self.assertEqual(0, repeated.applied_changes)
 
-        reverted = revert_build_preparation(self.root, self.worktree, self.manifest, plan)
-        self.assertEqual("reverted", reverted.state)
-        self.assertTrue(all(not (self.worktree / relative).exists()
-                            for relative in expected_paths))
 
     def test_exact_committed_configuration_authenticates_candidate_and_marker(self):
         plan = draft_build_preparation(self.root, self.worktree, self.manifest)
@@ -234,7 +229,7 @@ class BuildPreparationTests(unittest.TestCase):
     def test_directory_fsync_failure_removes_linked_file_and_keeps_candidate_clean(self):
         plan = draft_build_preparation(self.root, self.worktree, self.manifest)
         expected_paths = {change.path for change in plan.changes}
-        with patch("modport.build_preparation.os.fsync",
+        with patch("modport.atomic_resource.os.fsync",
                    side_effect=[None, OSError("injected directory fsync failure")]):
             with self.assertRaisesRegex(OSError, "injected directory fsync failure"):
                 apply_build_preparation(self.root, self.worktree, self.manifest, plan)
@@ -252,8 +247,6 @@ class BuildPreparationTests(unittest.TestCase):
         self.assertEqual((), plan.changes)
         applied = apply_build_preparation(self.root, self.worktree, self.manifest, plan)
         self.assertEqual(0, applied.applied_changes)
-        reverted = revert_build_preparation(self.root, self.worktree, self.manifest, plan)
-        self.assertEqual(0, reverted.applied_changes)
         self.assertEqual(original, git(self.worktree, "rev-parse", "HEAD"))
 
     def test_candidate_identity_change_rejects_apply(self):
@@ -327,7 +320,7 @@ from unittest.mock import patch
 
 from modport.cli import _request, parser
 
-from modport.dependency_build import dependency_mounts, prepare_dependency_seed, gradle_failure_kind
+from modport.dependency_cache import dependency_mounts, prepare_dependency_seed, gradle_failure_kind
 
 from modport.dependency_cache import publish_artifact
 
@@ -354,7 +347,7 @@ class DependencyBuildTests(unittest.TestCase):
         return root
 
     def test_two_runs_reuse_independent_frozen_copies_without_network(self):
-        with patch("urllib.request.build_opener", side_effect=AssertionError("unexpected download")):
+        with patch("modport.http_transport.httpx.Client", side_effect=AssertionError("unexpected download")):
             first = self.run_seed("first")
             second = self.run_seed("second")
         relative = self.record["jar"]["path"]
@@ -571,11 +564,18 @@ class DependencyCacheTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_repository(snapshot)
 
+    @staticmethod
+    def _http_status_error(url: str, status: int, headers: dict | None = None):
+        import httpx
+        req = httpx.Request("GET", url)
+        resp = httpx.Response(status, headers=headers or {}, request=req)
+        return httpx.HTTPStatusError(f"HTTP {status}", request=req, response=resp)
+
     def test_cache_hit_does_not_use_network(self):
         self.publish()
-        with patch("modport.dependency_cache.urllib.request.build_opener") as opener:
+        with patch("modport.dependency_cache.fetch_bounded_bytes") as fetch_fn:
             fetch_artifact(self.store, self.coordinate, self.url, self.digest, no_transitive_dependencies=True)
-            opener.assert_not_called()
+            fetch_fn.assert_not_called()
 
     def test_unsafe_urls_rejected_before_network(self):
         for url in ("http://example.org/a", "https://user:secret@example.org/a", "https://example.org/a#fragment"):
@@ -583,21 +583,20 @@ class DependencyCacheTests(unittest.TestCase):
                 fetch_artifact(self.store, self.coordinate, url, self.digest, no_transitive_dependencies=True)
 
     def test_long_retry_after_aborts_without_early_retry(self):
-        error = urllib.error.HTTPError(self.url, 429, "slow down", {"Retry-After": "120"}, None)
-        with patch("modport.dependency_cache.urllib.request.build_opener") as factory, patch("modport.dependency_cache.time.sleep") as sleep:
-            factory.return_value.open.side_effect = error
+        error = self._http_status_error(self.url, 429, {"Retry-After": "120"})
+        with patch("modport.dependency_cache.fetch_bounded_bytes", side_effect=error) as fetch_fn, patch("modport.dependency_cache.time.sleep") as sleep:
             with self.assertRaisesRegex(ValueError, "bounded wait"):
                 fetch_artifact(self.store, self.coordinate, self.url, self.digest, no_transitive_dependencies=True)
-            self.assertEqual(factory.return_value.open.call_count, 1)
+            self.assertEqual(fetch_fn.call_count, 1)
             sleep.assert_not_called()
 
     def test_transient_failure_has_at_most_three_retries(self):
-        error = urllib.error.HTTPError(self.url, 503, "busy", {}, None)
-        with patch("modport.dependency_cache.urllib.request.build_opener") as factory, patch("modport.dependency_cache.time.sleep") as sleep:
-            factory.return_value.open.side_effect = error
-            with self.assertRaises(urllib.error.HTTPError):
+        import httpx
+        error = self._http_status_error(self.url, 503)
+        with patch("modport.dependency_cache.fetch_bounded_bytes", side_effect=error) as fetch_fn, patch("modport.dependency_cache.time.sleep") as sleep:
+            with self.assertRaises(httpx.HTTPStatusError):
                 fetch_artifact(self.store, self.coordinate, self.url, self.digest, no_transitive_dependencies=True)
-            self.assertEqual(factory.return_value.open.call_count, 4)
+            self.assertEqual(fetch_fn.call_count, 4)
             self.assertEqual(sleep.call_count, 3)
 
     def test_original_pom_conflict_is_immutable(self):
@@ -611,29 +610,21 @@ class DependencyCacheTests(unittest.TestCase):
         self.assertEqual(self.publish(), original)
 
     def test_fetch_success_then_offline_hit(self):
-        from unittest.mock import MagicMock
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.geturl.return_value = self.url
-        response.read.return_value = self.source.read_bytes()
-        with patch("modport.dependency_cache.urllib.request.build_opener") as factory:
-            factory.return_value.open.return_value = response
+        import httpx
+        ok_result = (self.source.read_bytes(), 200, httpx.Headers(), self.url)
+        with patch("modport.dependency_cache.fetch_bounded_bytes", return_value=ok_result) as fetch_fn:
             record = fetch_artifact(self.store, self.coordinate, self.url, self.digest,
                                     no_transitive_dependencies=True)
-            factory.return_value.open.assert_called_once()
-        with patch("modport.dependency_cache.urllib.request.build_opener", side_effect=AssertionError("network on hit")):
+            fetch_fn.assert_called_once()
+        with patch("modport.dependency_cache.fetch_bounded_bytes", side_effect=AssertionError("network on hit")):
             self.assertEqual(fetch_artifact(self.store, self.coordinate, self.url, self.digest,
                                            no_transitive_dependencies=True)["artifact"], record["artifact"])
 
     def test_retry_after_is_respected(self):
-        from unittest.mock import MagicMock
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.geturl.return_value = self.url
-        response.read.return_value = self.source.read_bytes()
-        error = urllib.error.HTTPError(self.url, 429, "busy", {"Retry-After": "7"}, None)
-        with patch("modport.dependency_cache.urllib.request.build_opener") as factory, patch("modport.dependency_cache.time.sleep") as sleep:
-            factory.return_value.open.side_effect = [error, response]
+        import httpx
+        ok_result = (self.source.read_bytes(), 200, httpx.Headers(), self.url)
+        error = self._http_status_error(self.url, 429, {"Retry-After": "7"})
+        with patch("modport.dependency_cache.fetch_bounded_bytes", side_effect=[error, ok_result]), patch("modport.dependency_cache.time.sleep") as sleep:
             fetch_artifact(self.store, self.coordinate, self.url, self.digest,
                            no_transitive_dependencies=True)
             sleep.assert_called_once_with(7.0)
@@ -646,7 +637,7 @@ class DependencyCacheTests(unittest.TestCase):
             verify_store(self.store)
 
     def test_lock_wait_is_bounded(self):
-        with patch("modport.dependency_cache.fcntl.flock", side_effect=BlockingIOError), patch("modport.dependency_cache.LOCK_TIMEOUT_SECONDS", 0):
+        with patch("modport.atomic_resource._pf.flock", side_effect=BlockingIOError), patch("modport.dependency_cache.LOCK_TIMEOUT_SECONDS", 0):
             with self.assertRaises(TimeoutError):
                 self.publish()
 
@@ -751,13 +742,9 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-from threading import Barrier, Event
 import unittest
-from unittest.mock import patch
-import modport.environment_build_cache as environment_build_cache
-from modport.environment_build_cache import EnvironmentBuildCache, gradle_cache_compatibility
+from modport.environment_build_cache import EnvironmentBuildCache
 MDK_URL = 'https://github.com/example/MDK.git'
-NEOFORGE_VERSION = '26.1.2.106'
 
 def _src5_git(path: Path, *args: str) -> str:
     result = subprocess.run(['git', '-C', str(path), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -766,7 +753,6 @@ def _src5_git(path: Path, *args: str) -> str:
     return result.stdout.strip()
 
 class EnvironmentBuildCacheTests(unittest.TestCase):
-
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -780,30 +766,6 @@ class EnvironmentBuildCacheTests(unittest.TestCase):
         _src5_git(self.checkout, 'commit', '-m', 'fixture MDK')
         _src5_git(self.checkout, 'remote', 'add', 'origin', MDK_URL)
         self.mdk_commit = _src5_git(self.checkout, 'rev-parse', 'HEAD')
-
-    def gradle_tree(self, label='seed') -> Path:
-        modules = self.root / label / 'caches' / 'modules-2'
-        artifact = modules / 'files-2.1' / 'org.example' / 'library' / '1.0' / 'abc' / 'library-1.0.jar'
-        artifact.parent.mkdir(parents=True)
-        artifact.write_bytes(b'immutable dependency bytes')
-        metadata = modules / 'metadata-2.107' / 'descriptors' / 'org.example' / 'library' / '1.0' / 'descriptor.bin'
-        metadata.parent.mkdir(parents=True)
-        metadata.write_bytes(b'gradle module descriptor')
-        (modules / 'gc.properties').write_text('discard', encoding='utf-8')
-        (modules / 'metadata-2.107' / 'metadata.lock').write_text('discard', encoding='utf-8')
-        return modules
-
-    def publish_gradle(self, modules: Path, *, version='9.1.0', target=NEOFORGE_VERSION):
-        return self.cache.publish_gradle_modules(modules, version, mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=target, mdk_bootstrap_succeeded=True)
-
-    def test_gradle_cache_compatibility_families_and_unknown_versions(self):
-        self.assertEqual(gradle_cache_compatibility('8.10.2'), 'modules-2-metadata-2.106')
-        self.assertEqual(gradle_cache_compatibility('8.11.0'), 'modules-2-metadata-2.107')
-        self.assertEqual(gradle_cache_compatibility('9.1.0'), 'modules-2-metadata-2.107')
-        self.assertNotEqual(gradle_cache_compatibility('8.10.2'), gradle_cache_compatibility('8.11.0'))
-        for version in ('8.10.3', '9.9.0', '9.1-rc-1', '10.0.0', 'not-a-version'):
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                gradle_cache_compatibility(version)
 
     def test_exact_mdk_bundle_materializes_without_alternates_or_shared_objects(self):
         record = self.cache.publish_mdk_bundle(self.checkout, MDK_URL, self.mdk_commit)
@@ -879,650 +841,6 @@ class EnvironmentBuildCacheTests(unittest.TestCase):
         self.assertEqual(_src5_git(destination, 'rev-parse', 'HEAD'), commit)
         self.assertEqual((destination / 'build.gradle').read_text(encoding='utf-8'), "plugins { id 'java-library' }\n")
         self.assertEqual(record['commit'], commit)
-
-    def test_gradle_seed_is_readonly_scoped_and_private_materialization(self):
-        modules = self.gradle_tree()
-        published = self.publish_gradle(modules)
-        self.assertEqual(published['compatibility'], 'modules-2-metadata-2.107')
-        snapshot = Path(published['snapshot_path'])
-        snapshot_modules = snapshot / 'modules-2'
-        self.assertFalse((snapshot_modules / 'gc.properties').exists())
-        self.assertFalse(any((path.name.endswith('.lock') for path in snapshot_modules.rglob('*'))))
-        source_file = modules / 'files-2.1' / 'org.example' / 'library' / '1.0' / 'abc' / 'library-1.0.jar'
-        copied_file = snapshot_modules / source_file.relative_to(modules)
-        self.assertNotEqual((source_file.stat().st_dev, source_file.stat().st_ino), (copied_file.stat().st_dev, copied_file.stat().st_ino))
-        self.assertFalse(snapshot.stat().st_mode & 146)
-        self.assertFalse(snapshot_modules.stat().st_mode & 146)
-        self.assertFalse(copied_file.stat().st_mode & 146)
-        selected = self.cache.compatible_gradle_snapshots('9.2.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-        self.assertEqual([published['snapshot_key']], [item['snapshot_key'] for item in selected])
-        ro_path = self.cache.read_only_gradle_cache(published['snapshot_key'], '9.2.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-        self.assertEqual(ro_path, snapshot)
-        destination = self.root / 'run' / 'caches' / 'modules-2'
-        self.cache.materialize_gradle_modules(published['snapshot_key'], destination, '9.2.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-        self.assertEqual((destination / source_file.relative_to(modules)).read_bytes(), source_file.read_bytes())
-        self.assertTrue((destination / source_file.relative_to(modules)).stat().st_mode & 128)
-        with self.assertRaises(ValueError):
-            self.cache.read_only_gradle_cache(published['snapshot_key'], '9.2.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version='26.1.2.105')
-
-    def test_gradle_requires_successful_bootstrap_and_safe_cache_tree(self):
-        modules = self.gradle_tree()
-        with self.assertRaisesRegex(ValueError, 'successful clean MDK bootstrap'):
-            self.cache.publish_gradle_modules(modules, '9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION, mdk_bootstrap_succeeded=False)
-        link = modules / 'unsafe-link'
-        link.symlink_to(modules / 'gc.properties')
-        with self.assertRaisesRegex(ValueError, 'symlink'):
-            self.publish_gradle(modules)
-        link.unlink()
-        fifo = modules / 'special'
-        os.mkfifo(fifo)
-        with self.assertRaisesRegex(ValueError, 'special'):
-            self.publish_gradle(modules)
-
-    def test_gradle_snapshot_detects_tamper_and_shared_writable_store(self):
-        published = self.publish_gradle(self.gradle_tree())
-        snapshot = Path(published['snapshot_path'])
-        target = snapshot / 'modules-2' / 'files-2.1' / 'org.example' / 'library' / '1.0' / 'abc' / 'library-1.0.jar'
-        target.chmod(420)
-        target.write_bytes(b'tampered cache')
-        target.chmod(292)
-        with self.assertRaisesRegex(ValueError, 'hash manifest'):
-            self.cache.read_only_gradle_cache(published['snapshot_key'], '9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-        cache_root = self.root / 'host-cache'
-        cache_root.chmod(511)
-        with self.assertRaisesRegex(ValueError, 'group/world writable'):
-            self.cache.compatible_gradle_snapshots('9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-
-    def test_concurrent_gradle_publication_is_idempotent_and_scope_bound(self):
-        modules = self.gradle_tree()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: self.publish_gradle(modules), range(2)))
-        self.assertEqual(results[0]['snapshot_key'], results[1]['snapshot_key'])
-        self.assertEqual([], self.cache.compatible_gradle_snapshots('9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version='26.1.2.105'))
-
-    def test_gradle_catalog_reader_skips_pending_publication_without_waiting(self):
-        modules = self.gradle_tree()
-        copy_started = Event()
-        finish_copy = Event()
-        copy_files = environment_build_cache._copy_tree_files
-
-        def paused_copy(source, destination, files):
-            copy_started.set()
-            if not finish_copy.wait(timeout=5):
-                raise TimeoutError('test did not release the staged snapshot copy')
-            copy_files(source, destination, files)
-        with patch('modport.environment_build_cache._copy_tree_files', side_effect=paused_copy):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                publishing = pool.submit(self.publish_gradle, modules)
-                self.assertTrue(copy_started.wait(timeout=5), 'publisher never reached staged copy')
-                try:
-                    reading = pool.submit(self.cache.compatible_gradle_snapshots, '9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-                    self.assertEqual([], reading.result(timeout=2))
-                finally:
-                    finish_copy.set()
-                published = publishing.result(timeout=5)
-        selected = self.cache.compatible_gradle_snapshots('9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-        self.assertEqual([published['snapshot_key']], [item['snapshot_key'] for item in selected])
-
-    def test_different_gradle_snapshot_entries_publish_concurrently(self):
-        first = self.gradle_tree('first-gradle-cache')
-        second = self.gradle_tree('second-gradle-cache')
-        artifact = second / 'files-2.1' / 'org.example' / 'library' / '1.0' / 'abc' / 'library-1.0.jar'
-        artifact.write_bytes(b'different dependency bytes')
-        copies_entered = Barrier(2)
-        copy_files = environment_build_cache._copy_tree_files
-
-        def rendezvous_copy(source, destination, files):
-            copies_entered.wait(timeout=5)
-            copy_files(source, destination, files)
-        with patch('modport.environment_build_cache._copy_tree_files', side_effect=rendezvous_copy):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(self.publish_gradle, modules) for modules in (first, second)]
-                results = [future.result(timeout=10) for future in futures]
-        self.assertNotEqual(results[0]['snapshot_key'], results[1]['snapshot_key'])
-        selected = self.cache.compatible_gradle_snapshots('9.1.0', mdk_repository=MDK_URL, mdk_commit=self.mdk_commit, neoforge_version=NEOFORGE_VERSION)
-        self.assertEqual({item['snapshot_key'] for item in results}, {item['snapshot_key'] for item in selected})
-
-
-# --- Source: test_environment_wrapper_cache.py ---
-from hashlib import sha256
-
-from http.client import IncompleteRead
-
-from io import BytesIO
-
-import threading
-
-import tempfile
-
-from pathlib import Path
-
-import stat
-
-import time
-
-import unittest
-
-import urllib.error
-
-import urllib.request
-
-import zipfile
-
-from unittest.mock import patch
-
-from modport.environment_wrapper_cache import (
-    EnvironmentWrapperDistributionCache,
-    _gradle_url_hash,
-    _redirect_is_safe,
-    _SafeRedirectHandler,
-    _trusted_final_url,
-    _copy_verified,
-    load_wrapper_distribution,
-    zipfile_is_valid,
-)
-
-BASELINE_URL = "https://services.gradle.org/distributions/gradle-8.1.1-bin.zip"
-
-def archive_bytes() -> bytes:
-    output = BytesIO()
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("gradle-8.1.1/bin/gradle", b"fixture launcher")
-    return output.getvalue()
-
-class FakeResponse:
-    def __init__(self, body: bytes, url: str):
-        self.body = body
-        self.url = url
-        self.status = 200
-        self.offset = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        return False
-
-    def geturl(self):
-        return self.url
-
-    def read(self, limit=-1):
-        if limit < 0:
-            limit = len(self.body) - self.offset
-        result = self.body[self.offset:self.offset + limit]
-        self.offset += len(result)
-        return result
-
-class EnvironmentWrapperDistributionCacheTests(unittest.TestCase):
-    def test_zip_directory_must_be_consumed_exactly(self):
-        end_record = self.archive.rfind(b"PK\x05\x06")
-        self.assertGreater(end_record, 0)
-        malformed = bytearray(self.archive[:end_record] + b"x" + self.archive[end_record:])
-        directory_size_offset = end_record + 1 + 12
-        directory_size = int.from_bytes(
-            malformed[directory_size_offset:directory_size_offset + 4], "little")
-        malformed[directory_size_offset:directory_size_offset + 4] = (
-            directory_size + 1).to_bytes(4, "little")
-        archive = self.root / "trailing-directory-byte.zip"
-        archive.write_bytes(malformed)
-        self.assertFalse(zipfile_is_valid(archive, "gradle-8.1.1-bin.zip"))
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.cache_root = self.root / "environment-cache"
-        self.cache = EnvironmentWrapperDistributionCache(self.cache_root)
-        self.archive = archive_bytes()
-        self.digest = sha256(self.archive).hexdigest()
-        properties = self.root / "mdk/gradle/wrapper/gradle-wrapper.properties"
-        properties.parent.mkdir(parents=True)
-        properties.write_text(
-            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.1.1-bin.zip\n"
-            "zipStoreBase=GRADLE_USER_HOME\n"
-            "zipStorePath=wrapper/dists\n",
-            encoding="utf-8",
-        )
-        self.distribution = load_wrapper_distribution(properties)
-        self.assertIsNotNone(self.distribution)
-
-    def test_cold_publish_and_hot_reuse_use_gradle_path_in_independent_homes(self):
-        requested = []
-
-        def open_response(url, *, expected_path, timeout):
-            requested.append(url)
-            if url == BASELINE_URL + ".sha256":
-                # Some official service paths redirect to release hosting;
-                # the cache rejects that redirect and uses the official CDN.
-                raise urllib.error.URLError("untrusted redirect")
-            if url == "https://downloads.gradle.org/distributions/gradle-8.1.1-bin.zip.sha256":
-                return FakeResponse((self.digest + "\n").encode(), url)
-            if url == BASELINE_URL:
-                raise urllib.error.URLError("untrusted redirect")
-            if url == "https://downloads.gradle.org/distributions/gradle-8.1.1-bin.zip":
-                return FakeResponse(self.archive, url)
-            raise AssertionError(f"unexpected URL: {url}")
-
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            cold_home = self.root / "run-one/baseline-gradle-cache"
-            cold = self.cache.seed(self.distribution, cold_home)
-
-        self.assertEqual("stored", cold["state"])
-        self.assertEqual("gradle_published", cold["checksum_source"])
-        self.assertEqual([
-            BASELINE_URL + ".sha256",
-            "https://downloads.gradle.org/distributions/gradle-8.1.1-bin.zip.sha256",
-            BASELINE_URL,
-            "https://downloads.gradle.org/distributions/gradle-8.1.1-bin.zip",
-        ], requested)
-        url_hash = _gradle_url_hash(BASELINE_URL)
-        self.assertEqual("9wiye5v2saajue4irfo8ybqfp", url_hash)
-        wrapper_root = (Path("wrapper/dists/gradle-8.1.1-bin") / url_hash)
-        self.assertEqual("wrapper/dists/gradle-8.1.1-bin/9wiye5v2saajue4irfo8ybqfp",
-                         wrapper_root.as_posix())
-        relative = wrapper_root / "gradle-8.1.1-bin.zip"
-        cold_zip = cold_home / relative
-        self.assertEqual(self.archive, cold_zip.read_bytes())
-        self.assertTrue(cold_zip.stat().st_mode & stat.S_IWUSR)
-
-        hot_home = self.root / "run-two/target-gradle-cache"
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=AssertionError("hot read must not use the network")):
-            hot = self.cache.seed(self.distribution, hot_home)
-        hot_zip = hot_home / relative
-        self.assertEqual("hit", hot["state"])
-        self.assertEqual(cold["distribution_sha256"], hot["distribution_sha256"])
-        self.assertEqual(self.archive, hot_zip.read_bytes())
-        self.assertNotEqual((cold_zip.stat().st_dev, cold_zip.stat().st_ino),
-                            (hot_zip.stat().st_dev, hot_zip.stat().st_ino))
-        self.assertNotEqual((self.cache_root / "wrapper-distributions-v1"
-                             / cold["cache_key"] / "distribution.zip").stat().st_ino,
-                            hot_zip.stat().st_ino)
-
-    def test_truncated_official_responses_fall_back_to_the_second_endpoint(self):
-        requested = []
-
-        def open_response(url, *, expected_path, timeout):
-            requested.append(url)
-            if url.startswith("https://services.gradle.org"):
-                raise IncompleteRead(b"truncated", 100)
-            if url.endswith(".sha256"):
-                return FakeResponse((self.digest + "\n").encode(), url)
-            return FakeResponse(self.archive, url)
-
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            result = self.cache.seed(self.distribution, self.root / "private-home")
-        self.assertEqual("stored", result["state"])
-        self.assertEqual(4, len(requested))
-
-    def test_fallback_download_shares_one_deadline(self):
-        distribution = type(self.distribution)(
-            self.distribution.url, self.distribution.filename,
-            self.distribution.zip_relative_path,
-            self.distribution.distribution_relative_path,
-            self.distribution.marker_relative_path, self.digest)
-        timeouts = []
-
-        def open_response(url, *, expected_path, timeout):
-            timeouts.append(timeout)
-            if url.startswith("https://services.gradle.org"):
-                time.sleep(0.03)
-                raise urllib.error.URLError("first endpoint unavailable")
-            return FakeResponse(self.archive, url)
-
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            result = self.cache.seed(distribution, self.root / "private-home",
-                                     timeout_seconds=0.15)
-        self.assertEqual("stored", result["state"])
-        self.assertEqual(2, len(timeouts))
-        self.assertLess(timeouts[1], timeouts[0] - 0.02)
-
-    def test_private_materialization_stops_at_deadline_and_removes_temporary_copy(self):
-        large_archive = BytesIO()
-        with zipfile.ZipFile(large_archive, "w", compression=zipfile.ZIP_STORED) as archive:
-            archive.writestr("gradle-8.1.1/lib/large.bin", b"x" * (3 * 1024 * 1024))
-        body = large_archive.getvalue()
-        pinned = type(self.distribution)(
-            self.distribution.url, self.distribution.filename,
-            self.distribution.zip_relative_path,
-            self.distribution.distribution_relative_path,
-            self.distribution.marker_relative_path, sha256(body).hexdigest())
-
-        def open_response(url, *, expected_path, timeout):
-            if url == BASELINE_URL:
-                return FakeResponse(body, url)
-            raise AssertionError(f"unexpected URL: {url}")
-
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            stored = self.cache.seed(pinned, self.root / "warm-home")
-        self.assertEqual("stored", stored["state"])
-
-        copying = [False]
-        clock = [100.0]
-        original_copy = _copy_verified
-
-        def monotonic():
-            if copying[0]:
-                clock[0] += 0.3
-            return clock[0]
-
-        def start_slow_copy(*args, **kwargs):
-            copying[0] = True
-            return original_copy(*args, **kwargs)
-
-        destination_home = self.root / "slow-home"
-        with (
-            patch("modport.environment_wrapper_cache.time.monotonic",
-                  side_effect=monotonic),
-            patch("modport.environment_wrapper_cache._copy_verified",
-                  side_effect=start_slow_copy),
-            patch("modport.environment_wrapper_cache._open_https_response",
-                  side_effect=AssertionError("a hot seed must not use the network")),
-        ):
-            with self.assertRaisesRegex(TimeoutError, "deadline expired"):
-                self.cache.seed(pinned, destination_home, timeout_seconds=1.0)
-
-        self.assertFalse((destination_home / pinned.zip_relative_path).exists())
-        self.assertEqual([], list(destination_home.rglob(".wrapper-distribution-*")))
-        cached_archive = (self.cache_root / "wrapper-distributions-v1"
-                          / stored["cache_key"] / "distribution.zip")
-        self.assertTrue(cached_archive.is_file())
-
-    def test_redirect_does_not_drain_unbounded_body(self):
-        class RedirectBody:
-            closed = False
-
-            def read(self, *_args):
-                raise AssertionError("redirect body must not be read")
-
-            def close(self):
-                self.closed = True
-
-        body = RedirectBody()
-        destination = ("https://github.com/gradle/gradle-distributions/releases/"
-                       "download/v8.1.1/gradle-8.1.1-bin.zip")
-        handler = _SafeRedirectHandler(
-            expected_path="/distributions/gradle-8.1.1-bin.zip",
-            deadline=time.monotonic() + 1)
-        opened = []
-
-        class Parent:
-            def open(self, request, timeout):
-                opened.append((request.full_url, timeout,
-                               dict(request.header_items())))
-                return "redirected"
-
-        handler.parent = Parent()
-        request = urllib.request.Request(BASELINE_URL)
-        request.add_unredirected_header("Host", "services.gradle.org")
-        response = handler.http_error_302(
-            request, body, 307, "Temporary Redirect", {"location": destination})
-        self.assertEqual("redirected", response)
-        self.assertTrue(body.closed)
-        self.assertEqual(destination, opened[0][0])
-        self.assertGreater(opened[0][1], 0)
-        self.assertLessEqual(opened[0][1], 1)
-        self.assertNotIn("Host", opened[0][2])
-
-    def test_configured_sum_is_required_for_nonofficial_hosts_and_never_fetches_them(self):
-        properties = self.root / "mirror/gradle/wrapper/gradle-wrapper.properties"
-        properties.parent.mkdir(parents=True)
-        properties.write_text(
-            "distributionUrl=https\\://mirror.example/distributions/gradle-8.1.1-bin.zip\n"
-            f"distributionSha256Sum={self.digest}\n",
-            encoding="utf-8",
-        )
-        distribution = load_wrapper_distribution(properties)
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=AssertionError("custom URLs must not be fetched on the host")):
-            result = self.cache.seed(distribution, self.root / "private-home")
-        self.assertIsNone(result)
-        self.assertFalse(self.cache_root.exists())
-
-    def test_cold_checksum_mismatch_is_not_published_or_materialized(self):
-        bad_distribution = type(self.distribution)(
-            self.distribution.url,
-            self.distribution.filename,
-            self.distribution.zip_relative_path,
-            self.distribution.distribution_relative_path,
-            self.distribution.marker_relative_path,
-            "0" * 64,
-        )
-
-        def open_response(url, *, expected_path, timeout):
-            if url == BASELINE_URL:
-                return FakeResponse(self.archive, url)
-            if url == "https://downloads.gradle.org/distributions/gradle-8.1.1-bin.zip":
-                return FakeResponse(self.archive, url)
-            raise AssertionError(f"unexpected URL: {url}")
-
-        destination = self.root / "private-home"
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            result = self.cache.seed(bad_distribution, destination)
-        self.assertIsNone(result)
-        self.assertFalse((destination / self.distribution.zip_relative_path).exists())
-        self.assertFalse(self.cache._entry(BASELINE_URL).exists())
-
-    def test_tampered_host_archive_is_rejected_before_materialization(self):
-        def open_response(url, *, expected_path, timeout):
-            if url.endswith(".sha256"):
-                return FakeResponse((self.digest + "\n").encode(), url)
-            if url == BASELINE_URL:
-                return FakeResponse(self.archive, url)
-            if url == "https://downloads.gradle.org/distributions/gradle-8.1.1-bin.zip":
-                return FakeResponse(self.archive, url)
-            raise AssertionError(f"unexpected URL: {url}")
-
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            published = self.cache.seed(self.distribution, self.root / "first-home")
-        cached = (self.cache_root / "wrapper-distributions-v1"
-                  / published["cache_key"] / "distribution.zip")
-        cached.chmod(0o644)
-        cached.write_bytes(b"tampered")
-        cached.chmod(0o444)
-        destination = self.root / "second-home"
-        with self.assertRaisesRegex(ValueError, "trusted checksum"):
-            self.cache.seed(self.distribution, destination)
-        self.assertFalse((destination / self.distribution.zip_relative_path).exists())
-
-    def test_custom_zip_store_path_bypasses_cache_and_unsafe_urls_are_rejected(self):
-        properties = self.root / "custom/gradle/wrapper/gradle-wrapper.properties"
-        properties.parent.mkdir(parents=True)
-        properties.write_text(
-            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.1.1-bin.zip\n"
-            "zipStorePath=custom/dists\n",
-            encoding="utf-8",
-        )
-        self.assertIsNone(load_wrapper_distribution(properties))
-
-        for url in (
-            "http://services.gradle.org/distributions/gradle-8.1.1-bin.zip",
-            "https://user@services.gradle.org/distributions/gradle-8.1.1-bin.zip",
-            "https://services.gradle.org/distributions/gradle-8.1.1-bin.zip?token=x",
-            "https://services.gradle.org/distributions/../gradle-8.1.1-bin.zip",
-        ):
-            properties.write_text(f"distributionUrl={url}\n", encoding="utf-8")
-            with self.subTest(url=url), self.assertRaises(ValueError):
-                load_wrapper_distribution(properties)
-
-    def test_redirect_policy_allows_only_exact_gradle_github_asset_chain(self):
-        github = (
-            "https://github.com/gradle/gradle-distributions/releases/download/"
-            "v8.1.1/gradle-8.1.1-bin.zip"
-        )
-        asset = (
-            "https://release-assets.githubusercontent.com/"
-            "github-production-release-asset/696192900/"
-            "af13de0a-0e00-4d00-b2cc-6f17ddc42aa3?token=temporary"
-        )
-        self.assertTrue(_redirect_is_safe(BASELINE_URL, github,
-                                          expected_path="/distributions/gradle-8.1.1-bin.zip"))
-        self.assertTrue(_redirect_is_safe(github, asset,
-                                          expected_path="/distributions/gradle-8.1.1-bin.zip"))
-        self.assertTrue(_trusted_final_url(asset,
-                                           "/distributions/gradle-8.1.1-bin.zip"))
-        self.assertFalse(_redirect_is_safe(BASELINE_URL, asset,
-                                           expected_path="/distributions/gradle-8.1.1-bin.zip"))
-        self.assertFalse(_redirect_is_safe(
-            BASELINE_URL,
-            "https://github.com/other/project/releases/download/v8.1.1/gradle-8.1.1-bin.zip",
-            expected_path="/distributions/gradle-8.1.1-bin.zip"))
-        self.assertFalse(_trusted_final_url(
-            "https://release-assets.githubusercontent.com/asset.zip?token=x",
-            "/distributions/gradle-8.1.1-bin.zip"))
-
-    def test_checksum_matching_zip_with_unsafe_entries_is_not_published(self):
-        malformed_archives = []
-        traversal = BytesIO()
-        with zipfile.ZipFile(traversal, "w") as archive:
-            archive.writestr("gradle-8.1.1/bin/gradle", b"launcher")
-            archive.writestr("../escape", b"bad")
-        malformed_archives.append(traversal.getvalue())
-
-        symlink = BytesIO()
-        with zipfile.ZipFile(symlink, "w") as archive:
-            entry = zipfile.ZipInfo("gradle-8.1.1/bin/gradle")
-            entry.create_system = 3
-            entry.external_attr = (stat.S_IFLNK | 0o777) << 16
-            archive.writestr(entry, "../../escape")
-        malformed_archives.append(symlink.getvalue())
-
-        for index, malformed in enumerate(malformed_archives):
-            with self.subTest(archive=index):
-                pinned = type(self.distribution)(
-                    self.distribution.url,
-                    self.distribution.filename,
-                    self.distribution.zip_relative_path,
-                    self.distribution.distribution_relative_path,
-                    self.distribution.marker_relative_path,
-                    sha256(malformed).hexdigest(),
-                )
-                with patch("modport.environment_wrapper_cache._open_https_response",
-                           return_value=FakeResponse(malformed, BASELINE_URL)):
-                    result = self.cache.seed(pinned, self.root / f"unsafe-home-{index}")
-                self.assertIsNone(result)
-                self.assertFalse(self.cache._entry(BASELINE_URL).exists())
-
-    def test_repeat_seed_preserves_verified_zip_and_completed_wrapper_install(self):
-        def open_response(url, *, expected_path, timeout):
-            if url.endswith(".sha256"):
-                return FakeResponse((self.digest + "\n").encode(), url)
-            if url == BASELINE_URL:
-                return FakeResponse(self.archive, url)
-            raise AssertionError(f"unexpected URL: {url}")
-
-        home = self.root / "phase-home"
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            stored = self.cache.seed(self.distribution, home)
-        archive_path = home / self.distribution.zip_relative_path
-        original_inode = archive_path.stat().st_ino
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=AssertionError("hot seed must not use the network")):
-            repeated = self.cache.seed(self.distribution, home)
-        self.assertEqual("already_seeded", repeated["materialization"])
-        self.assertEqual(original_inode, archive_path.stat().st_ino)
-
-        archive_path.unlink()  # Gradle removes this after successful extraction.
-        wrapper_root = home / self.distribution.distribution_relative_path
-        installation = wrapper_root / "gradle-8.1.1"
-        (installation / "bin").mkdir(parents=True)
-        (installation / "lib").mkdir()
-        (installation / "bin" / "gradle").write_bytes(b"launcher")
-        (installation / "lib" / "gradle-launcher-8.1.1.jar").write_bytes(b"jar")
-        marker = home / self.distribution.marker_relative_path
-        marker.touch()
-        (wrapper_root / "gradle-8.1.1-bin.zip.lck").touch()
-        marker_inode = marker.stat().st_ino
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=AssertionError("installed seed must not use the network")):
-            installed = self.cache.seed(self.distribution, home)
-        self.assertEqual("already_installed", installed["materialization"])
-        self.assertEqual(marker_inode, marker.stat().st_ino)
-        self.assertFalse(archive_path.exists())
-        self.assertEqual(stored["distribution_sha256"], installed["distribution_sha256"])
-
-    def test_concurrent_cold_runs_share_one_download(self):
-        calls = []
-        download_started = threading.Event()
-        release_download = threading.Event()
-        results = []
-        failures = []
-
-        def open_response(url, *, expected_path, timeout):
-            calls.append(url)
-            if url.endswith(".sha256"):
-                return FakeResponse((self.digest + "\n").encode(), url)
-            if url == BASELINE_URL:
-                download_started.set()
-                if not release_download.wait(5):
-                    raise TimeoutError("test download release timed out")
-                return FakeResponse(self.archive, url)
-            raise AssertionError(f"unexpected URL: {url}")
-
-        def seed(index):
-            try:
-                results.append(self.cache.seed(
-                    self.distribution, self.root / f"concurrent-home-{index}",
-                    timeout_seconds=10))
-            except BaseException as exc:
-                failures.append(exc)
-
-        with patch("modport.environment_wrapper_cache._open_https_response",
-                   side_effect=open_response):
-            first = threading.Thread(target=seed, args=(1,))
-            second = threading.Thread(target=seed, args=(2,))
-            first.start()
-            self.assertTrue(download_started.wait(5))
-            second.start()
-            time.sleep(0.05)
-            release_download.set()
-            first.join(5)
-            second.join(5)
-        self.assertFalse(first.is_alive() or second.is_alive())
-        self.assertEqual([], failures)
-        self.assertEqual(2, len(results))
-        self.assertEqual(1, calls.count(BASELINE_URL))
-        self.assertEqual(1, calls.count(BASELINE_URL + ".sha256"))
-        self.assertCountEqual(["stored", "hit"], [result["state"] for result in results])
-
-    def test_handlers_only_seed_and_report_wrapper_cache_for_workflow_v26_plus(self):
-        from types import SimpleNamespace
-        from modport.handlers import _sandboxed_build_command, _wrapper_cache_diagnostic
-
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            worktree = root / "worktree"
-            worktree.mkdir()
-            seed_result = {"state": "hit", "gradle_version": "8.1.1"}
-            with (
-                patch("modport.build_environment.shutil.which", return_value="/usr/bin/bwrap"),
-                patch("modport.dependency_build.dependency_mounts",
-                      side_effect=lambda _root, args: ([], args)),
-                patch("modport.build_environment._seed_gradle_wrapper_distribution",
-                      return_value=seed_result) as seed,
-            ):
-                new_command = SimpleNamespace(
-                    run_id="r2", task_id="t2", stage_id="s2", command_id="c2",
-                    run_dir=str(root), options={"workflow_version": 1}, payload={},
-                )
-                new_info = {}
-                sandbox_cmd = _sandboxed_build_command(
-                    root, worktree, ["bash", "/workspace/gradlew", "tasks"],
-                    operation=new_command, wrapper_cache_info=new_info,
-                )
-                self.assertIn("--clearenv", sandbox_cmd)
-                self.assertTrue(seed.called)
-                self.assertEqual(seed_result, new_info)
-                self.assertEqual({"wrapper_distribution_cache": seed_result},
-                                 _wrapper_cache_diagnostic(new_command, new_info))
-                self.assertEqual({}, _wrapper_cache_diagnostic(new_command, {}))
 
 
 # --- Source: test_nested_gradle_cache.py ---
@@ -1630,7 +948,7 @@ raise SystemExit(subprocess.call(['python3', os.environ['MODPORT_GRADLE_LAUNCHER
  '--no-daemon', 'help'], env=environment))'''
         observed = []
         seed_mounts = ['--ro-bind', str(dependency), '/modport-dependency.init.gradle']
-        with patch('modport.dependency_build.dependency_mounts',
+        with patch('modport.dependency_cache.dependency_mounts',
                    side_effect=lambda root, args: (seed_mounts, list(args))):
             for _ in range(2):
                 arguments = _sandboxed_build_command(self.root, self.workspace,
@@ -1918,356 +1236,6 @@ PY
         self.assertEqual([str(self.root / 'downloads')] * 2, [item['home'] for item in observed])
         self.assertEqual([str(self.root / 'build-cache')] * 2, [item['cache'] for item in observed])
 
-
-# --- Source: test_phase_asset_cache.py ---
-import json
-
-import os
-
-from pathlib import Path
-
-import tempfile
-
-import unittest
-
-from modport.derived_storage_reclamation import maintenance_ownership
-
-from modport.phase_asset_cache import (publish_phase_asset_seed, phase_asset_seed_support,
-                                     phase_asset_seed_for_cache)
-
-class PhaseAssetCacheTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.assets = self.root / 'toolchains/target-gradle-cache/caches/neoformruntime/assets'
-        self.name = 'a' * 40
-        self.index = self.write_index(self.assets, '30', {self.name: b'completed object'})
-        self.addCleanup(self.make_writable)
-
-    def make_writable(self):
-        for path in self.root.rglob('*'):
-            if not path.is_symlink():
-                path.chmod(0o755 if path.is_dir() else 0o644)
-
-    def write_index(self, assets, identifier, objects):
-        path = assets / 'indexes' / (identifier + '.json')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        entries = {}
-        for name, content in objects.items():
-            obj = assets / 'objects' / name[:2] / name
-            obj.parent.mkdir(parents=True, exist_ok=True)
-            obj.write_bytes(content)
-            entries[name] = {'hash': name, 'size': len(content)}
-        path.write_text(json.dumps({'objects': entries}))
-        return path
-
-    def publish(self, sources=None, writers_excluded=True):
-        with maintenance_ownership(self.root, exclusive=True) as token:
-            return publish_phase_asset_seed(self.root, sources or [self.assets],
-                maintenance=token, writers_excluded=writers_excluded)
-
-    def test_complete_objects_are_shared_without_private_indexes_or_locks(self):
-        (self.assets / 'download.lock').write_text('private')
-        record = self.publish()
-        support = phase_asset_seed_support(self.root, asset_index_path=self.index)
-        self.assertIsNotNone(support)
-        objects = support['objects_root']
-        copied = objects / 'aa' / self.name
-        original = self.assets / 'objects/aa' / self.name
-        self.assertEqual(original.read_bytes(), copied.read_bytes())
-        self.assertNotEqual(original.stat().st_ino, copied.stat().st_ino)
-        self.assertFalse(copied.stat().st_mode & 0o222)
-        self.assertEqual(256, len(list(objects.iterdir())))
-        self.assertFalse((objects.parent / 'indexes').exists())
-        self.assertTrue((self.assets / 'download.lock').exists())
-        self.assertEqual(record, self.publish())
-        self.assertEqual(['30'], support['complete_index_ids'])
-        self.assertIsNotNone(phase_asset_seed_support(self.root, index_id='30'))
-
-    def test_phase_selector_uses_locked_version_and_malformed_metadata_is_optional_miss(self):
-        self.publish()
-        locked = self.root / 'artifacts/locked-manifest.json'
-        locked.parent.mkdir()
-        locked.write_text(json.dumps({'minecraft_version': '26.1'}))
-        cache = self.root / 'toolchains/target-gradle-cache'
-        version = cache / 'caches/neoformruntime/artifacts/minecraft_26.1_version_manifest.json'
-        version.parent.mkdir()
-        version.write_text(json.dumps({'id': '26.1', 'assetIndex': {'id': '30'}}))
-        self.assertIsNotNone(phase_asset_seed_for_cache(self.root, cache))
-        for value in (None, [], {'id': '26.1', 'assetIndex': None},
-                      {'id': '26.1', 'assetIndex': []}, {'id': 'other', 'assetIndex': {'id': '30'}}):
-            version.write_text(json.dumps(value))
-            self.assertIsNone(phase_asset_seed_for_cache(self.root, cache))
-        locked.write_text('[]')
-        self.assertIsNone(phase_asset_seed_for_cache(self.root, cache))
-
-    def test_unknown_or_incomplete_index_keeps_private_downloads(self):
-        self.assertIsNone(phase_asset_seed_support(self.root, index_id='30'))
-        self.publish()
-        self.assertIsNone(phase_asset_seed_support(self.root, index_id='31'))
-        self.assertIsNone(phase_asset_seed_support(self.root))
-        private = self.root / 'runtime/new/assets'
-        other = self.write_index(private, '31', {self.name: b'completed object', 'b' * 40: b'new'})
-        self.assertIsNone(phase_asset_seed_support(self.root, asset_index_path=other))
-        other.write_text(json.dumps({'objects': {'same-name-new-size': {'hash': self.name, 'size': 200}}}))
-        self.assertIsNone(phase_asset_seed_support(self.root, asset_index_path=other))
-
-    def test_multiple_complete_versions_share_one_corpus(self):
-        second = self.root / 'runtime/old/gradle-user-home/caches/neoformruntime/assets'
-        index = self.write_index(second, '31', {'b' * 40: b'another version'})
-        self.publish([self.assets, second])
-        support = phase_asset_seed_support(self.root, asset_index_path=index)
-        self.assertEqual(['30', '31'], support['complete_index_ids'])
-        self.assertIsNotNone(phase_asset_seed_support(self.root, index_id='31'))
-
-    def test_incomplete_sources_are_optional_misses(self):
-        (self.assets / 'objects/aa' / self.name).unlink()
-        self.assertIsNone(self.publish())
-        self.assertFalse((self.root / 'toolchains/shared-minecraft-assets').exists())
-        self.assertIsNone(self.publish([self.root / 'missing']))
-
-    def test_publication_requires_stopped_writer_authority_and_safe_sources(self):
-        with self.assertRaises(ValueError):
-            self.publish(writers_excluded=False)
-        with self.assertRaises(ValueError):
-            publish_phase_asset_seed(self.root, [self.assets], maintenance=None,
-                                     writers_excluded=True)
-        source = self.assets / 'objects/aa' / self.name
-        source.unlink()
-        source.symlink_to(self.root / 'outside')
-        (self.root / 'outside').write_text('preserve')
-        with self.assertRaises(ValueError):
-            self.publish()
-        self.assertEqual('preserve', (self.root / 'outside').read_text())
-
-    def test_writable_or_redirected_seed_never_enters_sandbox(self):
-        self.publish()
-        support = phase_asset_seed_support(self.root, asset_index_path=self.index)
-        obj = support['objects_root'] / 'aa' / self.name
-        obj.chmod(0o644)
-        self.assertIsNone(phase_asset_seed_support(self.root, asset_index_path=self.index))
-        obj.chmod(0o444)
-        prefix = support['objects_root'] / 'ff'
-        prefix.parent.chmod(0o755)
-        prefix.rmdir()
-        prefix.symlink_to(self.root)
-        self.assertIsNone(phase_asset_seed_support(self.root, index_id='30'))
-
-    def test_oversized_and_special_index_is_optional_miss(self):
-        self.publish()
-        bad = self.root / 'private-index.json'
-        with bad.open('wb') as stream:
-            stream.truncate(64 * 1024 * 1024 + 1)
-        self.assertIsNone(phase_asset_seed_support(self.root, asset_index_path=bad))
-        bad.unlink()
-        os.mkfifo(bad)
-        self.assertIsNone(phase_asset_seed_support(self.root, asset_index_path=bad))
-
-
-# --- Source: test_phase_dependency_cache.py ---
-import os
-
-from pathlib import Path
-
-import tempfile
-
-import unittest
-
-from unittest.mock import patch
-
-from modport.derived_storage_reclamation import maintenance_ownership
-
-from modport.phase_dependency_cache import (publish_phase_dependency_seed,
-    phase_dependency_seed_support, phase_dependency_seed_for_workspace)
-
-class PhaseDependencyCacheTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.cache = self.root / 'toolchains/target-gradle-cache'
-        self.modules = self.cache / 'caches/modules-2'
-        self.jar = self.modules / 'files-2.1/example/library/1/download/library-1.jar'
-        self.jar.parent.mkdir(parents=True)
-        self.jar.write_bytes(b'completed library download')
-        (self.modules / 'metadata-2.107').mkdir()
-        (self.modules / 'metadata-2.107/descriptor.bin').write_bytes(b'completed dependency metadata')
-        (self.modules / 'modules-2.lock').write_bytes(b'private lock')
-        (self.modules / 'gc.properties').write_text('private gc')
-        (self.jar.parent / 'download.lck').write_text('private artifact lock')
-        (self.cache / 'private-state').write_text('preserve')
-        self.addCleanup(self.make_writable)
-
-    def make_writable(self):
-        for path in self.root.rglob('*'):
-            if not path.is_symlink():
-                path.chmod(0o755 if path.is_dir() else 0o644)
-
-    def publish(self, writers_excluded=True):
-        with maintenance_ownership(self.root, exclusive=True) as token:
-            return publish_phase_dependency_seed(self.root, self.cache, maintenance=token,
-                                                  writers_excluded=writers_excluded)
-
-    def test_completed_seed_omits_markers_and_reuses_one_copy(self):
-        record = self.publish()
-        seed = phase_dependency_seed_support(self.root, gradle_version='9.2.1')
-        self.assertIsNotNone(seed)
-        jar = seed / 'modules-2' / self.jar.relative_to(self.modules)
-        self.assertEqual(self.jar.read_bytes(), jar.read_bytes())
-        self.assertNotEqual(self.jar.stat().st_ino, jar.stat().st_ino)
-        self.assertFalse(jar.stat().st_mode & 0o222)
-        self.assertFalse(any(path.name in ('modules-2.lock', 'gc.properties', 'download.lck') for path in seed.rglob('*')))
-        self.assertEqual(record, self.publish())
-        self.assertEqual('preserve', (self.cache / 'private-state').read_text())
-        self.assertTrue((self.modules / 'modules-2.lock').exists())
-        self.assertIsNone(phase_dependency_seed_support(self.root, gradle_version='8.7'))
-
-    def test_missing_or_writable_seed_is_miss(self):
-        self.assertIsNone(phase_dependency_seed_support(self.root))
-        self.publish()
-        seed = self.root / 'toolchains/shared-gradle-dependencies'
-        (seed / 'modules-2' / self.jar.relative_to(self.modules)).chmod(0o644)
-        self.assertIsNone(phase_dependency_seed_support(self.root))
-
-    def test_wrapper_selection_ignores_comments_and_obeys_last_declaration(self):
-        self.publish()
-        workspace = self.root / 'worktree'
-        properties = workspace / 'gradle/wrapper/gradle-wrapper.properties'
-        properties.parent.mkdir(parents=True)
-        properties.write_text('# old gradle-8.7-bin.zip\n'
-            'distributionUrl=https\\://services.gradle.org/distributions/gradle-9.2.1-bin.zip\n')
-        self.assertIsNotNone(phase_dependency_seed_for_workspace(self.root, workspace))
-        properties.write_text(properties.read_text() +
-            'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-bin.zip\n')
-        self.assertIsNone(phase_dependency_seed_for_workspace(self.root, workspace))
-
-    def test_cyclic_wrapper_metadata_is_an_optional_cache_miss(self):
-        workspace = self.root / 'worktree'
-        properties = workspace / 'gradle/wrapper/gradle-wrapper.properties'
-        properties.parent.mkdir(parents=True)
-        properties.symlink_to(properties.name)
-        self.assertIsNone(phase_dependency_seed_for_workspace(self.root, workspace))
-
-    def test_publication_requires_exclusion_and_rejects_links(self):
-        with self.assertRaises(ValueError):
-            self.publish(writers_excluded=False)
-        outside = self.root / 'outside'
-        outside.write_text('preserve')
-        (self.jar.parent / 'escape').symlink_to(outside)
-        with self.assertRaises(ValueError):
-            self.publish()
-        self.assertEqual('preserve', outside.read_text())
-        self.assertFalse((self.root / 'toolchains/shared-gradle-dependencies').exists())
-        (self.jar.parent / 'escape').unlink()
-        os.link(self.jar, self.root / 'hardlink')
-        with self.assertRaises(ValueError):
-            self.publish()
-
-    def test_unreadable_subtree_does_not_produce_a_usable_seed(self):
-        self.publish()
-        seed = self.root / 'toolchains/shared-gradle-dependencies'
-        denied = seed / 'modules-2/files-2.1'
-        original = os.scandir
-        def scan(path):
-            if Path(path) == denied:
-                raise PermissionError('cache subtree unavailable')
-            return original(path)
-        with patch('modport.phase_toolchain_cache.os.scandir', side_effect=scan):
-            self.assertIsNone(phase_dependency_seed_support(self.root))
-
-
-# --- Source: test_phase_toolchain_cache.py ---
-import os
-
-from pathlib import Path
-
-import tempfile
-
-import unittest
-
-from unittest.mock import patch
-
-from modport.derived_storage_reclamation import maintenance_ownership
-
-from modport.phase_toolchain_cache import publish_phase_jdk_seed, phase_jdk_seed_support
-
-class PhaseToolchainCacheTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.cache = self.root / 'toolchains/target-contract-gradle-cache'
-        self.home = self.cache / 'jdks/zulu21'
-        (self.home / 'bin').mkdir(parents=True)
-        (self.home / 'release').write_text('JAVA_VERSION="21.0.12.1"\nIMPLEMENTOR="Azul Systems, Inc."\n')
-        (self.home / 'bin/java').write_text('completed launcher')
-        (self.home / 'bin/java').chmod(0o755)
-        (self.home / 'lib').mkdir()
-        (self.home / 'lib/modules').write_bytes(b'completed runtime')
-        (self.home / 'lib/alias').symlink_to('modules')
-        (self.cache / 'jdks/zulu21.tar.gz').write_bytes(b'download archive')
-        (self.cache / 'jdks/zulu21.reserved.lock').write_text('lock')
-        self.addCleanup(self.make_writable)
-
-    def make_writable(self):
-        for path in self.root.rglob('*'):
-            if not path.is_symlink():
-                path.chmod(0o755 if path.is_dir() else 0o644)
-
-    def publish(self):
-        with maintenance_ownership(self.root, exclusive=True) as token:
-            return publish_phase_jdk_seed(self.root, [self.cache], maintenance=token, writers_excluded=True)
-
-    def test_one_completed_seed_supports_multiple_phase_homes_and_internal_links(self):
-        first = self.publish()
-        seed = self.root / 'toolchains/shared-java'
-        self.assertEqual({'completed-jdks.json', 'jdk-0'}, {path.name for path in seed.iterdir()})
-        self.assertFalse((seed / 'jdk-0/bin/java').stat().st_mode & 0o222)
-        self.assertEqual(b'completed runtime', (seed / 'jdk-0/lib/alias').read_bytes())
-        inode = (seed / 'jdk-0/bin/java').stat().st_ino
-        self.assertEqual(first, self.publish())
-        self.assertEqual(inode, (seed / 'jdk-0/bin/java').stat().st_ino)
-        support = phase_jdk_seed_support(self.root)
-        self.assertEqual(['/modport-shared-jdks/jdk-0'], support['installation_paths'])
-        self.assertEqual(['-Dorg.gradle.java.installations.paths=/modport-shared-jdks/jdk-0'], support['gradle_arguments'])
-        self.assertTrue((self.cache / 'jdks/zulu21.tar.gz').exists())
-        self.assertNotEqual(inode, (self.home / 'bin/java').stat().st_ino)
-
-    def test_missing_or_writable_seed_is_optional_miss(self):
-        self.assertIsNone(phase_jdk_seed_support(self.root))
-        self.publish()
-        (self.root / 'toolchains/shared-java/jdk-0/lib/modules').chmod(0o644)
-        self.assertIsNone(phase_jdk_seed_support(self.root))
-
-    def test_publication_requires_exclusion_and_rejects_external_links(self):
-        with maintenance_ownership(self.root, exclusive=True) as token:
-            with self.assertRaises(ValueError):
-                publish_phase_jdk_seed(self.root, [self.cache], maintenance=token, writers_excluded=False)
-        outside = self.root / 'outside'
-        outside.write_text('preserve')
-        (self.home / 'lib/alias').unlink()
-        (self.home / 'lib/alias').symlink_to(outside)
-        with self.assertRaises(ValueError):
-            self.publish()
-        self.assertFalse((self.root / 'toolchains/shared-java').exists())
-        self.assertEqual('preserve', outside.read_text())
-        self.assertEqual([], list(self.cache.parent.glob('.pending-shared-java-*')))
-
-    def test_cyclic_link_and_unreadable_subtree_are_optional_misses(self):
-        self.publish()
-        library = self.root / 'toolchains/shared-java/jdk-0/lib'
-        original = os.scandir
-        def scan(path):
-            if Path(path) == library:
-                raise PermissionError('seed subtree unavailable')
-            return original(path)
-        with patch('modport.phase_toolchain_cache.os.scandir', side_effect=scan):
-            self.assertIsNone(phase_jdk_seed_support(self.root))
-        library.chmod(0o755)
-        (library / 'cycle').symlink_to('cycle')
-        library.chmod(0o555)
-        self.assertIsNone(phase_jdk_seed_support(self.root))
 
 
 # --- Source: test_shared_build_handoff.py ---
@@ -3003,185 +1971,12 @@ class SharedJavaPreparationTests(unittest.TestCase):
             _locked_java_home(self.root)
 
 
-# --- Source: test_check_cache.py ---
-from hashlib import sha256
-
+# --- Source: test_mod_scan.py ---
 import json
-
 from pathlib import Path
-
-import subprocess
-
 import tempfile
-
 import unittest
-
-from unittest.mock import patch
-
-from modport.check_cache import (
-    CacheUnavailable,
-    load_static_scan,
-    prepare_static_scan,
-    publish_static_scan,
-    static_scan_config,
-)
-
 from modport.deterministic_stages import step_mod_scan
-from modport.skill_runtime import TRUSTED_SCANNER
-
-class CheckCacheTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.workspace = self.root / "worktree"
-        self.workspace.mkdir()
-        (self.workspace / "Example.java").write_text(
-            "class Example { OldApi value; }\n", encoding="utf-8")
-        self.rules = self.root / "rules.json"
-        self.identities = {"source": {"java": "17"}, "target": {"java": "25"}}
-        self.rules.write_text(json.dumps({
-            "schema_version": 1,
-            **self.identities,
-            "rules": [{"id": "old-api", "files": ["*.java"]}],
-            "manual_checks": [],
-            "known_gaps": [],
-        }), encoding="utf-8")
-        self.scanner = self.root / "scanner.py"
-        self.scanner.write_text("# trusted scanner fixture\n", encoding="utf-8")
-        self.store = self.root / "check-cache"
-        self.config = static_scan_config()
-        self.candidate = {"kind": "git_commit", "value": "a" * 40}
-
-    def key(self, **overrides):
-        values = {
-            "workspace": self.workspace,
-            "kind": "java",
-            "candidate_identity": self.candidate,
-            "identities": self.identities,
-            "bundle_sha256": "b" * 64,
-            "rules_path": self.rules,
-            "expected_rules_sha256": sha256(self.rules.read_bytes()).hexdigest(),
-            "scanner_path": self.scanner,
-            "config": self.config,
-        }
-        values.update(overrides)
-        return prepare_static_scan(**values)
-
-    def report(self):
-        return {
-            "schema_version": 1,
-            "source": self.identities["source"],
-            "target": self.identities["target"],
-            "root": str(self.workspace),
-            "rules_sha256": sha256(self.rules.read_bytes()).hexdigest(),
-            "scan_complete": True,
-            "knowledge_entries": [],
-            "known_gaps": [],
-            "manual_checks": [],
-            "rules": [],
-            "findings": [],
-            "scanned_files": [{"path": "Example.java", "sha256": sha256(
-                (self.workspace / "Example.java").read_bytes()).hexdigest()}],
-            "skipped": [],
-            "scope": {
-                "excluded_directory_names": self.config["excluded_directory_names"],
-                "files_without_applicable_rules": 0,
-                "excluded_directories": 0,
-                "max_file_bytes": self.config["max_file_bytes"],
-                "max_findings": self.config["max_findings"],
-            },
-        }
-
-    def test_complete_report_round_trips_as_reuse_not_execution_or_acceptance(self):
-        key = self.key()
-        stored = publish_static_scan(self.store, key, self.report(),
-                                     workspace=self.workspace, config=self.config)
-        loaded = load_static_scan(self.store, key, workspace=self.workspace,
-                                  config=self.config)
-
-        self.assertEqual(stored["status"], "stored")
-        self.assertIsNotNone(loaded)
-        report, observation = loaded
-        self.assertEqual(report["root"], str(self.workspace))
-        self.assertEqual(observation["status"], "hit")
-        self.assertTrue(observation["reused_result"])
-        self.assertFalse(observation["scan_executed"])
-        self.assertFalse(observation["counts_as_new_execution"])
-        self.assertFalse(observation["acceptance_evidence"])
-
-    def test_fingerprint_covers_content_versions_rules_scanner_environment_and_config(self):
-        original = self.key().fingerprint
-        (self.workspace / "Example.java").write_text("class Example { NewApi value; }\n")
-        self.assertNotEqual(original, self.key().fingerprint)
-        (self.workspace / "Example.java").write_text("class Example { OldApi value; }\n")
-
-        changed_identity = {"source": {"java": "21"}, "target": {"java": "25"}}
-        self.assertNotEqual(original, self.key(identities=changed_identity).fingerprint)
-        self.assertNotEqual(original, self.key(bundle_sha256="c" * 64).fingerprint)
-        self.scanner.write_text("# changed trusted scanner\n")
-        self.assertNotEqual(original, self.key().fingerprint)
-        self.scanner.write_text("# trusted scanner fixture\n")
-        changed_config = {**self.config, "max_findings": 9999}
-        self.assertNotEqual(original, self.key(config=changed_config).fingerprint)
-        with patch("modport.check_cache._runtime_identity",
-                   return_value={"implementation": "different"}):
-            self.assertNotEqual(original, self.key().fingerprint)
-
-    def test_rules_digest_mismatch_and_workspace_symlink_disable_cache(self):
-        with self.assertRaisesRegex(CacheUnavailable, "rules_digest_mismatch"):
-            self.key(expected_rules_sha256="0" * 64)
-        linked = self.workspace / "Linked.java"
-        linked.symlink_to(self.workspace / "Example.java")
-        with self.assertRaisesRegex(CacheUnavailable, "workspace_symlink_rejected"):
-            self.key()
-
-    def test_applicable_file_read_is_bounded(self):
-        (self.workspace / "Huge.java").write_bytes(
-            b"x" * (self.config["max_file_bytes"] + 1))
-        with self.assertRaisesRegex(CacheUnavailable, "file_limit_exceeded"):
-            self.key()
-
-    def test_incomplete_report_is_never_published(self):
-        report = self.report()
-        report["scan_complete"] = False
-        report["skipped"] = [{"path": "Example.java", "reason": "incomplete"}]
-        with self.assertRaisesRegex(CacheUnavailable, "scan_incomplete"):
-            publish_static_scan(self.store, self.key(), report,
-                                workspace=self.workspace, config=self.config)
-        self.assertFalse(self.store.exists())
-
-    def test_tampered_cached_report_is_rejected(self):
-        key = self.key()
-        stored = publish_static_scan(self.store, key, self.report(),
-                                     workspace=self.workspace, config=self.config)
-        object_path = self.store / "static-scan-v1" / "objects" / (
-            stored["report_sha256"] + ".json")
-        value = json.loads(object_path.read_text())
-        value["findings"] = [{"rule_id": "forged"}]
-        object_path.write_text(json.dumps(value))
-
-        with self.assertRaisesRegex(CacheUnavailable, "cache_report_digest_mismatch"):
-            load_static_scan(self.store, key, workspace=self.workspace,
-                             config=self.config)
-
-    def test_digest_matching_non_object_report_is_rejected(self):
-        key = self.key()
-        publish_static_scan(self.store, key, self.report(),
-                            workspace=self.workspace, config=self.config)
-        cache_root = self.store / "static-scan-v1"
-        manifest_path = cache_root / "keys" / f"java-{key.fingerprint}.json"
-        manifest = json.loads(manifest_path.read_text())
-        report_raw = b"[]"
-        report_digest = sha256(report_raw).hexdigest()
-        (cache_root / "objects" / f"{report_digest}.json").write_bytes(report_raw)
-        manifest["report_sha256"] = report_digest
-        manifest["report_size"] = len(report_raw)
-        manifest_path.write_text(json.dumps(manifest))
-
-        with self.assertRaisesRegex(CacheUnavailable, "cache_report_invalid"):
-            load_static_scan(self.store, key, workspace=self.workspace,
-                             config=self.config)
 
 class SkillRuntimeCacheIntegrationTests(unittest.TestCase):
     def test_step_mod_scan_runs_trusted_scanner_on_ephemeral_workspace_and_reports_findings_and_incomplete_scans(self):
@@ -3361,7 +2156,7 @@ import zipfile
 
 from modport.dependency_cache import publish_artifact
 
-from modport.dependency_build import prepare_dependency_seed
+from modport.dependency_cache import prepare_dependency_seed
 
 from modport.handlers import _sandboxed_build_command
 

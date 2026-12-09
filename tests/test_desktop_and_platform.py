@@ -29,11 +29,9 @@ from modport.desktop_state import DesktopState
 
 from modport.evidence import atomic_json
 
-from modport.interrupted_execution import _stopped_host_cleanup, host_stop_receipt_proof
+from modport.interrupted_execution import host_stop_receipt_proof
 
-from modport.platform_runtime import process_birth
-
-from modport.run_monitor import pid_namespace
+from modport.platform_runtime import pid_namespace, process_birth
 
 from modport.storage_budget import MIB, StoragePolicy
 
@@ -92,7 +90,7 @@ class DesktopDriverLaunchTests(unittest.TestCase):
         supervisor = PersistentSupervisor(self.store, platform_name='Linux', execute=execute)
         with patch('modport.desktop_driver.read_driver_observation_readonly', side_effect=lambda *_: dict(self.obs, driver_history=dict(self.obs['driver_history']))), \
                 patch('modport.desktop_driver.time.sleep', side_effect=refresh):
-            result = supervisor._launch_component(self.instance, 'driver')
+            result = supervisor._launch_service(self.instance, supervised=False)
         self.assertEqual(result['driver_state'], 'running')
         self.assertEqual(sum('is-active' in call for call in calls), 1)
 
@@ -112,7 +110,7 @@ class DesktopDriverLaunchTests(unittest.TestCase):
                         patch('modport.desktop_driver.time.monotonic', side_effect=[0, 0, 13]), \
                         patch('modport.desktop_driver.time.sleep'):
                     with self.assertRaisesRegex(RuntimeError, 'entry was not observed'):
-                        supervisor._wait_entry(self.instance, 'driver', requested_at=50)
+                        supervisor._wait_entry(self.instance, requested_at=50)
 
     def test_storage_policy_survives_private_service_environment_handoff(self):
         settings = {
@@ -240,18 +238,6 @@ class HostDriverStopTests(unittest.TestCase):
         self.assertEqual(original_record, path.read_bytes())
         self.assertEqual(1, len(calls))
         self.assertIn('show', calls[0])
-        self._active_driver_history['pid'] = 99999
-        with patch('modport.interrupted_execution.subprocess.run', side_effect=AssertionError('unit unloaded')), \
-                patch('modport.interrupted_execution._driver_state', return_value=('dead', 'fixture')):
-            proof = _stopped_host_cleanup(self.root, self.header, self.registration,
-                                         processes=self.processes, execution=self.execution)
-        self.assertEqual(proof['state'], 'confirmed')
-        self.assertEqual(proof['sdk_cleanup_status'], 'unknown')
-        for state in ('alive', 'unknown'):
-            with self.subTest(state=state), patch('modport.interrupted_execution._driver_state',
-                    side_effect=[('dead', 'fixture'), ('dead', 'fixture'), (state, 'fixture')]):
-                self.assertIsNone(_stopped_host_cleanup(self.root, self.header, self.registration,
-                    processes=self.processes, execution=self.execution))
 
     def test_unconfirmed_stop_preserves_unknown_and_does_not_prevent_disable(self):
         self.after['MainPID'] = str(self.child.pid)
@@ -266,24 +252,22 @@ class HostDriverStopTests(unittest.TestCase):
         self.assertIn('disable', calls[-1])
         self.assertFalse(list((self.root / 'artifacts/monitor/host-driver-stops').rglob('*.json')))
 
-    def test_unloaded_watchdog_is_a_noop_and_driver_without_receipt_stays_unknown(self):
+    def test_unloaded_service_without_receipt_stays_unknown(self):
         calls = []
         def execute(argv, **kwargs):
             calls.append(argv)
             self.assertIn('show', argv)
-            state = ('ActiveState=failed\nSubState=failed' if 'watchdog' in ' '.join(argv)
-                     else 'ActiveState=inactive\nSubState=dead')
             return subprocess.CompletedProcess(argv, 0,
-                f'LoadState=not-found\n{state}\nMainPID=0\nControlPID=0\n', '')
+                'LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\n', '')
         supervisor = PersistentSupervisor(self.store, platform_name='Linux', execute=execute)
-        identity = supervisor._component_identity(self.instance, 'watchdog')
+        identity = supervisor._service_identity(self.instance)
         self.store.update_launch(self.instance, supervisor={'watchdog': identity})
         watchdog = supervisor.suppress_watchdog(self.instance)
-        self.assertNotIn('stop_error', watchdog)
+        self.assertEqual('suppressed', watchdog['state'])
         result = supervisor.stop_driver(self.instance)
         self.assertEqual('unknown', result['host_cleanup']['status'])
         self.assertNotIn('source', result['host_cleanup'])
-        self.assertEqual(2, len(calls))
+        self.assertEqual(1, len(calls))
         self.assertFalse(list((self.root / 'artifacts/monitor/host-driver-stops').rglob('*.json')))
 
     def test_ambiguous_absence_and_real_stop_or_query_errors_are_preserved(self):
@@ -326,73 +310,14 @@ class HostDriverStopTests(unittest.TestCase):
         supervisor = PersistentSupervisor(self.store, platform_name='Linux', execute=replace_marker)
         self.assertIsNone(supervisor._driver_stop_context(self.instance, self.unit))
 
-    def test_stopped_unit_without_stop_receipt_requires_exact_retained_start_binding(self):
+    def test_retain_driver_start_records_confirmed_start_receipt(self):
         def execute(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 0,
                 '\n'.join(f'{key}={value}' for key, value in self.before.items()), '')
         supervisor = PersistentSupervisor(self.store, platform_name='Linux', execute=execute)
-        def inspect():
-            def stopped(argv, **kwargs):
-                output = '' if argv[0] == 'journalctl' else '\n'.join(
-                    f'{key}={value}' for key, value in self.after.items())
-                return subprocess.CompletedProcess(argv, 0, output, '')
-            with patch('modport.interrupted_execution.subprocess.run', side_effect=stopped), \
-                    patch('modport.interrupted_execution._driver_state', return_value=('dead', 'fixture')):
-                return _stopped_host_cleanup(self.root, self.header, self.registration,
-                    processes=self.processes, execution=self.execution)
-        self.assertIsNone(inspect())
         start_result = supervisor.retain_driver_start(self.instance)
         self.assertEqual('confirmed', start_result['status'])
-        self.assertEqual('confirmed', inspect()['state'])
-        for field, replacement in (('InvocationID', 'another-invocation'),
-                                   ('ExecMainStartTimestampMonotonic', str(self.started + 1))):
-            with self.subTest(field=field):
-                original = self.after[field]
-                self.after[field] = replacement
-                self.assertIsNone(inspect())
-                self.after[field] = original
-
-    def test_journal_stop_requires_exact_boot_invocation_birth_and_dead_registered_tree(self):
-        execution = SimpleNamespace(execution_id='execution', attempt=1, fence=1)
-        processes = [{'execution_id': 'execution', 'attempt': 1, 'fence': 1, 'process_id': role,
-                      'registration': copy.deepcopy(self.registration)}
-                     for role in ('driver', 'supervisor', 'worker')]
-        events = [{'UNIT': self.unit, '_PID': '1', '_BOOT_ID': self.boot.replace('-', ''),
-            'INVOCATION_ID': 'exact-invocation', 'JOB_TYPE': kind, 'JOB_RESULT': 'done',
-            'JOB_ID': str(index), '__MONOTONIC_TIMESTAMP': str(stamp)}
-            for index, (kind, stamp) in enumerate((('start', self.started + 1000), ('stop', self.started + 1000000)))]
-        facts = {**self.after, 'ExecMainPID': '0', 'ExecMainStartTimestampMonotonic': '0',
-                 'ExecMainExitTimestampMonotonic': '0', 'InvocationID': ''}
-        def inspect(journal, process_state='dead'):
-            def execute(argv, **kwargs):
-                output = ('\n'.join(json.dumps(row) for row in journal) if argv[0] == 'journalctl'
-                          else '\n'.join(f'{key}={value}' for key, value in facts.items()))
-                return subprocess.CompletedProcess(argv, 0, output, '')
-            with patch('modport.interrupted_execution.subprocess.run', side_effect=execute), \
-                    patch('modport.interrupted_execution._driver_state', return_value=(process_state, 'fixture')):
-                return _stopped_host_cleanup(self.root, self.header, self.registration,
-                                            processes=processes, execution=execution)
-        self.assertIsNone(inspect(events), 'journal timing alone does not bind the service driver')
-        def capture_start(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 0,
-                '\n'.join(f'{key}={value}' for key, value in self.before.items()), '')
-        result = PersistentSupervisor(self.store, platform_name='Linux', execute=capture_start).retain_driver_start(
-            self.instance)
-        self.assertEqual('confirmed', result['status'])
-        proof = inspect(events)
-        self.assertEqual(proof['source'], 'persistent_host_supervisor_journal_stop_job_done')
-        self.assertEqual(proof['sdk_cleanup_status'], 'unknown')
-        self.assertIsNone(inspect(events, process_state='alive'))
-        processes[:] = [row for row in processes if row['process_id'] != 'worker']
-        processes.append({**copy.deepcopy(processes[-1]), 'process_id': 'unrelated-extra'})
-        self.assertIsNone(inspect(events))
-        processes[:] = copy.deepcopy(self.processes)
-        for field, replacement in (('_BOOT_ID', 'other-boot'), ('INVOCATION_ID', 'other-invocation'),
-                                   ('__MONOTONIC_TIMESTAMP', '5000000')):
-            with self.subTest(field=field):
-                altered = copy.deepcopy(events)
-                altered[0][field] = replacement
-                self.assertIsNone(inspect(altered))
+        self.assertTrue((self.root / start_result['receipt_path']).is_file())
 
 
 # --- Source: test_desktop_i18n.py ---
@@ -605,12 +530,13 @@ class DesktopIntegrationSafetyTests(unittest.TestCase):
             thread.join()
 
     def test_projection_failure_records_diagnostic_without_escaping(self):
+        import warnings
         header = {'run_dir': '/tmp/unused-projection-test', 'run_id': 'desktop-test'}
         with patch('modport.desktop_state.publish_snapshot', side_effect=OSError('disk unavailable')), \
-             patch('modport.telemetry.record_event') as record:
+             warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
             publish_snapshot_safely(header, {'revision': 3})
-        self.assertEqual(record.call_args.args[2], 'desktop.error')
-        self.assertEqual(record.call_args.args[3]['detail'], 'disk unavailable')
+        self.assertTrue(any('disk unavailable' in str(w.message) for w in caught))
 
     def test_runtime_copy_owns_files_and_reuses_published_source_navigation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1363,117 +1289,6 @@ class DesktopWorkspacePreparationTests(unittest.TestCase):
         self.assertIn('Git', value['reason'])
 
 
-# --- Source: test_host_candidate.py ---
-from pathlib import Path
-
-from types import SimpleNamespace
-
-import subprocess
-
-import tempfile
-
-import unittest
-
-from unittest.mock import patch
-
-from modport.host_candidate import collect_host_candidate
-
-from modport.workflow import WORKFLOW_VERSION
-
-def _git(root: Path, *args: str) -> str:
-    return subprocess.check_output(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
-        cwd=root, stderr=subprocess.DEVNULL).decode().strip()
-
-class HostCandidateTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.source = self.root / "source"
-        self.source.mkdir()
-        _git(self.source, "init")
-        (self.source / "base.txt").write_text("base\n")
-        _git(self.source, "add", ".")
-        _git(self.source, "commit", "-m", "initial")
-        self.start = _git(self.source, "rev-parse", "HEAD")
-        self.workspace = self.root / "workspace"
-        _git(self.root, "clone", "--no-hardlinks", "--no-checkout",
-             str(self.source), str(self.workspace))
-        _git(self.workspace, "checkout", "--detach", self.start)
-        self.command = SimpleNamespace(
-            run_id="run", task_id="task", stage_id="coder", command_id="coder-task",
-            run_dir=str(self.root), payload={}, options={"workflow_version": WORKFLOW_VERSION},
-        )
-
-    def test_collection_batches_blob_hash_and_index_updates(self):
-        (self.workspace / "base.txt").write_text("edited\n")
-        for position in range(40):
-            (self.workspace / f"new-{position:03d}.txt").write_text(
-                f"new file {position}\n")
-
-        from modport import host_candidate
-        with patch.object(host_candidate, "_git", wraps=host_candidate._git) as observed:
-            candidate = collect_host_candidate(
-                self.command, self.workspace, self.start, "task")
-
-        calls = [call.args for call in observed.call_args_list]
-        hash_calls = [args for args in calls if "hash-object" in args]
-        index_calls = [args for args in calls if "update-index" in args]
-        self.assertEqual(1, len(hash_calls))
-        self.assertEqual(1, len(index_calls))
-        self.assertNotIn("--cacheinfo", index_calls[0])
-        self.assertIn("--stdin-paths", hash_calls[0])
-        self.assertIn("--index-info", index_calls[0])
-        self.assertIn("\0", next(call for call in observed.call_args_list
-                                  if "update-index" in call.args).kwargs["input_text"])
-        self.assertEqual(41, candidate.record["collected_file_count"])
-
-    def test_prior_candidate_is_advisory_and_collects_current_source(self):
-        first = collect_host_candidate(self.command, self.workspace, self.start, "task")
-
-        from modport import host_candidate
-        with patch.object(host_candidate, "_git", wraps=host_candidate._git) as observed:
-            reused = collect_host_candidate(
-                self.command, self.workspace, self.start, "task",
-                cached_candidate=first)
-        self.assertIsNot(first, reused)
-        self.assertEqual(first.head, reused.head)
-        self.assertTrue(any("hash-object" in call.args for call in observed.call_args_list))
-
-        (self.workspace / "base.txt").write_text("changed after cache\n")
-        refreshed = collect_host_candidate(
-            self.command, self.workspace, self.start, "task",
-            cached_candidate=first)
-        self.assertNotEqual(first.head, refreshed.head)
-
-        (self.workspace / "base.txt").chmod(0o755)
-        refreshed_again = collect_host_candidate(
-            self.command, self.workspace, self.start, "task",
-            cached_candidate=refreshed)
-        self.assertNotEqual(refreshed.head, refreshed_again.head)
-
-    def test_copy_rejects_source_changed_during_collection(self):
-        from modport import host_candidate
-
-        source = self.root / "source-file"
-        destination = self.root / "copied-file"
-        source.write_bytes(b"source contents\n")
-        attributes = source.stat()
-        initial = SimpleNamespace(
-            st_mode=attributes.st_mode, st_dev=attributes.st_dev,
-            st_ino=attributes.st_ino, st_size=attributes.st_size,
-            st_mtime_ns=attributes.st_mtime_ns, st_nlink=attributes.st_nlink)
-        changed = SimpleNamespace(
-            st_mode=initial.st_mode, st_dev=initial.st_dev,
-            st_ino=initial.st_ino, st_size=initial.st_size,
-            st_mtime_ns=initial.st_mtime_ns + 1, st_nlink=initial.st_nlink)
-
-        with patch.object(host_candidate.os, "fstat", side_effect=[initial, changed]):
-            with self.assertRaisesRegex(ValueError, "changed during collection"):
-                host_candidate._copy_regular(source, destination)
-
-
 # --- Source: test_platform_runtime.py ---
 import json
 
@@ -1648,6 +1463,26 @@ class PlatformFilesTests(unittest.TestCase):
             atomic_write(target, b'{"state":"second"}')
             self.assertEqual(json.loads(target.read_text()), {"state": "second"})
             self.assertEqual([path.name for path in target.parent.iterdir()], ["state.json"])
+
+
+class DesktopClickEntrypointTests(unittest.TestCase):
+    def test_desktop_driver_click_cli_help_validation_and_worker_dispatch(self):
+        from modport import desktop_driver
+
+        self.assertEqual(desktop_driver.main(["--help"]), 0)
+        self.assertEqual(desktop_driver.main([]), 2)
+        with patch.object(desktop_driver, "run_instance", return_value=0) as mocked:
+            code = desktop_driver.main(["--data-root", "/tmp/mp-data", "--instance", "desktop-" + "a" * 32, "--worker"])
+        self.assertEqual(code, 0)
+        mocked.assert_called_once_with("/tmp/mp-data", "desktop-" + "a" * 32)
+
+    def test_desktop_service_click_cli_help_and_required_options(self):
+        from modport import desktop_service
+
+        self.assertEqual(desktop_service.main(["--help"]), 0)
+        self.assertEqual(desktop_service.main(["--data-root", "/tmp/mp-data"]), 2)
+        self.assertEqual(desktop_service.main(["--data-root", "relative/path", "--token-stdin"]), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

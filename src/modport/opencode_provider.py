@@ -180,42 +180,6 @@ def constrain_provider_context(providers, context):
     return result
 
 
-def provider_catalog_from_cli(output):
-    """Parse the fixed 1.19.6 ``models --verbose`` ID/JSON record stream."""
-    decoder = json.JSONDecoder()
-    result = {}
-    remaining = output.strip()
-    while remaining:
-        identifier, separator, body = remaining.partition('\n')
-        provider, slash, model_id = identifier.strip().partition('/')
-        if not separator or not slash or not provider or not model_id:
-            raise ValueError('OpenCode model catalog contains an invalid model identifier')
-        model, length = decoder.raw_decode(body.lstrip())
-        if not isinstance(model, Mapping) or not isinstance(model.get('limit'), Mapping):
-            raise ValueError('OpenCode model catalog contains invalid native limits')
-        result.setdefault(provider, {'models': {}})['models'][model_id] = {'limit': dict(model['limit'])}
-        remaining = body.lstrip()[length:].strip()
-    return result
-
-
-def complete_provider_context(providers, catalog, context, *, required_models=None):
-    """Fill native builtin limit overrides, retaining declared provider settings."""
-    result = deepcopy(dict(providers))
-    requested = None
-    if required_models is not None:
-        requested = {resolve_model_id(model).split('#', 1)[0] for model in required_models if model}
-    for identifier, provider in catalog.items():
-        selected = {model_id: model for model_id, model in provider.get('models', {}).items()
-                    if requested is None or identifier + '/' + model_id in requested}
-        if not selected:
-            continue
-        models = result.setdefault(identifier, {}).setdefault('models', {})
-        for model_id, model in selected.items():
-            if model_id not in models:
-                models[model_id] = {'limit': dict(model['limit'])}
-    return constrain_provider_context(result, context)
-
-
 def _native_model_limits(provider_id: str, model_id: str, providers: Mapping | None = None) -> Mapping | None:
     """Return declared native limits for ``provider_id/model_id`` if known."""
     source = managed_provider_config() if providers is None else providers
@@ -232,45 +196,6 @@ def _native_model_limits(provider_id: str, model_id: str, providers: Mapping | N
     if provider_id == 'openai' and model_id in _PROXY_MODELS:
         return _PROXY_MODELS[model_id].get('limit')
     return None
-
-
-def opencode_context_config(model: str | None, context_policy: Mapping | None = None, *,
-                            providers: Mapping | None = None) -> dict:
-    """Build OpenCode 1.19.6 ``compaction`` + model ``limit`` overlay for XDG config.
-
-    ``dispatcher-sdk==0.8.2``'s ``OpenCodeAdapter`` strips model ``limit`` and omits
-    ``compaction`` from ``OPENCODE_CONFIG_CONTENT``, while setting ``XDG_CONFIG_HOME``
-    to ``<state_dir>/config``. OpenCode deep-merges ``OPENCODE_CONFIG_CONTENT`` on top
-    of ``$XDG_CONFIG_HOME/opencode/opencode.json``, so placing only ``compaction`` and
-    ``provider.<id>.models.<id>.limit`` here applies ModPort's frozen context policy
-    without overriding any SDK security, permission, proxy, or MCP settings.
-    """
-    normalized = resolve_model_id(model or '').split('#', 1)[0]
-    provider_id, sep, model_id = normalized.partition('/')
-    native_limits = _native_model_limits(provider_id, model_id, providers) if (sep and provider_id and model_id) else None
-    policy = effective_context_policy(context_policy, native_limits)
-    overlay: dict = {
-        'compaction': {
-            'auto': True,
-            'prune': True,
-            'reserved': policy['compaction']['reserved_tokens'],
-        },
-    }
-    if sep and provider_id and model_id:
-        overlay['provider'] = {
-            provider_id: {
-                'models': {
-                    model_id: {
-                        'limit': {
-                            'context': policy['max_tokens'],
-                            'input': policy['max_input_tokens'],
-                            'output': policy['max_output_tokens'],
-                        },
-                    },
-                },
-            },
-        }
-    return overlay
 
 
 def _endpoint(variable: str) -> str | None:

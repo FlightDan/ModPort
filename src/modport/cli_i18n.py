@@ -1,16 +1,17 @@
-"""Small localization support for the human-facing command line interface."""
+"""Localization support for the Click-based command line interface."""
 from __future__ import annotations
 
+from functools import lru_cache
 import importlib.resources
 import json
 import locale
 import os
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .user_paths import data_root
+import click
 
+from .user_paths import data_root
 
 SUPPORTED_LANGUAGES = ("en", "zh-CN")
 
@@ -24,8 +25,6 @@ ENGLISH = {
     "help.models.config_show": "model JSON file (default: modport-models.json in the current directory)",
     "help.models.config_set": "model JSON file to update (default: modport-models.json in the current directory)",
     "help.web": "serve a password-protected read-only LAN progress page",
-    "help.storage_maintain": "plan or apply verified cold retention without opening SDK databases",
-    "help.storage_apply": "archive verified eligible artifacts and release working copies",
     "help.handoff_create": "package selected evidence and Git commits without scheduler history",
     "help.handoff_include": "explicit source-relative evidence file; repeat for each file",
     "help.handoff_head": "exclude uncommitted target worktree changes and package only HEAD",
@@ -46,9 +45,6 @@ ENGLISH = {
     "help.reopen": "formally reopen one settled failed stage in the same SDK Run",
     "help.reopen_verification": "reopen a reconciled interrupted verification under the current host deployment",
     "help.research_import": "import administrator evidence, independently review and resume affected tasks",
-    "help.audit_memory": "memory limit for the separate report export process",
-    "help.audit_compact_prepare": "prepare a verified audit backup and compaction plan without changing the database",
-    "help.audit_compact_apply": "verify and apply a prepared audit compaction plan to the same database inode",
     "help.sdk_inspect": "inspect imported SDK and both stores without opening writers",
     "help.dependency_cache_command": "fetch or verify pinned host-managed Maven dependencies",
     "help.cache_fetch": "fetch HTTPS bytes or import a verified local download",
@@ -84,35 +80,11 @@ ENGLISH = {
     "error.keyboard_interrupt": "host stopped; inspect the v2 Run before resume/recover",
 }
 
-_ARGPARSE_ERRORS = {
-    "unrecognized arguments:": "无法识别的参数：",
-    "the following arguments are required:": "以下参数为必填项：",
-    "invalid choice:": "无效选项：",
-    "(choose from ": "（可选值：",
-    "expected one argument": "需要提供一个参数",
-    "expected at least one argument": "至少需要提供一个参数",
-    "expected at most one argument": "最多只允许提供一个参数",
-    "expected an argument": "需要提供参数",
-    "not allowed with argument": "不能与参数同时使用",
-    "one of the arguments ": "以下参数之一 ",
-    " is required": "为必填项",
-    "ambiguous option:": "无法确定的选项：",
-    "conflicting option string:": "选项冲突：",
-    "cannot have multiple subparser arguments": "不能重复指定子命令参数",
-    "limit must be non-negative or 'none'": "上限必须为非负数或 'none'",
-    "invalid int value": "无效整数值",
-    "invalid float value": "无效浮点数值",
-    "invalid choice": "无效选项",
-}
-
 
 def canonical_cli_language(value: str) -> str:
     """Normalize common language tags while leaving unsupported values intact."""
     tag = value.strip().split(".", 1)[0].split("@", 1)[0].replace("_", "-").lower()
-    if tag == "zh" or tag.startswith("zh-"):
-        return "zh-CN"
-    if tag.startswith("chinese"):
-        # Windows locale names and BCP 47 Chinese tags use the same available catalog.
+    if tag == "zh" or tag.startswith("zh-") or tag.startswith("chinese"):
         return "zh-CN"
     if tag == "en" or tag.startswith("en-") or tag.startswith("english"):
         return "en"
@@ -131,8 +103,6 @@ def system_language() -> str:
     for name in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         value = os.environ.get(name)
         if value:
-            # The first defined locale source has precedence even when unsupported.
-            # For example, LC_ALL=C must not inherit Chinese from LANG.
             candidate = value.split(":", 1)[0] if name == "LANGUAGE" else value
             return _supported_language(candidate) or "en"
     try:
@@ -173,10 +143,8 @@ def save_preference(language: str, path: Path | None = None) -> None:
     target = path or preference_path()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps({"language": selected}, ensure_ascii=False) + "\n",
-                          encoding="utf-8")
+        target.write_text(json.dumps({"language": selected}, ensure_ascii=False) + "\n", encoding="utf-8")
     except OSError:
-        # A preference is helpful, but must not prevent help or another command.
         return
 
 
@@ -208,9 +176,7 @@ def resolve_language(explicit: str | None = None) -> str:
 def translate(key: str, language: str = "en", **values: Any) -> str:
     english = ENGLISH.get(key, key)
     selected = _supported_language(language) or "en"
-    translated = english
-    if selected != "en":
-        translated = _chinese_catalog().get(key, english)
+    translated = _chinese_catalog().get(key, english) if selected != "en" else english
     try:
         return translated.format(**values) if values else translated
     except (KeyError, ValueError):
@@ -227,21 +193,19 @@ def _chinese_catalog() -> dict[str, str]:
     return catalog if isinstance(catalog, dict) else {}
 
 
-def translate_argparse_error(message: str, language: str) -> str:
+def format_click_error(exc: click.ClickException, language: str) -> str:
+    """Format structured Click exceptions directly without scraping English prose."""
     if _supported_language(language) != "zh-CN":
-        return message
-    for source, target in _ARGPARSE_ERRORS.items():
-        message = message.replace(source, target)
-    if message.endswith(")") and "（可选值：" in message:
-        message = message[:-1] + "）"
-    return message
-
-
-def translate_argparse_help(message: str, language: str) -> str:
-    if _supported_language(language) != "zh-CN":
-        return message
-    for key in ("help.argparse_help", "help.argparse_usage", "help.argparse_positionals",
-                "help.argparse_options", "help.argparse_optional_arguments"):
-        english = ENGLISH[key]
-        message = message.replace(english, translate(key, language))
-    return message
+        return exc.format_message()
+    if isinstance(exc, click.NoSuchOption):
+        return f"无法识别的参数：{exc.option_name}"
+    if isinstance(exc, click.MissingParameter):
+        hint = exc.param.get_error_hint(exc.ctx) if exc.param is not None and exc.ctx is not None else ""
+        return f"以下参数为必填项：{hint}" if hint else "缺少必填参数"
+    if isinstance(exc, click.BadParameter):
+        hint = exc.param.get_error_hint(exc.ctx) if exc.param is not None and exc.ctx is not None else ""
+        if exc.param is not None and isinstance(exc.param.type, click.Choice):
+            choices = ", ".join(repr(str(c)) for c in exc.param.type.choices)
+            return f"参数 {hint}：无效选项：（可选值：{choices}）"
+        return f"参数 {hint}：{exc.message}" if hint else exc.message
+    return exc.format_message()

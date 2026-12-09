@@ -98,17 +98,6 @@ def shared_layout(
     payload: Mapping[str, Any] | None = None, runtime_selection: Mapping[str, Any] | None = None,
     prefer_wrapper: bool = False,
 ):
-    run_file = Path(root) / "run.json"
-    if run_file.is_file():
-        import json
-
-        try:
-            hdr = json.loads(run_file.read_text(encoding="utf-8"))
-            wv = (hdr.get("definition") or {}).get("workflow_version") if isinstance(hdr, Mapping) else None
-            if isinstance(wv, int) and not isinstance(wv, bool) and 1 < wv < 27:
-                return None
-        except (OSError, ValueError, TypeError):
-            pass
     options: dict[str, Any] = {"prefer_wrapper": bool(prefer_wrapper)}
     eff_payload: dict[str, Any] = dict(payload or {})
     if context is not None:

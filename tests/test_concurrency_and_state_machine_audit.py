@@ -22,18 +22,15 @@ from dispatcher_sdk.workflows import Decision
 
 from modport import Budget, MigrationOperations, MigrationRequest
 from modport.agent_runtime import AgentRuntimeContext, build_custom_tools
-from modport.artifact_retention import ArtifactRetentionError, _store_archive, apply_retention, restore_archived_artifact
 from modport.continuation import continue_from_planner
-from modport.desktop_driver import PersistentSupervisor, run_instance
+from modport.desktop_driver import DesktopWatchdog, PersistentSupervisor, run_instance
 from modport.desktop_service import DesktopApplication, DesktopServer
 from modport.desktop_state import DesktopState, publish_snapshot
 from modport.development import step_development_integrate
-from modport.environment_wrapper_cache import EnvironmentWrapperDistributionCache, load_wrapper_distribution
 from modport.evidence import atomic_json
-from modport.graph_rag import record_repair_attempt, sync_run_graph
+from modport.graph_rag import sync_run_graph
 from modport.lifecycle import read_driver_observation_readonly
 from modport.memory_admission import MemoryPolicy, MemorySnapshot
-from modport.memory_leases import memory_permit
 from modport.model_policy import load_model_config, update_model_config
 from modport.native_projection import read_run_snapshot_readonly
 from modport.opencode_shell_mcp import _bounded_command, execute_workspace_tool
@@ -42,9 +39,7 @@ from modport.runtime_cow import begin_runtime_tx, hold_baseline_read_lock, settl
 from modport.sdk_compat import sdk_state_db_path
 from modport.sdk_workflows import open_modport_workflow_engine
 from modport.shared_environment import _sdk_cleanup_confirmed, shared_environment_lease, storage_root, storage_root_context
-from modport.storage_maintenance import ReclamationLifecycle
 from modport.target_runtime import clear_pending_runtime_tx, consume_pending_runtime_tx
-from modport.watchdog_process import DesktopWatchdog
 from modport.web_data import ProgressStore
 from modport.wiki_contributions import UPSTREAM as _WIKI_UPSTREAM, GitHubContributor
 from modport.working_goal import update_working_goal_workspace
@@ -374,9 +369,8 @@ class DesktopWatchdogConcurrencyAuditTests(unittest.TestCase):
             publish_snapshot(header, {"run_id": inst_id, "state": "running", "generation": 1, "revision": 9, "tasks": {}, "waits": {}}, force=True)
             publish_snapshot(header, {"run_id": inst_id, "state": "running", "generation": 1, "revision": 12, "tasks": {}, "waits": {}}, force=True)
             desktop_doc = json.loads((root / "desktop-status.json").read_text(encoding="utf-8"))
-            monitor_doc = json.loads((root / "artifacts" / "monitor" / "monitor-status.json").read_text(encoding="utf-8"))
             self.assertEqual("cancelled", desktop_doc["status"])
-            self.assertEqual("cancelled", monitor_doc["run_state"])
+            self.assertFalse((root / "artifacts" / "monitor" / "monitor-status.json").exists())
 
             # Even if desktop-status.json is tampered to say 'running', authoritative state.sqlite3 status='cancelled' blocks enqueue_message!
             atomic_json(root / "desktop-status.json", {**desktop_doc, "status": "running", "sdk_state": "running"})
@@ -598,33 +592,6 @@ class StorageRuntimeAndGraphWikiWebAuditTests(unittest.TestCase):
             stats = sync_run_graph(root)
             self.assertEqual(1, stats["wiki_entries"])
 
-            results: list[dict] = []
-            errors: list[Exception] = []
-            barrier = threading.Barrier(6)
-
-            def writer(idx: int):
-                try:
-                    barrier.wait(timeout=5)
-                    res = record_repair_attempt(
-                        root,
-                        scope_key="unit-x",
-                        author_task_id="coder.unit-x",
-                        author_stage="coder",
-                        author_execution_id=f"exec-{idx}",
-                        hypothesis=f"hyp {idx}",
-                    )
-                    results.append(res)
-                except Exception as exc:
-                    errors.append(exc)
-
-            threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(10)
-            self.assertEqual([], errors)
-            self.assertEqual([1, 2, 3, 4, 5, 6], sorted(r["attempt_seq"] for r in results))
-
     def test_finding14_github_login_cancelled_state_monotonic_and_cleanup_guards_reaped_pid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gh = GitHubContributor(Path(tmp) / "data", executable="/bin/true")
@@ -691,17 +658,6 @@ class StorageRuntimeAndGraphWikiWebAuditTests(unittest.TestCase):
             }
             self.assertFalse(_sdk_cleanup_confirmed(owner, time.time() + 30, lambda: True))
 
-            lc = ReclamationLifecycle.__new__(ReclamationLifecycle)
-            lc.root = root.resolve()
-            lc._state_db = sdk_state_db_path(root).resolve()
-            lc.cleanup = {}
-            lc.cleanup_confirmations = {}
-            lc.cleanup_diagnostics = {}
-            lc.storage_observations = {}
-            lc._check_storage_observations = lambda: None
-            self.assertFalse(lc._cleanup_confirmed("exec-1", "run-clean-1", {"state": "failed", "attempt": 1}))
-            self.assertTrue(lc._cleanup_confirmed("exec-10", "run-clean-1", {"state": "failed", "attempt": 1}))
-
     def test_finding16_cow_orphan_self_heal_reader_lock_and_pending_tx_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_root = Path(tmp) / "env"
@@ -742,109 +698,7 @@ class StorageRuntimeAndGraphWikiWebAuditTests(unittest.TestCase):
                     with shared_environment_lease(storage, [env_dir], deadline_epoch=time.time() + 0.15):
                         pass
 
-    def test_finding17_memory_lease_atomic_tmp_publish_and_orphan_tmp_cleanup(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            mdir = Path(tmp) / "mem"
-            mdir.mkdir(mode=0o700)
-            stray = mdir / (".tmp-" + "a" * 32)
-            stray.write_bytes(b"")
-            stray.chmod(0o600)
-            ctx = {"run_id": "r", "task_id": "t", "stage_id": "target_build", "command_id": "c", "run_dir": tmp, "attempt": 1}
-            snap = MemorySnapshot(available_bytes=16 * 1024**3, ceiling_bytes=16 * 1024**3, source="test")
-            policy = MemoryPolicy(heavy_slot_bytes=1024**3, host_guard_bytes=1024**3)
-            with memory_permit(ctx, probe=lambda: snap, policy=policy, directory=mdir, wait_seconds=0.05):
-                self.assertFalse(stray.exists())
-                leases = list(mdir.glob("*.lease"))
-                self.assertEqual(1, len(leases))
-                doc = json.loads(leases[0].read_text(encoding="utf-8"))
-                self.assertEqual(1, doc["version"])
-
-    def test_finding19_web_data_large_detail_recovers_from_ready_plus_stale_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            runs_dir = Path(tmp) / "runs"
-            run_path = runs_dir / "r1"
-            run_path.mkdir(parents=True)
-            store = ProgressStore(runs_dir)
-            started = threading.Event()
-
-            def fake_load(_ident, _path, _fp):
-                started.set()
-
-            fp = ("f1", 100)
-            store._cache["r1"] = (time.monotonic(), None, {"id": "r1", "stale": True})
-            store._large_loads["r1"] = (fp, "ready", None)
-            with (
-                patch.object(store, "_fingerprint", return_value=fp),
-                patch.object(store, "_list_preview", return_value={"id": "r1"}),
-                patch.object(store, "_load_large", side_effect=fake_load),
-            ):
-                row = store._large_detail("r1", run_path)
-            self.assertTrue(row["detail_pending"])
-            self.assertTrue(started.wait(2.0))
-
-    def test_finding21_1_wrapper_cache_cleans_failed_candidate_and_validates_before_publish(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "cache-root"
-            gradle_home = Path(tmp) / "gradle-home"
-            root.mkdir()
-            gradle_home.mkdir()
-            good_zip_bytes_path = Path(tmp) / "good.zip"
-            with zipfile.ZipFile(good_zip_bytes_path, "w") as zf:
-                zf.writestr("gradle-8.10/bin/gradle", "#!/bin/sh\n")
-            good_bytes = good_zip_bytes_path.read_bytes()
-            import hashlib
-
-            good_sha = hashlib.sha256(good_bytes).hexdigest()
-            calls = {"n": 0}
-
-            def fake_download(_url, dest: Path, *, deadline=None):
-                del deadline
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    dest.write_bytes(b"partial-broken-download")
-                    raise OSError("primary URL failed")
-                dest.write_bytes(good_bytes)
-                return good_sha, len(good_bytes)
-
-            cache = EnvironmentWrapperDistributionCache(root)
-            props = Path(tmp) / "gradle-wrapper.properties"
-            props.write_text(
-                f"distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10-bin.zip\n"
-                f"distributionSha256Sum={good_sha}\n",
-                encoding="utf-8",
-            )
-            dist = load_wrapper_distribution(props)
-            self.assertIsNotNone(dist)
-            with patch("modport.environment_wrapper_cache._write_download", side_effect=fake_download):
-                out = cache.seed(dist, gradle_home, timeout_seconds=30.0)
-            self.assertIsNotNone(out)
-            self.assertEqual("stored", out["state"])
-            self.assertEqual(2, calls["n"])
-
-    def test_finding21_2_artifact_retention_uses_atomic_replace_and_respects_driver_lease(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "run"
-            archive = Path(tmp) / "archive"
-            root.mkdir()
-            archive.mkdir()
-            src = root / "artifacts" / "continuations" / "seg1" / "prepared.json"
-            src.parent.mkdir(parents=True)
-            src.write_bytes(b'{"hello":"world"}')
-            import hashlib
-
-            fp = {"sha256": hashlib.sha256(src.read_bytes()).hexdigest(), "size": src.stat().st_size}
-            rec = _store_archive(src, archive, fp)
-            dest = archive / rec["locator"]
-            self.assertEqual(1, dest.lstat().st_nlink)
-
-            with DriverLease(root, "run-ret"):
-                with patch("modport.artifact_retention._device", side_effect=lambda p: 1 if p == root.resolve() else 2):
-                    rep = apply_retention(root, {"schema_version": 1, "candidates": []}, archive)
-                self.assertTrue(any("active writer" in e["reason"] for e in rep["errors"]))
-                with self.assertRaisesRegex(ArtifactRetentionError, "active workspace writer"):
-                    restore_archived_artifact(root, "artifacts/continuations/seg1/prepared.json")
-
-    def test_sdk09_reopen_epoch_projection_atomic_cancel_invocations_and_web_race_discard(self) -> None:
+    def test_sdk09_reopen_epoch_projection_and_atomic_cancel_invocations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "run"
             ops = MigrationOperations(handlers=_handlers_map(), isolation_mode="thread")
@@ -883,21 +737,6 @@ class StorageRuntimeAndGraphWikiWebAuditTests(unittest.TestCase):
                     self.assertEqual(1, int(flag))
             finally:
                 eng.close()
-
-            runs_dir = Path(tmp) / "runs-web"
-            rpath = runs_dir / "r-web"
-            rpath.mkdir(parents=True)
-            pstore = ProgressStore(runs_dir)
-            fp1, fp2 = ("a", 1), ("a", 2)
-            pstore._large_loads["r-web"] = (fp1, "running", None)
-            with (
-                patch.object(pstore, "_read_with_sidecars", return_value=({"id": "r-web", "state": "running", "stale": False}, {"s1": [{"path": "x"}]}, (1.0, str(rpath), {"ev": 1}))),
-                patch.object(pstore, "_fingerprint", return_value=fp2),
-            ):
-                pstore._load_large("r-web", rpath, fp1)
-            self.assertNotIn("r-web", pstore._summary_refs)
-            self.assertNotIn("r-web", pstore._evidence_cache)
-            self.assertEqual("error", pstore._large_loads["r-web"][1])
 
 
 class AdversarialHardeningAndStressAuditTests(unittest.TestCase):
@@ -1075,7 +914,7 @@ class AdversarialHardeningAndStressAuditTests(unittest.TestCase):
             svc.state.register(inst_p, "demo-pause")
             svc.state.reserve_workspace(inst_p, ws)
             sup = PersistentSupervisor(svc.state)
-            with patch.object(sup, "_stop_component", return_value={"state": "stopped"}):
+            with patch.object(sup, "_stop_service", return_value={"state": "stopped"}):
                 sup.stop(inst_p, reason="user_stop")
                 with self.assertRaisesRegex(ValueError, "重叠"):
                     svc.state.reserve_workspace("desktop-" + "e" * 32, ws)

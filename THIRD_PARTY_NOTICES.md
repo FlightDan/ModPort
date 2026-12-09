@@ -27,6 +27,13 @@ desktop bundle includes the matching SDK source and retains its `LICENSE`
 and `NOTICE` in `licenses/`. See [docs/BUILDING.md](docs/BUILDING.md) for the
 required SDK build inputs.
 
+ModPort also declares open-source Python runtime dependencies installed from
+PyPI wheels under their respective upstream permissive terms: `pydantic` (MIT),
+`click` (BSD-3-Clause), `httpx` (BSD-3-Clause), `packaging` (Apache-2.0 OR
+BSD-2-Clause), `psutil` (BSD-3-Clause), `tree-sitter` (MIT),
+`tree-sitter-java` (MIT), `tree-sitter-kotlin` (MIT), and `tomli` (MIT, on
+Python < 3.11).
+
 ## Desktop runtimes
 
 Desktop bundles additionally contain Electron, Python and OpenCode, each under

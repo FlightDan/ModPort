@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 from typing import Callable, Mapping
 
+import psutil
+
 
 MIB = 1024 * 1024
 DEFAULT_HEAVY_SLOT_BYTES = 2048 * MIB
@@ -299,6 +301,16 @@ def host_memory_snapshot(*, proc_root: Path | str = Path("/proc")) -> MemorySnap
         ceilings.append(total)
         available.append(free)
         sources.append("proc_meminfo")
+    elif proc_root == Path("/proc") and not (proc_root / "meminfo").exists():
+        try:
+            vm = psutil.virtual_memory()
+            if vm.total > 0:
+                ceilings.append(int(vm.total))
+                available.append(min(int(vm.total), int(vm.available)))
+                sources.append("psutil_virtual_memory")
+                proc_error = None
+        except (psutil.Error, OSError):
+            pass
     cgroup_ceilings, cgroup_available, cgroup_error, found = _cgroup2_memory(proc_root)
     if cgroup_error is not None:
         return MemorySnapshot(None, None, cgroup_error)

@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 from typing import Any, Mapping
 
+from .atomic_resource import atomic_publish_file
 from .manifest import canonical_json, manifest_sha256
 from .models import LockedManifest
 
@@ -481,9 +482,6 @@ def draft_build_preparation(
     )
 
 
-plan_build_preparation = draft_build_preparation
-
-
 def _plan_fingerprint(plan: BuildPreparationPlan) -> str:
     return sha256(canonical_json(plan.to_dict()).encode("utf-8")).hexdigest()
 
@@ -516,41 +514,10 @@ def _ensure_parent(root: Path, relative: str) -> tuple[Path, ...]:
 
 
 def _atomic_create(path: Path, data: bytes, mode: int) -> None:
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".modport-mdk-", dir=path.parent)
-    temporary = Path(temporary_name)
-    linked = False
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fchmod(stream.fileno(), mode)
-            os.fsync(stream.fileno())
-        if path.exists() or path.is_symlink():
-            raise StaleBuildPreparationPlan(f"build path appeared before apply: {path.name}")
-        os.link(temporary, path, follow_symlinks=False)
-        linked = True
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    except BaseException as error:
-        if linked:
-            try:
-                source_info = temporary.lstat()
-                target_info = path.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                if ((source_info.st_dev, source_info.st_ino)
-                        != (target_info.st_dev, target_info.st_ino)):
-                    raise StaleBuildPreparationPlan(
-                        f"build path changed during failed atomic create: {path.name}"
-                    ) from error
-                path.unlink()
-        raise
-    finally:
-        temporary.unlink(missing_ok=True)
+        atomic_publish_file(path, data, mode=mode, overwrite=False)
+    except FileExistsError as exc:
+        raise StaleBuildPreparationPlan(f"build path appeared before apply: {path.name}") from exc
 
 
 def apply_build_preparation(
@@ -619,44 +586,6 @@ def apply_build_preparation(
         raise
     return BuildPreparationApplyResult(
         identity, len(completed), tuple(change.path for change in completed), "applied"
-    )
-
-
-def revert_build_preparation(
-    root: str | os.PathLike[str],
-    worktree: str | os.PathLike[str],
-    manifest: LockedManifest | Mapping[str, Any],
-    plan: BuildPreparationPlan,
-) -> BuildPreparationApplyResult:
-    """Remove exact files added by ``plan``; never touch changed content."""
-    if not isinstance(plan, BuildPreparationPlan):
-        raise TypeError("plan must be a BuildPreparationPlan")
-    run_root = _real_directory(root, "run root")
-    candidate = _real_directory(worktree, "worktree")
-    if not candidate.is_relative_to(run_root):
-        raise BuildPreparationError("worktree must be contained by the run root")
-    identity = _candidate_identity(candidate, require_clean=False)
-    locked = _manifest(manifest)
-    if identity != plan.candidate_identity or manifest_sha256(locked) != plan.manifest_sha256:
-        raise StaleBuildPreparationPlan("candidate or manifest changed before revert")
-    _validate_plan_sources(run_root, locked, plan)
-    paths: list[Path] = []
-    for change in plan.changes:
-        path = _checked_path(candidate, change.path)
-        if not path.is_file() or sha256(path.read_bytes()).hexdigest() != change.after_sha256:
-            raise StaleBuildPreparationPlan(f"applied build file changed before revert: {change.path}")
-        paths.append(path)
-    for path in reversed(paths):
-        path.unlink()
-        parent = path.parent
-        while parent != candidate:
-            try:
-                parent.rmdir()
-            except OSError:
-                break
-            parent = parent.parent
-    return BuildPreparationApplyResult(
-        identity, len(paths), tuple(change.path for change in plan.changes), "reverted"
     )
 
 

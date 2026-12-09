@@ -19,7 +19,6 @@ import warnings
 from dispatcher_sdk import BudgetSpec
 
 from .agent_runtime import AgentRuntimeContext, bind_agent_runtime_context, build_agent_app
-from .audit_export import export_isolated
 from .contracts import FORMAT_VERSION, json_copy
 from .desktop_state import publish_snapshot_safely, read_sdk_token_budget_readonly
 from .desktop_supervisor import process_queued_desktop_chat
@@ -33,13 +32,10 @@ from .memory_admission import MemoryPolicy, host_memory_snapshot
 from .model_policy import load_model_config, validate_model_config
 from .models import MigrationRequest
 from .native_projection import ASSIGNMENT_BASE, inspect_work_availability_readonly, read_run_snapshot_readonly
-from .rubric import acceptance_rubric
 from .runner import DriverLease, DriverLeaseError
 from .sdk_compat import COMPATIBLE_RUN_SDK_VERSIONS, SDK_VERSION, inspect_runtime, require_compatible_storage, sdk_state_db_path
 from .sdk_workflows import build_supervised_workflow, modport_migration_workflow, open_modport_workflow_engine
 from .storage_budget import check_storage_budget
-from .storage_lifecycle import automatic_retention
-from .telemetry import record_event
 from .triad_contracts import AGENT_ROLES
 from .user_paths import skill_store
 from .workflow import WORKFLOW_VERSION, _exact_scan_versions, compile_migration_workflow, validate_frozen_definition
@@ -158,17 +154,6 @@ class MigrationOperations:
         return started_at + float(43200 if max_seconds is None else int(max_seconds))
 
     @staticmethod
-    def _audit_action(root: Path, run_id: str, action: str) -> None:
-        record_event(root, "control:" + uuid.uuid4().hex, "control.requested", {"action": action}, run_id=run_id)
-
-    @staticmethod
-    def _export_audit(root: Path) -> None:
-        try:
-            export_isolated(root)
-        except (OSError, ValueError) as exc:
-            warnings.warn(f"audit report export failed: {exc}", RuntimeWarning)
-
-    @staticmethod
     def _header(root: Path, run_id: str) -> dict[str, Any]:
         root = Path(root).resolve()
         if (root / "control.sqlite3").exists():
@@ -193,19 +178,15 @@ class MigrationOperations:
     def _prepare_submission_artifacts(
         root: Path, request: MigrationRequest, artifact_handoff: str | Path | None,
         handoff_manifest: Mapping[str, Any] | None, packet: dict[str, Any] | None, parent: MigrationRun | None,
-    ) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         from .client_harness import client_harness_support_files
 
         artifacts = root / "artifacts"
         artifacts.mkdir(parents=True, exist_ok=True)
         refs: dict[str, Any] = {}
         if request.dependency_cache is not None:
-            from .dependency_build import prepare_dependency_seed
+            from .dependency_cache import prepare_dependency_seed
             refs.update(prepare_dependency_seed(request.dependency_cache, root))
-        rub = acceptance_rubric(workflow_version=WORKFLOW_VERSION)
-        atomic_json(artifacts / "acceptance-rubric.json", rub)
-        _record_file_ref(refs, root, "acceptance_rubric", artifacts / "acceptance-rubric.json", "application/json",
-                         metadata={"rubric_sha256": rub["rubric_sha256"]})
         handoff_metadata = None
         if handoff_manifest is not None:
             from .artifact_handoff import install_handoff
@@ -248,7 +229,7 @@ class MigrationOperations:
             packet["copied_evidence"] = copied
             atomic_json(artifacts / "failure-packet.json", packet)
             _record_file_ref(refs, root, "failure_packet", artifacts / "failure-packet.json", "application/json")
-        return {k: seal_ref(root, r, execution_id="submission") for k, r in refs.items()}, rub["rubric_sha256"], handoff_metadata
+        return {k: seal_ref(root, r, execution_id="submission") for k, r in refs.items()}, handoff_metadata
 
     def build_failure_packet(self, parent: MigrationRun) -> dict[str, Any]:
         header = self._header(parent.run_dir, parent.run_id)
@@ -290,8 +271,7 @@ class MigrationOperations:
         if artifact_handoff is not None:
             if parent is not None:
                 raise ValueError("artifact-only handoff cannot inherit a scheduler parent")
-            from .artifact_handoff import validate_handoff
-            from .handoff_runtime import validate_handoff_request
+            from .artifact_handoff import validate_handoff, validate_handoff_request
             handoff_manifest = validate_handoff(artifact_handoff)
             validate_handoff_request(handoff_manifest, request.to_dict())
         if request.workflow_mode == "artifact_verification":
@@ -312,18 +292,18 @@ class MigrationOperations:
             packet["budget_override"], packet["child_request"] = budget_override, request.to_dict()
         definition = compile_migration_workflow(request).to_dict()
         if request.dependency_cache is not None:
-            from .dependency_build import validate_dependency_seed_location
+            from .dependency_cache import validate_dependency_seed_location
             validate_dependency_seed_location(request.dependency_cache, root)
 
         root.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".modport-submit-", dir=root.parent) as tmp_dir:
             tmp_root = Path(tmp_dir)
-            refs, rubric_sha256, handoff_metadata = self._prepare_submission_artifacts(tmp_root, request, artifact_handoff, handoff_manifest, packet, parent)
+            refs, handoff_metadata = self._prepare_submission_artifacts(tmp_root, request, artifact_handoff, handoff_manifest, packet, parent)
             effective_deadline = float(deadline_epoch) if deadline_epoch is not None else float(now + (seconds if seconds is not None else 43200))
             header: dict[str, Any] = {
                 "format_version": FORMAT_VERSION, "run_id": identifier, "run_dir": str(root),
                 "request": request.to_dict(), "definition": definition, "model_policy": selected_models,
-                "watchdog_policy": {"enabled": True, "inactivity_seconds": 600}, "rubric_sha256": rubric_sha256,
+                "watchdog_policy": {"enabled": True, "inactivity_seconds": 600},
                 "initial_refs": refs, "parent_run_id": None if parent is None else parent.run_id,
                 "budget_override": budget_override, "prior_findings": [] if packet is None else packet["findings"],
                 "adopt_operation_id": f"adopt-{identifier}", "registry_revision": _deployment_revision(),
@@ -358,7 +338,6 @@ class MigrationOperations:
                     for path in root.iterdir():
                         if path.name in {".modport", "run.json", "workflow-definition.json", "request.json"}:
                             shutil.rmtree(path) if (path.is_dir() and not path.is_symlink()) else path.unlink(missing_ok=True)
-        self._audit_action(root, identifier, "submit")
         return MigrationRun(identifier, root, state)
 
     def execute(self, run: MigrationRun, *, poll_interval: float = 0.1) -> MigrationRun:
@@ -369,7 +348,6 @@ class MigrationOperations:
             completed = self._execute_owned(run, poll_interval=poll_interval, driver=driver)
         if isinstance(completed.snapshot, Mapping) and completed.snapshot.get("state") in TERMINAL:
             publish_snapshot_safely(header, completed.snapshot, force=True)
-            automatic_retention(root, completed.snapshot)
         return completed
 
     def _execute_owned(self, run: MigrationRun, *, poll_interval: float, driver: DriverLease) -> MigrationRun:
@@ -377,7 +355,6 @@ class MigrationOperations:
         header = self._header(root, run.run_id)
         validate_frozen_definition(header)
         require_compatible_storage(root)
-        self._audit_action(root, run.run_id, "execute")
 
         initial_snap = read_run_snapshot_readonly(root, run.run_id)
         if not header_matches_sdk_input(initial_snap.get("input"), header, generation=int(initial_snap.get("generation", 0) or 0)):
@@ -460,6 +437,11 @@ class MigrationOperations:
             if lease_errors:
                 raise lease_errors[0]
             driver.check_health()
+            try:
+                if (engine.store.get_run(run.run_id) or {}).get("status") == "succeeded":
+                    engine.blobs.gc(engine.store.live_blob_digests())
+            except Exception:
+                pass
         finally:
             stop_monitor.set()
             if monitor_thread is not None and monitor_thread.is_alive():
@@ -472,7 +454,6 @@ class MigrationOperations:
             if owned_app is not None and callable(getattr(owned_app, "close", None)):
                 owned_app.close()
 
-        self._export_audit(root)
         final_state = read_run_snapshot_readonly(root, run.run_id)
         publish_snapshot_safely(header, final_state, force=True)
         return MigrationRun(run.run_id, root, final_state)
@@ -561,7 +542,6 @@ class MigrationOperations:
         with _ACTIVE_ENGINES_LOCK:
             active_eng = _ACTIVE_ENGINES.get(root)
         cancel_run(root, run_id, reason="user_cancelled", active_engine=active_eng)
-        self._audit_action(root, run_id, "cancel")
         snap = read_run_snapshot_readonly(root, run_id)
         publish_snapshot_safely(header, snap, force=True)
         return MigrationRun(run_id, root, snap)
@@ -573,7 +553,6 @@ class MigrationOperations:
         if resume_native_goals and read_driver_observation_readonly(root, run_id)["status"] == "cancelled":
             raise ValueError("native goal recovery is forbidden after user cancellation")
         lifecycle_recover_run(root, run_id, cancel_interrupted_research=cancel_interrupted_research)
-        self._audit_action(root, run_id, "recover")
         return self.status(root, run_id)
 
     def reopen(self, run_dir: str | Path, run_id: str, *, stage: str | None = None, reason: str | None = None,
@@ -585,7 +564,6 @@ class MigrationOperations:
         lifecycle_reopen_run(root, run_id, reason=reason or "", start_stage=stage,
                              isolate_test_runtime=isolate_test_runtime, model_config=model_config,
                              budget_overrides={"max_seconds": additional_seconds, "max_agent_assignments": max_agent_assignments})
-        self._audit_action(root, run_id, "reopen")
         return MigrationRun(run_id, root, read_run_snapshot_readonly(root, run_id))
 
     def import_research(self, run_dir: str | Path, run_id: str, submission_path: str | Path) -> MigrationRun:

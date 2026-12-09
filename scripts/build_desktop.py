@@ -105,30 +105,14 @@ def _copy_installed_runtime_closure(requirements: list[str], runtime: Path) -> N
                 queue.append(sub_name)
 
 
-def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str | None = None,
-                      python_version: str | None = None, wheelhouse: Path | None = None):
-    """Install the supplied official wheel as-is, including its unconditional runtime dependencies."""
-    require_local_path(wheel, wheel.parent)
-    with zipfile.ZipFile(wheel) as archive:
-        metadata_paths = [name for name in archive.namelist() if name.endswith('.dist-info/METADATA')]
-        if len(metadata_paths) != 1:
-            raise ValueError('SDK wheel must contain one distribution metadata record')
-        metadata = BytesParser().parsebytes(archive.read(metadata_paths[0]))
-        if metadata.get('Name') != 'dispatcher-sdk' or metadata.get('Version') != version:
-            raise ValueError('SDK wheel release version must match the corresponding SDK source')
-        distribution = PurePosixPath(metadata_paths[0]).parts[0]
-        for entry in archive.infolist():
-            path = PurePosixPath(entry.filename)
-            if (not path.parts or path.is_absolute() or '..' in path.parts
-                    or '\\' in entry.filename
-                    or path.parts[0] not in {'dispatcher_sdk', distribution}
-                    or stat.S_ISLNK(entry.external_attr >> 16)):
-                raise ValueError(f'Unsafe SDK wheel entry: {entry.filename}')
-        archive.extractall(runtime)
-    requirements = [
-        req for req in metadata.get_all("Requires-Dist", [])
-        if not re.search(r";\s*extra\s*==", req)
-    ]
+def _install_runtime_requirements(
+    requirements: list[str],
+    runtime: Path,
+    *,
+    platform: str | None = None,
+    python_version: str | None = None,
+    wheelhouse: Path | None = None,
+) -> None:
     if not requirements:
         return
     host = {"linux": "linux", "win32": "windows"}.get(sys.platform)
@@ -155,11 +139,43 @@ def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str
         _copy_installed_runtime_closure(requirements, runtime)
 
 
+def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str | None = None,
+                      python_version: str | None = None, wheelhouse: Path | None = None):
+    """Install the supplied official wheel as-is, including its unconditional runtime dependencies."""
+    require_local_path(wheel, wheel.parent)
+    with zipfile.ZipFile(wheel) as archive:
+        metadata_paths = [name for name in archive.namelist() if name.endswith('.dist-info/METADATA')]
+        if len(metadata_paths) != 1:
+            raise ValueError('SDK wheel must contain one distribution metadata record')
+        metadata = BytesParser().parsebytes(archive.read(metadata_paths[0]))
+        if metadata.get('Name') != 'dispatcher-sdk' or metadata.get('Version') != version:
+            raise ValueError('SDK wheel release version must match the corresponding SDK source')
+        distribution = PurePosixPath(metadata_paths[0]).parts[0]
+        for entry in archive.infolist():
+            path = PurePosixPath(entry.filename)
+            if (not path.parts or path.is_absolute() or '..' in path.parts
+                    or '\\' in entry.filename
+                    or path.parts[0] not in {'dispatcher_sdk', distribution}
+                    or stat.S_ISLNK(entry.external_attr >> 16)):
+                raise ValueError(f'Unsafe SDK wheel entry: {entry.filename}')
+        archive.extractall(runtime)
+    requirements = [
+        req for req in metadata.get_all("Requires-Dist", [])
+        if not re.search(r";\s*extra\s*==", req)
+    ]
+    _install_runtime_requirements(
+        requirements,
+        runtime,
+        platform=platform,
+        python_version=python_version,
+        wheelhouse=wheelhouse,
+    )
+
+
 def smoke_backend(python: Path, runtime: Path):
     modules = ["modport.desktop_service"]
-    for extra in ("desktop_driver", "watchdog_process"):
-        if (runtime / "modport" / f"{extra}.py").is_file():
-            modules.append(f"modport.{extra}")
+    if (runtime / "modport" / "desktop_driver.py").is_file():
+        modules.append("modport.desktop_driver")
     stmt = "; ".join(f"from {m} import main as _{idx}" for idx, m in enumerate(modules))
     subprocess.run(
         [str(python), "-I", "-S", "-c", f"import sys; sys.path.insert(0, sys.argv[1]); {stmt}", str(runtime.resolve())],
@@ -227,6 +243,17 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
     runtime.mkdir()
     copy_source_tree(root, 'src/modport', runtime / 'modport')
     extract_sdk_wheel(sdk_wheel, runtime, sdk_version, platform=platform, python_version="3.13", wheelhouse=wheelhouse)
+    app_requirements = [
+        req for req in modport_project.get('dependencies', [])
+        if not re.match(r'dispatcher[-_]sdk\b', req.strip(), re.IGNORECASE)
+    ]
+    _install_runtime_requirements(
+        app_requirements,
+        runtime,
+        platform=platform,
+        python_version="3.13",
+        wheelhouse=wheelhouse,
+    )
     metadata = runtime / ('modport-' + modport_project['version'] + '.dist-info')
     metadata.mkdir()
     fields = ['Metadata-Version: 2.1', 'Name: ' + modport_project['name'],

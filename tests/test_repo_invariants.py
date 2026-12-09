@@ -74,7 +74,7 @@ class NegativeLintRuleTests(unittest.TestCase):
                         "import hashlib\n"
                         "JAVA = 'MessageDigest.getInstance(\"SHA-256\")'\n"
                     ),
-                    "src/modport/author_contracts.py": (
+                    "src/modport/contracts.py": (
                         "def check(record, expected_fingerprint):\n"
                         "    if record['source_fingerprint'] != expected_fingerprint:\n"
                         "        raise ValueError('mismatch')\n"
@@ -91,7 +91,7 @@ class NegativeLintRuleTests(unittest.TestCase):
             violations = linter.check_no_unsolicited_hash_verification(root, check_runtime=False)
             by_file = {v.path for v in violations}
             self.assertIn("src/modport/client_harness.py", by_file)
-            self.assertIn("src/modport/author_contracts.py", by_file)
+            self.assertIn("src/modport/contracts.py", by_file)
             self.assertIn("src/modport/prompts.py", by_file)
             self.assertIn("src/modport/neoforge_probe.py", by_file)
 
@@ -184,9 +184,9 @@ class NegativeLintRuleTests(unittest.TestCase):
                     ),
                     "src/modport/good_owned.py": (
                         "import sqlite3\n"
-                        "def save_audit(root):\n"
-                        "    conn = sqlite3.connect(root / 'audit.sqlite3')\n"
-                        "    conn.execute('INSERT INTO events VALUES (1)')\n"
+                        "def save_desktop(root):\n"
+                        "    conn = sqlite3.connect(root / 'desktop.sqlite3')\n"
+                        "    conn.execute('INSERT INTO instances VALUES (1)')\n"
                     ),
                 },
             )
@@ -360,13 +360,6 @@ class ExecutableBehavioralInvariantTests(unittest.TestCase):
         self.assertEqual(1, workflow_version.NEWEST_WORKFLOW_VERSION)
         self.assertEqual(1, workflow.WORKFLOW_VERSION)
 
-    def test_author_contracts_omits_source_fingerprint_from_runtime_required_fields(self) -> None:
-        from modport.author_contracts import characterization_evidence_schema
-
-        schema = characterization_evidence_schema(workflow_version=1)
-        self.assertNotIn("source_fingerprint", schema["runtime_required_record_fields"])
-        self.assertNotIn("source_fingerprint", schema["record_schemas"]["runtime"]["required"])
-
     def test_value_models_are_immutable(self) -> None:
         from modport.models import (
             Budget,
@@ -409,7 +402,6 @@ class ExecutableBehavioralInvariantTests(unittest.TestCase):
             manifest.neoforge_version = "0.0.0"  # type: ignore[misc]
 
     def test_source_reading_behavior_policy_and_no_source_harness_stages(self) -> None:
-        from modport.behavior_requirements import BehaviorFreezeHandler, source_reading_policy
         from modport.models import MigrationRequest
         from modport.workflow import ARTIFACT_VERIFICATION_STAGES, MAIN_STAGES, compile_migration_workflow
 
@@ -443,7 +435,6 @@ class ExecutableBehavioralInvariantTests(unittest.TestCase):
             self.assertIs(False, policy["source_runtime_tests"])
             self.assertEqual({"mode": "disabled", "automatic_rework": False}, compiled["gate_policy"])
             self.assertEqual("explicit_toolcall", compiled["planning_policy"]["rework_trigger"])
-            self.assertTrue(source_reading_policy(compiled))
             stage_ids = {row["stage_id"] for row in compiled["stages"]}
             self.assertTrue(
                 {"manifest_alignment", "neoforge_server_probe", "neoforge_client_probe"}
@@ -454,7 +445,6 @@ class ExecutableBehavioralInvariantTests(unittest.TestCase):
             self.assertTrue(forbidden_source_harness_stages.isdisjoint(stage_ids))
             self.assertTrue({"behavior_extract", "behavior_review", "behavior_freeze", "gap_review", "test_design"}.isdisjoint(stage_ids))
 
-        # ModPort 2.0.0 rejects non-v1 workflow versions explicitly
         base_req = MigrationRequest(
             mod_id="fixture",
             source_repository="https://example.invalid/fixture.git",
@@ -464,197 +454,6 @@ class ExecutableBehavioralInvariantTests(unittest.TestCase):
         for bad_version in (0, 2, 99):
             with self.assertRaises(ValueError):
                 compile_migration_workflow(base_req, version=bad_version)
-
-        # Execute BehaviorFreezeHandler against an isolated temp Run directory
-        with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp)
-            _write_files(
-                run_dir,
-                {
-                    "artifacts/source.json": json.dumps({"source_commit": "abc1234"}),
-                    "baseline/.modport/behavior-requirements.json": json.dumps(
-                        {
-                            "schema_version": 1,
-                            "behaviors": [
-                                {
-                                    "behavior_id": "block.place",
-                                    "description": "Placing block stores owner",
-                                    "source_anchors": [
-                                        {"path": "src/main/java/ModBlock.java", "symbol": "onPlace", "line": 42}
-                                    ],
-                                    "assertions": [
-                                        {"assertion_id": "block.place.owner", "expected": "Owner UUID is stored"}
-                                    ],
-                                }
-                            ],
-                        }
-                    ),
-                },
-            )
-            command = SimpleNamespace(
-                run_id="run-behavior-1",
-                task_id="task-freeze-1",
-                run_dir=str(run_dir),
-                command_id="cmd-freeze-1",
-                stage_id="behavior_freeze",
-                artifact_refs={},
-                payload={},
-            )
-            result = BehaviorFreezeHandler()(command)
-            self.assertEqual("completed", result.status)
-            self.assertEqual("user_confirmed_functional", result.outputs["source_assumption"])
-            self.assertEqual("source_reading", result.outputs["verification_basis"])
-            self.assertEqual("unverified", result.outputs["acceptance_status"])
-            archived = json.loads(
-                (run_dir / result.outputs["artifact_refs"]["behavior_requirements"]["path"]).read_text(
-                    encoding="utf-8"
-                )
-            )
-            self.assertEqual("user_confirmed_functional", archived["source_assumption"])
-            self.assertEqual("source_reading", archived["verification_basis"])
-            self.assertEqual("unverified", archived["acceptance_status"])
-
-    def test_artifact_verification_policy_rejects_skipped_missing_unimplemented_and_failed_cases(self) -> None:
-        from modport.artifact_verification_policy import (
-            archive_required_behavior_failure,
-            assess_required_cases,
-            assess_target_selection,
-        )
-
-        contract = {
-            "test_evidence": {
-                "case.alpha": {"evidence_kind": "runtime"},
-                "case.beta": {"evidence_kind": "runtime"},
-            },
-            "behaviors": [
-                {
-                    "id": "b1",
-                    "assertion_contracts": [
-                        {"assertion_id": "a.alpha", "test_ids": ["case.alpha"]},
-                        {"assertion_id": "a.beta", "test_ids": ["case.beta"]},
-                    ],
-                }
-            ],
-        }
-        passing_outputs = {
-            "process_executed": True,
-            "case_results": {
-                "case.alpha": {"status": "passed", "test_outcome": "passed"},
-                "case.beta": {"status": "passed", "test_outcome": "passed"},
-            },
-            "assertion_results": {
-                "a.alpha": {"status": "passed"},
-                "a.beta": {"status": "passed"},
-            },
-            "evidence_records": {
-                "case.alpha": {"evidence_kind": "runtime", "path": ".modport/evidence/alpha.json"},
-                "case.beta": {"evidence_kind": "runtime", "path": ".modport/evidence/beta.json"},
-            },
-        }
-        passed = assess_required_cases(contract, passing_outputs)
-        self.assertEqual("passed", passed["status"])
-        self.assertEqual([], passed["gaps"])
-
-        failure_variants = {
-            "skipped_case": {
-                **passing_outputs,
-                "case_results": {
-                    "case.alpha": {"status": "passed", "test_outcome": "passed"},
-                    "case.beta": {"status": "skipped", "test_outcome": "skipped"},
-                },
-            },
-            "unimplemented_case": {
-                **passing_outputs,
-                "case_results": {
-                    "case.alpha": {"status": "passed", "test_outcome": "passed"},
-                    "case.beta": {"status": "unimplemented", "test_outcome": "unimplemented"},
-                },
-            },
-            "missing_case": {
-                **passing_outputs,
-                "case_results": {
-                    "case.alpha": {"status": "passed", "test_outcome": "passed"},
-                },
-            },
-            "failed_case": {
-                **passing_outputs,
-                "case_results": {
-                    "case.alpha": {"status": "passed", "test_outcome": "passed"},
-                    "case.beta": {"status": "failed", "test_outcome": "failed"},
-                },
-            },
-            "missing_runtime_witness": {
-                **passing_outputs,
-                "evidence_records": {
-                    "case.alpha": {"evidence_kind": "runtime", "path": ".modport/evidence/alpha.json"},
-                },
-            },
-            "process_not_executed": {
-                **passing_outputs,
-                "process_executed": False,
-            },
-            "failed_assertion": {
-                **passing_outputs,
-                "assertion_results": {
-                    "a.alpha": {"status": "passed"},
-                    "a.beta": {"status": "failed"},
-                },
-            },
-        }
-        for label, bad_outputs in failure_variants.items():
-            with self.subTest(variant=label):
-                assessment = assess_required_cases(contract, bad_outputs)
-                self.assertEqual("failed", assessment["status"])
-                self.assertTrue(assessment["gaps"])
-
-        # Verify assess_target_selection + archive_required_behavior_failure keep acceptance unverified
-        with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp)
-            _write_files(
-                run_dir,
-                {
-                    "artifacts/locked-contract.json": json.dumps({"contract": contract}),
-                },
-            )
-            effective = {
-                "target_contract_freeze": {
-                    "outputs": {
-                        "artifact_refs": {
-                            "functional_contract_lock": {"path": "artifacts/locked-contract.json"}
-                        }
-                    }
-                },
-                "artifact_test_execute": {
-                    "status": "completed",
-                    "outputs": failure_variants["skipped_case"],
-                },
-            }
-            target_assessment = assess_target_selection(run_dir, effective, workflow_version=1)
-            self.assertEqual("failed", target_assessment["status"])
-
-            header = {
-                "run_id": "run-artifact-1",
-                "run_dir": str(run_dir),
-                "definition": {"workflow_version": 1, "workflow_mode": "artifact_verification"},
-                "initial_refs": {},
-            }
-            app: dict = {"effective": effective}
-            archive_required_behavior_failure(header, app, "required target case skipped")
-            self.assertEqual("unverified", app["acceptance_status"])
-            self.assertEqual("failed", app["required_behavior_status"])
-            report = json.loads(
-                (run_dir / app["artifact_verification_report"]["path"]).read_text(encoding="utf-8")
-            )
-            self.assertEqual("unverified", report["acceptance_status"])
-            self.assertEqual("failed", report["required_behavior_status"])
-            self.assertEqual(
-                {
-                    "verification_basis": "source_reading",
-                    "source_assumption": "user_confirmed_functional",
-                    "runtime_tested": False,
-                },
-                report["source_verification"],
-            )
 
     def test_release_packaging_excludes_internal_dirs_and_includes_license_notices(self) -> None:
         for required_notice in ("LICENSE", "NOTICE", "ATTRIBUTION.md", "THIRD_PARTY_NOTICES.md"):

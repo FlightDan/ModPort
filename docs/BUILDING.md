@@ -24,7 +24,7 @@ ModPort 依赖 `dispatcher-sdk==0.9.0.dev1`（及其运行时依赖，如 `dbos>
 git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
 .venv/bin/python -m pip wheel --no-deps ./dispatcher-sdk -w .
 .venv/bin/python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-.venv/bin/python -m pip install --no-deps /path/to/modport-VERSION-py3-none-any.whl
+.venv/bin/python -m pip install /path/to/modport-VERSION-py3-none-any.whl
 .venv/bin/python -m pip check
 .venv/bin/modport --help
 ```
@@ -44,7 +44,7 @@ wheel 不包含 SDK 或桌面运行时；不要假定 SDK 可从 PyPI 获取。
 | `python-windows.zip` | [Python 3.13.12 embeddable x64](https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip) |
 | `python-linux.tar.gz` | [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases)，Python 3.13 x64，解压内容包含 `python/` |
 
-组装脚本为目标 CPython 3.13 x64 解析并打包 SDK 运行时依赖（含 `dbos`、`SQLAlchemy` 等平台标记与二进制 wheel）。跨平台或跨 Python 版本组装需要构建工具 uv。离线时传入 `--wheelhouse PATH`，目录须包含该目标的全部传递依赖 wheel。同平台构建会使用隔离模式的干净 Python 解释器（`python -I`）对 `modport.desktop_service`、`modport.desktop_driver` 与 `modport.watchdog_process` 三个桌面后端入口执行启动校验。
+组装脚本为目标 CPython 3.13 x64 解析并打包 SDK 运行时依赖（含 `dbos`、`SQLAlchemy` 等平台标记与二进制 wheel）。跨平台或跨 Python 版本组装需要构建工具 uv。离线时传入 `--wheelhouse PATH`，目录须包含该目标的全部传递依赖 wheel。同平台构建会使用隔离模式的干净 Python 解释器（`python -I`）对 `modport.desktop_service` 与 `modport.desktop_driver` 两个桌面后端入口执行启动校验。
 
 保留运行时归档中的 LICENSE 和第三方声明。组装时指定 SDK 0.9.0.dev1 源码和从该源码构建的 wheel（`opencode` 归档现已可选，默认使用嵌入式 `BashHarnessAdapter`）。
 

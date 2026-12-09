@@ -61,7 +61,7 @@ python -m pip install --upgrade pip "setuptools>=77" wheel
 git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
 python -m pip wheel --no-deps ./dispatcher-sdk -w .
 python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-python -m pip install --no-deps -e .
+python -m pip install -e .
 python -m pip check
 
 modport --lang zh-CN --help
@@ -83,7 +83,7 @@ py -3 -m venv .venv
 git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
 .\.venv\Scripts\python.exe -m pip wheel --no-deps ./dispatcher-sdk -w .
 .\.venv\Scripts\python.exe -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-.\.venv\Scripts\python.exe -m pip install --no-deps -e .
+.\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe -m pip check
 
 .\.venv\Scripts\modport.exe --lang zh-CN --help
@@ -198,9 +198,9 @@ CLI 默认把数据存放在当前用户的应用数据目录：
 | Windows | `%LOCALAPPDATA%\ModPort`，未设置时使用 `%USERPROFILE%\AppData\Local\ModPort` |
 | macOS | `~/Library/Application Support/ModPort`（平台测试待完成） |
 
-`MODPORT_DATA_ROOT` 可以覆盖应用数据目录；`MODPORT_OUTPUT_ROOT`、`MODPORT_SKILL_STORE` 和 `MODPORT_ARCHIVE_ROOT` 分别覆盖运行、迁移 skill 和归档目录。桌面版使用 Electron 用户数据目录，可用 `MODPORT_DESKTOP_DATA_ROOT` 覆盖。
+`MODPORT_DATA_ROOT` 可以覆盖应用数据目录；`MODPORT_OUTPUT_ROOT` 和 `MODPORT_SKILL_STORE` 分别覆盖运行与迁移 skill 目录。桌面版使用 Electron 用户数据目录，可用 `MODPORT_DESKTOP_DATA_ROOT` 覆盖。
 
-运行数据可能包含源码、日志与迁移结果，请保存在私有目录。需要归档后释放空间时，归档目录须配置在独立文件系统；默认位置不保证满足该条件。
+运行数据可能包含源码、日志与迁移结果，请保存在私有目录。
 
 只读页面绑定本机地址的示例：
 

@@ -19,6 +19,8 @@ import threading
 import time
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
+import psutil
+
 
 @dataclass(frozen=True)
 class ProcessCapture:
@@ -45,13 +47,66 @@ def process_birth(pid: int) -> str | None:
     if os.name == "nt":
         from .windows_process import process_birth as windows_birth
         return windows_birth(pid)
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        if fields[0] == "Z":
+    boot_path = Path("/proc/sys/kernel/random/boot_id")
+    stat_path = Path(f"/proc/{pid}/stat")
+    if boot_path.exists():
+        try:
+            fields = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            if fields[0] in {"Z", "X"}:
+                return None
+            boot = boot_path.read_text(encoding="ascii").strip()
+            return f"{boot}:{fields[19]}"
+        except (OSError, IndexError):
             return None
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        return f"{boot}:{fields[19]}"
-    except (OSError, IndexError):
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        return f"psutil:{int(proc.create_time() * 1_000_000)}"
+    except (psutil.Error, OSError):
+        return None
+
+
+def process_alive(pid: int | None, birth: str | None) -> bool:
+    return bool(pid is not None and birth and process_birth(pid) == birth)
+
+
+def pid_namespace() -> str | None:
+    if os.name == "nt":
+        return "windows-native"
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return "posix-host" if sys.platform == "darwin" else None
+
+
+def driver_namespace_match(snapshot: Mapping[str, Any] | None) -> bool | None:
+    if not isinstance(snapshot, Mapping) or "pid_namespace" not in snapshot:
+        return None
+    recorded = snapshot.get("pid_namespace")
+    current = pid_namespace()
+    if not isinstance(recorded, str) or not recorded or current is None:
+        return False
+    return recorded == current
+
+
+def process_identity_state(pid: int | None, birth: str | None) -> bool | None:
+    if type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth:
+        return None
+    if os.name == "nt":
+        from .windows_process import process_identity_state as native_identity
+        return native_identity(pid, birth)
+    current = process_birth(pid)
+    if current is not None:
+        return current == birth
+    try:
+        if not psutil.pid_exists(pid):
+            return False
+        proc = psutil.Process(pid)
+        return False if proc.status() == psutil.STATUS_ZOMBIE else None
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.AccessDenied, psutil.Error, OSError):
         return None
 
 
@@ -215,36 +270,20 @@ def capture_process(argv: Sequence[str], *, cwd: Path | str,
 
 
 def windows_memory_snapshot() -> tuple[int | None, int | None, str]:
-    """Observe physical memory constrained by the caller's Windows Job.
-
-Unknown Job inspection returns unavailable metrics; it never admits heavy
-work by treating a missing constraint as unlimited. Values exclude swap.
-"""
-    from .windows_process import kernel32, check, DWORD, SIZE_T, EXTENDED_LIMITS, BOOL
+    """Observe physical memory constrained by the caller's Windows Job."""
+    from .windows_process import BOOL, EXTENDED_LIMITS, check, kernel32
     import ctypes
+
+    vm = psutil.virtual_memory()
+    available, ceiling = int(vm.available), int(vm.total)
     api = kernel32()
-
-    class MEMORYSTATUS(ctypes.Structure):
-        _fields_ = [("length", DWORD), ("load", DWORD)]
-        _fields_ += [(name, ctypes.c_uint64) for name in (
-            "total_physical", "available_physical", "total_page", "available_page",
-            "total_virtual", "available_virtual", "extended_virtual")]
-
-    api.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
-    api.GlobalMemoryStatusEx.restype = BOOL
-    status = MEMORYSTATUS()
-    status.length = ctypes.sizeof(status)
-    check(api.GlobalMemoryStatusEx(ctypes.byref(status)), "GlobalMemoryStatusEx")
     in_job = BOOL()
     check(api.IsProcessInJob(api.GetCurrentProcess(), None, ctypes.byref(in_job)), "IsProcessInJob")
-    available, ceiling = int(status.available_physical), int(status.total_physical)
     if in_job.value:
         limits = EXTENDED_LIMITS()
         if not api.QueryInformationJobObject(None, 9, ctypes.byref(limits), ctypes.sizeof(limits), None):
             return None, None, "windows_job_metrics_unavailable"
         if limits.basic.flags & (0x100 | 0x200):
-            # Nested/outer Job usage cannot be reconstructed from peak counters.
-            # Admission must not subtract a peak as though it were current usage.
             return None, None, "windows_job_memory_usage_unavailable"
     return available, ceiling, "windows_physical_memory"
 

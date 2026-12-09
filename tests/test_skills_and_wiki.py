@@ -613,5 +613,56 @@ class SkillRuntimeBoundaryTests(unittest.TestCase):
             self.assertEqual({"kind": "platform", "skill_id": "neoforge-21.1", "rule_count": 1}, out)
             self.assertTrue((ws / ".modport/out/platform-skill.zip").is_file())
 
+
+class WikiKnowledgeHttpTransportTests(unittest.TestCase):
+    def test_read_remote_and_fetch_library_use_httpx_status_errors(self):
+        import tempfile
+        import httpx
+        from modport import wiki_knowledge
+
+        with patch.object(
+            wiki_knowledge,
+            "_request_remote",
+            return_value={
+                "status": 403,
+                "headers": {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"},
+            },
+        ):
+            with self.assertRaises(httpx.HTTPStatusError) as caught:
+                wiki_knowledge.read_remote("https://api.github.com/repos/example/wiki/releases/latest")
+            self.assertEqual(caught.exception.response.status_code, 403)
+            self.assertIn("rate limit exhausted", str(caught.exception))
+
+        calls = []
+        commit_sha = "a" * 40
+
+        def fake_reader(url, *, timeout=5, limit=wiki_knowledge.MAX_DOCUMENT):
+            calls.append(url)
+            if url.endswith("/releases/latest"):
+                req = httpx.Request("GET", url)
+                raise httpx.HTTPStatusError("404", request=req, response=httpx.Response(404, request=req))
+            if "/commits/main" in url:
+                req = httpx.Request("GET", url)
+                raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429, request=req))
+            if url.endswith("/index.json"):
+                return json.dumps({"schema_version": 1, "entries": []})
+            raise AssertionError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as raw:
+            state = wiki_knowledge._fetch_library(
+                Path(raw),
+                reader=fake_reader,
+                resolver=lambda *, revision=None, timeout=10: {
+                    "requested_revision": revision,
+                    "revision": commit_sha,
+                    "metadata_transport": "git_refs",
+                },
+            )
+            self.assertEqual(state["requested_revision"], "main")
+            self.assertEqual(state["revision"], commit_sha)
+            self.assertEqual(state["metadata_transport"], "git_refs")
+            self.assertEqual(state["status"], "empty")
+
+
 if __name__ == '__main__':
     unittest.main()

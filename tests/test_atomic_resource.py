@@ -11,12 +11,33 @@ import unittest
 from modport.atomic_resource import (
     atomic_publish_dir,
     atomic_publish_file,
+    ensure_host_dir,
+    freeze_readonly_tree,
     hold_flock,
+    read_bounded_json,
+    safe_host_path,
+    snapshot_tree_stat,
     sweep_stale_stagings,
 )
 
 
 class AtomicResourcePrimitiveTests(unittest.TestCase):
+    def test_safe_host_helpers_bounded_json_and_exclusive_file_publish(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = ensure_host_dir(Path(tmp) / "host-dir")
+            self.assertEqual(root, safe_host_path(root))
+            with self.assertRaisesRegex(ValueError, "parent traversal"):
+                safe_host_path("a/../b")
+            dest = root / "created-once.json"
+            atomic_publish_file(dest, '{"v": 1}\n', overwrite=False)
+            self.assertEqual({"v": 1}, read_bounded_json(dest))
+            with self.assertRaises(FileExistsError):
+                atomic_publish_file(dest, '{"v": 2}\n', overwrite=False)
+            stats_before = snapshot_tree_stat(root)
+            self.assertIn("created-once.json", stats_before)
+            freeze_readonly_tree(root)
+            self.assertEqual(0o555, root.stat().st_mode & 0o777)
+            os.chmod(root, 0o700)
     def test_atomic_publish_file_validation_and_clean_rollback(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

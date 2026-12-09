@@ -9,37 +9,54 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import subprocess
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError, field_validator, model_validator
 
 _ACTIVE_ROOT: ContextVar[Path | None] = ContextVar("modport_workspace_root", default=None)
 WORKSPACE_MODES = frozenset({"git_worktree", "copy", "direct"})
 
 
+class _WorkspaceSpecModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    mode: Literal["git_worktree", "copy", "direct"]
+    path: StrictStr
+    original_path: StrictStr
+    branch: StrictStr | None = None
+    git_directory: StrictStr | None = None
+
+    @field_validator("path", "original_path")
+    @classmethod
+    def _check_abs_path(cls, v: str) -> str:
+        if not v or len(v) > 4096 or any(ord(ch) < 32 for ch in v) or not Path(v).is_absolute() or ".." in Path(v).parts:
+            raise ValueError("local workspace requires absolute project paths")
+        return v
+
+    @model_validator(mode="after")
+    def _check_mode_rules(self) -> "_WorkspaceSpecModel":
+        if self.mode == "git_worktree":
+            if not self.branch or not self.branch.strip():
+                raise ValueError("Git worktree requires a new branch name")
+            if not self.git_directory or not Path(self.git_directory).is_absolute() or ".." in Path(self.git_directory).parts:
+                raise ValueError("Git worktree requires its host-registered Git directory")
+        elif self.branch is not None:
+            raise ValueError("only Git worktree mode accepts a branch")
+        if self.mode == "direct" and self.path != self.original_path:
+            raise ValueError("direct development must use the selected folder")
+        return self
+
+
 def validate_workspace_spec(value: Any) -> None:
     """Validate local_workspace structure; filesystem safety is rechecked on use."""
-    if not isinstance(value, Mapping) or set(value) - {"mode", "path", "original_path", "branch", "git_directory"}:
+    if not isinstance(value, Mapping):
         raise ValueError("invalid local workspace settings")
-    if value.get("mode") not in WORKSPACE_MODES:
+    if "mode" in value and value.get("mode") not in WORKSPACE_MODES:
         raise ValueError("unsupported local workspace mode")
-    for name in ("path", "original_path"):
-        path = value.get(name)
-        if (
-            not isinstance(path, str) or not path or len(path) > 4096
-            or any(ord(ch) < 32 for ch in path)
-            or not Path(path).is_absolute() or ".." in Path(path).parts
-        ):
-            raise ValueError("local workspace requires absolute project paths")
-    branch = value.get("branch")
-    if value["mode"] == "git_worktree":
-        if not isinstance(branch, str) or not branch.strip():
-            raise ValueError("Git worktree requires a new branch name")
-        directory = value.get("git_directory")
-        if not isinstance(directory, str) or not Path(directory).is_absolute() or ".." in Path(directory).parts:
-            raise ValueError("Git worktree requires its host-registered Git directory")
-    elif branch is not None:
-        raise ValueError("only Git worktree mode accepts a branch")
-    if value["mode"] == "direct" and value["path"] != value["original_path"]:
-        raise ValueError("direct development must use the selected folder")
+    try:
+        _WorkspaceSpecModel.model_validate(dict(value))
+    except ValidationError as exc:
+        raise ValueError(exc.errors()[0].get("msg", "invalid local workspace settings")) from exc
 
 
 def workspace_spec(root: str | Path) -> dict[str, Any] | None:

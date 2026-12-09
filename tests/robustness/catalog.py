@@ -32,7 +32,7 @@ GROUPS = (
         'test_workflow_compilation.CompilePackageCompletionTests',
         'test_probes_and_manifest_alignment.SourceCompileProbeTests.test_current_compile_probe_consumes_locked_shared_java')),
     Group('launch', 'host_supervision', (
-        'test_runner_and_watchdog.PartialLaunchTests',
+        'test_runner_and_watchdog.WatchdogServiceTests',
         'test_runner_and_watchdog.DriverBootstrapTests')),
     Group('incident', 'recorded_failure_sequence', (
         'test_agent_control.MountedAgentControlTests',
@@ -40,7 +40,7 @@ GROUPS = (
         'test_upstream_api_faults.UpstreamAPIFaultInjectionTests',
         'test_workflow_compilation.ExecutionBudgetTests',
         'test_development_and_cleanup.FinalGateBreakerTests',
-        'test_runner_and_watchdog.MissingWorkerCleanupTests',
+        'test_desktop_and_platform.HostDriverStopTests',
         'test_audit_and_telemetry.ProcessRuntimeTests',
         'test_runner_and_watchdog.ManagedContinuationTests')),
 )

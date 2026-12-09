@@ -1,7 +1,6 @@
 """Authenticated loopback API for the native ModPort renderer."""
 from __future__ import annotations
 
-import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hmac
@@ -18,10 +17,13 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
+
+import click
+import httpx
+
+from .http_transport import fetch_bounded_bytes
 
 from .desktop_i18n import (t, stage_label, language_scope, request_language,
                            owned_display, validation_message, localize_run_display,
@@ -65,24 +67,26 @@ def revision_name(value):
     return value
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise ValueError(t('Repository metadata redirects are not followed'))
-
-
 def _read_remote(url, *, timeout=8, limit=512 * 1024):
-    opener = build_opener(_NoRedirect())
-    request = Request(url, headers={'User-Agent': 'ModPort-Desktop', 'Accept': 'text/plain'})
     try:
-        with opener.open(request, timeout=timeout) as response:
-            content = response.read(limit + 1)
-            if len(content) > limit:
-                raise ValueError(t('Repository metadata file exceeds the read limit'))
-            return content.decode('utf-8', errors='replace')
-    except HTTPError as error:
-        if error.code == 404:
-            return ''
-        raise
+        raw, status, _, _ = fetch_bounded_bytes(
+            url,
+            max_bytes=limit,
+            headers={'User-Agent': 'ModPort-Desktop', 'Accept': 'text/plain'},
+            timeout=timeout,
+            max_redirects=0,
+            raise_for_status=False,
+            overflow_message=t('Repository metadata file exceeds the read limit'),
+        )
+    except httpx.TooManyRedirects as exc:
+        raise ValueError(t('Repository metadata redirects are not followed')) from exc
+    if status == 404:
+        return ''
+    if 300 <= status < 400:
+        raise ValueError(t('Repository metadata redirects are not followed'))
+    if status >= 400:
+        raise httpx.HTTPStatusError(f'HTTP {status}', request=httpx.Request('GET', url), response=httpx.Response(status))
+    return raw.decode('utf-8', errors='replace')
 
 
 def detect_versions(documents):
@@ -563,14 +567,17 @@ class DesktopHandler(BaseHTTPRequestHandler):
         self.handle_api()
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description='Authenticated ModPort desktop application service')
-    parser.add_argument('--data-root', required=True)
-    parser.add_argument('--token-stdin', action='store_true', required=True)
-    args = parser.parse_args(argv)
-    root = Path(args.data_root)
+@click.command(
+    context_settings={'help_option_names': ['-h', '--help']},
+    help='Authenticated ModPort desktop application service',
+)
+@click.option('--data-root', required=True)
+@click.option('--token-stdin', is_flag=True, required=True)
+def _cli(data_root: str, token_stdin: bool) -> int:
+    del token_stdin
+    root = Path(data_root)
     if not root.is_absolute():
-        parser.error('--data-root must be absolute')
+        raise click.UsageError('--data-root must be absolute')
     token = sys.stdin.readline(129).strip()
     application = DesktopApplication(root)
     with DesktopServer(('127.0.0.1', 0), application, token) as server:
@@ -587,6 +594,18 @@ def main(argv=None):
         except KeyboardInterrupt:
             pass
     return 0
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        result = _cli.main(args=args, prog_name='modport-desktop-service', standalone_mode=False)
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code)
+    except click.ClickException as exc:
+        exc.show()
+        return int(exc.exit_code)
+    return 0 if result is None else int(result)
 
 
 if __name__ == '__main__':

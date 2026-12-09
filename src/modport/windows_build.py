@@ -72,9 +72,6 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
     if not re.fullmatch(r'[a-z][a-z0-9-]*', cache_name):
         raise ValueError('invalid isolated Gradle cache name')
     root, worktree = Path(root).absolute(), Path(worktree).absolute()
-    if gradle_ro_cache is None:
-        from .phase_dependency_cache import phase_dependency_seed_for_workspace
-        gradle_ro_cache = phase_dependency_seed_for_workspace(root, worktree)
     assert_no_reparse(worktree)
     if not _workspace_staged:
         from .local_workspace_sandbox import external_workspace, windows_stage_command
@@ -110,13 +107,6 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
                 'org.gradle.wrapper.GradleWrapperMain', *values[2:]]
         return list(values)
     argv = native_workload(list(args))
-    from .phase_toolchain_cache import phase_jdk_seed_support
-    java_seed = phase_jdk_seed_support(root,
-        sandbox_base=str(root / 'toolchains' / 'shared-java'))
-    if java_seed is not None and tuple(args[:2]) == ('bash', '/workspace/gradlew'):
-        from .target_session import add_shared_jdk_arguments
-        argv = native_workload([*args[:2],
-            *add_shared_jdk_arguments(args[2:], java_seed['installation_paths'])])
     python_home = None
     if argv[0] in ('python3', 'python'):
         python_home = _materialize_runtime(root, Path(sys.base_prefix).absolute(), 'python')
@@ -163,12 +153,8 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
                 mounts.append(SandboxMount(source, alias, readonly))
         if shared.minecraft_artifacts_root is not None:
             extra_environment['MODPORT_MINECRAFT_ARTIFACTS'] = str(shared.minecraft_artifacts_root)
-    if java_seed is not None:
-        mounts.append(SandboxMount(java_seed['seed_root'], '/modport-shared-jdks', True))
     from .shared_gradle import shared_jdk_installations
     installation_paths = shared_jdk_installations(shared, sandbox_home=str(cache))
-    if java_seed is not None:
-        installation_paths.extend(java_seed['installation_paths'])
     if installation_paths:
         extra_environment['MODPORT_GRADLE_JDK_PATHS'] = ','.join(installation_paths)
     if _project_git is not None:

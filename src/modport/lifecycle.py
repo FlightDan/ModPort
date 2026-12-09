@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import ExitStack
 import json
+import math
 from pathlib import Path
+import stat
 import time
 from typing import Any
 from uuid import uuid4
@@ -22,6 +24,103 @@ RESEARCH_INTERRUPTIBLE_ROLES = frozenset({
 UNSUPPORTED_BUDGET_EXTENSION_KEYS = frozenset({
     "max_seconds", "max_agent_assignments", "max_rework_rounds", "max_tokens", "execution_max_attempts",
 })
+TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
+DRIVER_HEARTBEAT_TIMEOUT_SECONDS = 30
+
+
+def driver_snapshot_from_observation(obs: Mapping[str, Any] | None, *, now: float | None = None) -> dict[str, Any] | None:
+    """Convert `read_driver_observation_readonly` facts into a normalized driver snapshot dict."""
+    if not isinstance(obs, Mapping):
+        return None
+    if "pid" in obs and "birth" in obs:
+        return dict(obs)
+    eff_now = time.time() if now is None else float(now)
+    lease_held = bool(obs.get("lease_held"))
+    hist = obs.get("driver_history")
+    if isinstance(hist, Mapping):
+        pid = hist.get("pid")
+        birth = hist.get("birth")
+        if not isinstance(birth, str) or not birth:
+            boot, ticks = hist.get("boot_id"), hist.get("start_ticks")
+            birth = f"{boot}:{ticks}" if boot and ticks is not None else str(ticks or "")
+        snap: dict[str, Any] = {
+            "run_id": obs.get("run_id"),
+            "pid": pid,
+            "birth": birth,
+            "status": hist.get("status") or ("running" if (lease_held or not hist.get("released_at")) else "stopped"),
+            "timestamp": hist.get("timestamp") if "timestamp" in hist else (eff_now if lease_held else (hist.get("released_at") or hist.get("acquired_at"))),
+            "driver_epoch": hist.get("driver_epoch", obs.get("driver_epoch", 0)),
+        }
+        if "pid_namespace" in hist and hist.get("pid_namespace") is not None:
+            snap["pid_namespace"] = hist["pid_namespace"]
+        return snap
+    if lease_held:
+        return {
+            "run_id": obs.get("run_id"),
+            "pid": 0,
+            "birth": "lease-held",
+            "status": "running",
+            "timestamp": eff_now,
+            "driver_epoch": obs.get("driver_epoch", 0),
+        }
+    return None
+
+
+def read_run_availability(
+    root: Path, run_id: str, *, sample_limit: int | None = 100, effect_scan_limit: int = 1000
+) -> Any:
+    from .native_projection import inspect_work_availability_readonly
+
+    db_file = Path(root) / ".modport/sdk/state.sqlite3"
+    info = db_file.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(".modport/sdk/state.sqlite3 is not an existing regular database")
+    return inspect_work_availability_readonly(root, run_id, sample_limit=sample_limit, effect_scan_limit=effect_scan_limit)
+
+
+def _runner_health(
+    *,
+    driver_alive: bool,
+    run_state: str,
+    now: float,
+    snapshot: Mapping[str, Any] | None = None,
+    worker_activity: bool | None = None,
+    namespace_match: bool | None = None,
+) -> dict[str, Any]:
+    heartbeat_age = None
+    reported_status = None
+    if isinstance(snapshot, Mapping):
+        reported_status = snapshot.get("status")
+        timestamp = snapshot.get("timestamp")
+        if not isinstance(timestamp, bool) and isinstance(timestamp, (int, float)) and math.isfinite(timestamp):
+            heartbeat_age = max(0.0, now - float(timestamp))
+    if run_state in TERMINAL_STATES:
+        status, reason = "stopped", "sdk_run_terminal"
+    elif reported_status in {"failed", "stopped"}:
+        status, reason = "interrupted", "driver_reported_" + str(reported_status)
+    elif not driver_alive and namespace_match is False:
+        if heartbeat_age is not None and heartbeat_age > DRIVER_HEARTBEAT_TIMEOUT_SECONDS:
+            status, reason = "unresponsive", "driver_heartbeat_stale_pid_namespace_unverified"
+        else:
+            status, reason = "uncertain", "driver_pid_namespace_unverified"
+    elif not driver_alive and reported_status == "running" and heartbeat_age is not None and heartbeat_age <= DRIVER_HEARTBEAT_TIMEOUT_SECONDS:
+        status, reason = "uncertain", "recent_heartbeat_process_not_visible"
+    elif not driver_alive:
+        status, reason = "interrupted", "driver_process_not_alive"
+    elif heartbeat_age is not None and heartbeat_age > DRIVER_HEARTBEAT_TIMEOUT_SECONDS:
+        status, reason = "unresponsive", "driver_heartbeat_stale"
+    else:
+        status, reason = "healthy", "driver_process_alive"
+    return {
+        "status": status,
+        "reason": reason,
+        "driver_alive": driver_alive,
+        "reported_status": reported_status,
+        "heartbeat_age_seconds": heartbeat_age,
+        "heartbeat_timeout_seconds": DRIVER_HEARTBEAT_TIMEOUT_SECONDS,
+        "worker_activity_observed": worker_activity,
+        "pid_namespace_match": namespace_match,
+    }
 
 
 def _reject_unsupported_budget_extensions(budget_overrides: Mapping[str, Any] | None, extra: Mapping[str, Any]) -> None:
@@ -119,17 +218,32 @@ def cancel_run(
     active_engine: Any = None, wait_quiescent_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """Atomically cancel wf_runs, wf_tickets, and sdk_invocations via SDK WorkflowEngine."""
+    from .evidence import workspace_lock
     from .runner import is_driver_lease_held
 
     root = Path(run_dir).resolve()
+
+    def _apply_cancel(eng: Any) -> dict[str, Any]:
+        res = eng.cancel_run(run_id, reason=reason)
+        if str(res.get("status")) == "failed":
+            eng.store.update_run_status(
+                run_id,
+                "cancelled",
+                error={"type": "Cancelled", "message": reason},
+                allowed_from=("running", "waiting", "parked_action_required", "failed"),
+            )
+            res = eng.store.get_run(run_id)
+        return res
+
     if active_engine is not None:
-        result = active_engine.cancel_run(run_id, reason=reason)
+        result = _apply_cancel(active_engine)
     else:
-        eng = open_modport_workflow_engine(root, enable_dbos=False)
-        try:
-            result = eng.cancel_run(run_id, reason=reason)
-        finally:
-            eng.close()
+        with workspace_lock(root / ".locks" / "continuation"):
+            eng = open_modport_workflow_engine(root, enable_dbos=False)
+            try:
+                result = _apply_cancel(eng)
+            finally:
+                eng.close()
     if wait_quiescent_seconds > 0:
         deadline = time.monotonic() + float(wait_quiescent_seconds)
         while time.monotonic() < deadline and is_driver_lease_held(root):

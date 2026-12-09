@@ -250,37 +250,6 @@ def _prune_baselines(scope_root: Path, current: int) -> None:
                 lock_path.unlink(missing_ok=True)
 
 
-def resolve_runtime_view(
-    environment_root: Path, scope: str = "default", *, run_root: Path | None = None,
-    producer_execution_id: str | None = None,
-) -> Path:
-    """Directory holding a scope's observable runtime state."""
-    environment_root = Path(environment_root)
-    scope_root = environment_root / scope
-    if producer_execution_id is not None:
-        pointer = scope_root / "retained-quarantine.json"
-        if pointer.is_file():
-            try:
-                value = json.loads(pointer.read_text(encoding="utf-8"))
-                path = Path(value["path"])
-                if value.get("execution_id") == producer_execution_id and path.is_dir():
-                    return path
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-        if run_root is not None:
-            base = Path(run_root) / "artifacts" / "quarantined-runtime" / _SAFE.sub("_", producer_execution_id)
-            found = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
-            if found:
-                return found[-1]
-    try:
-        seq = _current(scope_root)
-    except (OSError, ValueError):
-        seq = -1
-    if seq >= 0 and (scope_root / "committed" / str(seq)).is_dir():
-        return scope_root / "committed" / str(seq)
-    return environment_root
-
-
 def tx_to_spec(tx: RuntimeTransaction, run_root: Path) -> dict[str, Any]:
     return {
         "run_root": str(run_root), "scope_root": str(tx.scope_root), "base_seq": tx.base_seq,

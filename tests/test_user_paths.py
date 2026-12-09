@@ -22,7 +22,7 @@ import unittest
 
 from unittest.mock import patch
 
-from modport import cli, skill_runtime, storage_lifecycle, user_paths
+from modport import cli, skill_runtime, user_paths
 
 from modport.models import MigrationRequest
 
@@ -72,10 +72,8 @@ class UserPathsTests(unittest.TestCase):
         base = self.home / "modport-data"
         self.assertEqual(user_paths.runs_root(), base / "runs")
         self.assertEqual(user_paths.skill_store(), base / "migration-skills")
-        self.assertEqual(user_paths.archives_root(), base / "archives")
         for env, resolver in (("MODPORT_OUTPUT_ROOT", user_paths.runs_root),
-                              ("MODPORT_SKILL_STORE", user_paths.skill_store),
-                              ("MODPORT_ARCHIVE_ROOT", user_paths.archives_root)):
+                              ("MODPORT_SKILL_STORE", user_paths.skill_store)):
             with self.subTest(env=env):
                 os.environ[env] = "~/individual"
                 self.assertEqual(resolver(), self.home / "individual")
@@ -103,17 +101,15 @@ class UserPathsTests(unittest.TestCase):
             self.assertEqual(args.skill_store, str(self.root / "second" / "migration-skills"))
         skill = cli.parser().parse_args(["skill-generate", "--kind", "java"])
         web = cli.parser().parse_args(["web", "--password-file", "password.txt"])
-        storage = cli.parser().parse_args(["storage-maintain", "--run-dir", str(self.root)])
         self.assertEqual(skill.output_root, str(self.root / "second" / "runs"))
         self.assertEqual(skill.skill_store, str(self.root / "second" / "migration-skills"))
         self.assertEqual(web.runs_root, str(self.root / "second" / "runs"))
-        self.assertEqual(storage.archive_root, str(self.root / "second" / "archives"))
         frozen = request.to_dict()
         self.assertEqual(skill_runtime.resolve_skill_inputs(frozen)["store"], request.skill_store)
 
     def test_cli_flags_override_environment_and_expand_home(self):
         os.environ.update(MODPORT_OUTPUT_ROOT="~/env-runs", MODPORT_SKILL_STORE="~/env-skills",
-                          MODPORT_ARCHIVE_ROOT="~/env-archives", MODPORT_DEPENDENCY_CACHE="~/env-cache")
+                          MODPORT_DEPENDENCY_CACHE="~/env-cache")
         args = cli.parser().parse_args(self.run_args())
         self.assertEqual(args.output_root, str(self.home / "env-runs"))
         self.assertEqual(args.skill_store, str(self.home / "env-skills"))
@@ -126,11 +122,6 @@ class UserPathsTests(unittest.TestCase):
             self.assertEqual(cli.main(["web", "--password-file", "password.txt",
                                        "--runs-root", "~/flag-web"]), 0)
             self.assertEqual(serve.call_args.args[0], str(self.home / "flag-web"))
-        with patch("modport.cli.MigrationOperations"), patch(
-                "modport.storage_lifecycle.retention_checkpoint", return_value={}) as checkpoint, redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["storage-maintain", "--run-dir", str(self.root),
-                                       "--archive-root", "~/flag-archives"]), 0)
-            self.assertEqual(checkpoint.call_args.kwargs["archive_root"], str(self.home / "flag-archives"))
 
     def test_skill_input_default_reaches_selection_and_frozen_store_wins(self):
         os.environ["MODPORT_SKILL_STORE"] = "~/selected-skills"
@@ -149,21 +140,6 @@ class UserPathsTests(unittest.TestCase):
         os.environ.pop("MODPORT_SKILL_STORE")
         os.environ["MODPORT_DATA_ROOT"] = str(self.root / "data")
         self.assertEqual(skill_runtime.resolve_skill_inputs(command)["store"], str(self.root / "data" / "migration-skills"))
-
-    def test_automatic_retention_uses_same_archive_policy_as_explicit_checkpoint(self):
-        plan = {"candidates": [{"status": "eligible"}]}
-        with patch("modport.storage_lifecycle.settled_segments", return_value=[]), patch(
-                "modport.storage_lifecycle.plan_retention", return_value=plan), patch(
-                "modport.storage_lifecycle.apply_retention", return_value={"status": "archived"}) as apply, patch(
-                "modport.storage_lifecycle._storage_directory"), patch("modport.storage_lifecycle.atomic_json"):
-            os.environ["MODPORT_DATA_ROOT"] = str(self.root / "data")
-            self.assertEqual(storage_lifecycle.automatic_retention(self.root), {"status": "archived"})
-            self.assertEqual(apply.call_args.args[2], self.root / "data" / "archives")
-            os.environ["MODPORT_ARCHIVE_ROOT"] = "~/env-archives"
-            storage_lifecycle.automatic_retention(self.root)
-            self.assertEqual(apply.call_args.args[2], self.home / "env-archives")
-            storage_lifecycle.retention_checkpoint(self.root, archive_root="~/explicit-archives")
-            self.assertEqual(apply.call_args.args[2], self.home / "explicit-archives")
 
     def test_public_submit_freezes_skill_path_before_preflight_without_mutating_request(self):
         from modport.operations import MigrationOperations
@@ -214,17 +190,13 @@ class UserPathsTests(unittest.TestCase):
                 from modport.platform_runtime import process_birth
                 birth = process_birth(os.getpid())
                 for item in argv:
-                    if item.endswith('-watchdog.service'):
-                        instance_id = item.removeprefix('modport-').removesuffix('-watchdog.service')
+                    if item.startswith('modport-') and item.endswith('.service'):
+                        instance_id = item.removeprefix('modport-').removesuffix('.service')
                         run_dir = application.state.run_dir(instance_id)
                         run_id = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))['run_id']
                         atomic_json(run_dir / 'desktop-watchdog-state.json',
                             {'instance': instance_id, 'execution_run_id': run_id, 'pid': os.getpid(),
                              'birth': birth, 'at': time.time(), 'state': 'running'})
-                    elif item.startswith('modport-') and item.endswith('.service'):
-                        instance_id = item.removeprefix('modport-').removesuffix('.service')
-                        run_dir = application.state.run_dir(instance_id)
-                        run_id = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))['run_id']
                         import sqlalchemy as sa
                         from modport.sdk_workflows import open_modport_workflow_engine
                         eng = open_modport_workflow_engine(run_dir, enable_dbos=False)
@@ -244,7 +216,6 @@ class UserPathsTests(unittest.TestCase):
             for configured in (None, "../relative skill store"):
                 with self.subTest(configured=configured):
                     os.environ["MODPORT_DATA_ROOT"] = "ignored-service-env"
-                    os.environ["MODPORT_ARCHIVE_ROOT"] = "../relative archives"
                     os.environ["MODPORT_OUTPUT_ROOT"] = "relative runs"
                     os.environ["UNRELATED_PRIVATE_VALUE"] = "exclude-from-host-snapshot"
                     if configured is None:
@@ -256,7 +227,6 @@ class UserPathsTests(unittest.TestCase):
                     application.supervisor = PersistentSupervisor(application.state, platform_name="Linux", execute=execute)
                     expected_store = (application.state.root / "migration-skills" if configured is None
                                       else Path(os.path.abspath(configured)))
-                    expected_archives = Path(os.path.abspath("../relative archives"))
                     expected_runs = Path(os.path.abspath("relative runs"))
                     with patch.object(application, "environment", return_value={"ready": True}):
                         result = application.create_run(body)
@@ -266,16 +236,13 @@ class UserPathsTests(unittest.TestCase):
                     saved = json.loads(private.read_text(encoding="utf-8"))
                     self.assertNotIn("UNRELATED_PRIVATE_VALUE", saved)
                     self.assertEqual(saved["MODPORT_DATA_ROOT"], str(application.state.root))
-                    self.assertEqual(saved["MODPORT_ARCHIVE_ROOT"], str(expected_archives))
                     self.assertEqual(saved["MODPORT_OUTPUT_ROOT"], str(expected_runs))
                     os.chdir(application.state.root)
                     os.environ["MODPORT_DATA_ROOT"] = "changed-data"
                     os.environ["MODPORT_SKILL_STORE"] = "changed-skills"
-                    os.environ["MODPORT_ARCHIVE_ROOT"] = "changed-archives"
                     restore_host_environment(application.state, result["id"])
                     self.assertEqual(user_paths.data_root(), application.state.root)
                     self.assertEqual(user_paths.skill_store(), expected_store)
-                    self.assertEqual(user_paths.archives_root(), expected_archives)
                     self.assertEqual(user_paths.runs_root(), expected_runs)
                     self.assertEqual(skill_runtime.resolve_skill_inputs(self.skill_command(request.skill_store))["store"], str(expected_store))
                     self.assertEqual((application.state.run_dir(result["id"]) / "run.json").read_bytes(), frozen_bytes)
