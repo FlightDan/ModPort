@@ -77,12 +77,57 @@ class CliTests(unittest.TestCase):
             '--source-revision', 'a' * 40, '--source-minecraft', '1.20.1', '--target-minecraft', '26.1.2', *extra])
 
     def test_defaults_and_explicit_unlimited_caps(self):
+        import os
+        from unittest.mock import patch
+
         budget = _request(self.args()).budget
         self.assertEqual((budget.max_seconds, budget.max_agent_assignments, budget.max_rework_rounds,
-                          budget.execution_max_attempts), (43200, None, 10, 3))
-        unlimited = _request(self.args('--max-seconds', 'none', '--max-agent-assignments', 'none')).budget
+                          budget.execution_max_attempts, budget.max_tokens), (43200, None, 10, 3, None))
+        unlimited = _request(self.args('--max-seconds', 'none', '--max-agent-assignments', 'none', '--max-tokens', '5000')).budget
         self.assertIsNone(unlimited.max_seconds)
         self.assertIsNone(unlimited.max_agent_assignments)
+        self.assertEqual(unlimited.max_tokens, 5000)
+
+        for argv in (
+            ['compile', '--mod-id', 'example', '--source-repository', 'https://example.invalid/mod.git',
+             '--source-revision', 'a' * 40, '--source-minecraft', '1.20.1', '--target-minecraft', '26.1.2',
+             '--max-seconds', '300', '--max-tokens', '999', '--max-agent-assignments', '5', '--unlimited-budget'],
+            ['--unlimited-budget', 'compile', '--mod-id', 'example', '--source-repository', 'https://example.invalid/mod.git',
+             '--source-revision', 'a' * 40, '--source-minecraft', '1.20.1', '--target-minecraft', '26.1.2'],
+        ):
+            parsed = parser().parse_args(argv)
+            req = _request(parsed)
+            self.assertIsNone(req.budget.max_seconds)
+            self.assertIsNone(req.budget.max_tokens)
+            self.assertIsNone(req.budget.max_agent_assignments)
+            self.assertEqual((req.budget.max_rework_rounds, req.budget.execution_max_attempts), (10, 3))
+
+        with patch.dict(os.environ, {'MODPORT_UNLIMITED_BUDGET': '1'}, clear=False):
+            env_req = _request(self.args('--max-seconds', '120', '--max-tokens', '500'))
+            self.assertIsNone(env_req.budget.max_seconds)
+            self.assertIsNone(env_req.budget.max_tokens)
+            self.assertIsNone(env_req.budget.max_agent_assignments)
+
+    def test_retry_with_unlimited_budget_flag_sets_unbounded_overrides(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from modport.cli import main
+
+        run = SimpleNamespace(run_id='c', run_dir=Path('/child'), status='succeeded', snapshot={})
+        with patch('modport.cli.MigrationOperations') as factory, patch('builtins.print'):
+            operations = factory.return_value
+            operations.retry.return_value = run
+            result = main(['retry', '--parent-run-dir', '/parent', '--parent-run-id', 'p',
+                           '--run-dir', '/child', '--unlimited-budget'])
+            self.assertEqual(result, 0)
+            operations.retry.assert_called_once_with(
+                operations.load_retry_parent.return_value,
+                run_dir='/child',
+                run_id=None,
+                budget_overrides={'max_seconds': None, 'max_tokens': None, 'max_agent_assignments': None},
+                budget_reason='unlimited budget enabled',
+                dependency_cache=None,
+            )
 
     def test_compile_package_scope_is_frozen_from_cli(self):
         request = _request(self.args('--validation-scope', 'compile_package'))
@@ -157,10 +202,10 @@ class CliTests(unittest.TestCase):
             factory.return_value.execute.return_value = run
             self.assertEqual(0, main(['continue', '--run-dir', '/run', '--run-id', 'current',
                 '--reason', 'repair target build',
-                '--upgrade-workflow', '--start-stage', 'target_build',
+                '--upgrade-workflow', '--start-stage', 'target_integrate_build',
                 '--additional-agent-assignments', '50']))
         self.assertEqual('current', continuation.call_args.kwargs['next_run_id'])
-        self.assertEqual('target_build', continuation.call_args.kwargs['start_stage'])
+        self.assertEqual('target_integrate_build', continuation.call_args.kwargs['start_stage'])
         self.assertEqual(50, continuation.call_args.kwargs['additional_agent_assignments'])
         self.assertNotIn('additional_seconds', continuation.call_args.kwargs)
 
@@ -478,6 +523,42 @@ class WebTests(unittest.TestCase):
         self.assertNotIn(b"hidden", data)
         self.assertNotIn(b"private", data)
 
+    def test_rework_route_requires_auth_validates_and_delegates_while_cancel_stays_405(self):
+        self.assertEqual(self.request("POST", "/api/runs/one/rework", {})[0], 401)
+        self.store.submit_rework.assert_not_called()
+        self.login()
+        self.assertEqual(self.request("POST", "/api/runs/one/cancel", {})[0], 405)
+        self.assertEqual(
+            self.request("POST", "/api/runs/one/rework", {}, {"Origin": "http://evil.example"})[0],
+            403,
+        )
+        for bad in ({"unknown": 1}, {"target_ticket_ids": []}, {"resume_only": "yes"}, {"instructions": 123}):
+            self.assertEqual(self.request("POST", "/api/runs/one/rework", bad)[0], 400)
+        self.store.submit_rework.return_value = {"ok": True, "driver_launched": True, "target_displays": ["coder[a]"]}
+        status, _, data = self.request(
+            "POST",
+            "/api/runs/one/rework",
+            {"target_ticket_ids": ["coder[a]"], "instructions": "fix mixin"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(data)["ok"])
+        self.store.submit_rework.assert_called_once_with(
+            "one",
+            target_ticket_ids=["coder[a]"],
+            instructions="fix mixin",
+            resume_only=False,
+            operation_id=None,
+        )
+        self.store.submit_rework.side_effect = ValueError("cannot rework /secret/private/dir")
+        status, _, data = self.request("POST", "/api/runs/one/rework", {})
+        self.assertEqual(status, 400)
+        self.assertNotIn(b"/secret", data)
+        self.store.submit_rework.side_effect = RuntimeError("password=hidden /private/file")
+        status, _, data = self.request("POST", "/api/runs/one/rework", {})
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"hidden", data)
+        self.assertNotIn(b"private", data)
+
 class WebCLITests(unittest.TestCase):
     def test_temporary_token_tolerates_only_copy_formatting(self):
         server = object.__new__(WebServer)
@@ -645,26 +726,26 @@ class WebDataTests(unittest.TestCase):
             self.assertTrue(self.store.list_runs()[0]['groups'])
 
     def test_real_fork_join_dependencies_match_projected_ids(self):
-        graph = {'implementation': [], 'coder.a': ['implementation'],
-                 'coder.b': ['implementation'],
-                 'development_integrate': ['coder.a', 'coder.b']}
+        graph = {'plan_lock': [], 'coder.a': ['plan_lock'],
+                 'coder.b': ['plan_lock'],
+                 'target_integrate_build': ['coder.a', 'coder.b']}
         self.engine.store.register_or_invalidate_ticket(
-            run_id='example', ticket_id='root/implementation', scope_path='root',
-            role='implementation', instance_key=None, kind='stage', reworkable=False,
+            run_id='example', ticket_id='root/plan_lock', scope_path='root',
+            role='plan_lock', instance_key=None, kind='stage', reworkable=False,
             owner_loop_key=None, input_digest='d0', input_lineage=[], payload={})
         self.engine.store.register_or_invalidate_ticket(
             run_id='example', ticket_id='root/development_convergence/coder[a]',
             scope_path='root/development_convergence', role='coder', instance_key='a',
             kind='stage', reworkable=True, owner_loop_key='root/development_convergence',
-            input_digest='d1', input_lineage=[['root/implementation', 1]], payload={})
+            input_digest='d1', input_lineage=[['root/plan_lock', 1]], payload={})
         self.engine.store.register_or_invalidate_ticket(
             run_id='example', ticket_id='root/development_convergence/coder[b]',
             scope_path='root/development_convergence', role='coder', instance_key='b',
             kind='stage', reworkable=True, owner_loop_key='root/development_convergence',
-            input_digest='d2', input_lineage=[['root/implementation', 1]], payload={})
+            input_digest='d2', input_lineage=[['root/plan_lock', 1]], payload={})
         self.engine.store.register_or_invalidate_ticket(
-            run_id='example', ticket_id='root/development_convergence/development_integrate',
-            scope_path='root/development_convergence', role='development_integrate', instance_key=None,
+            run_id='example', ticket_id='root/development_convergence/target_integrate_build',
+            scope_path='root/development_convergence', role='target_integrate_build', instance_key=None,
             kind='stage', reworkable=True, owner_loop_key='root/development_convergence',
             input_digest='d3', input_lineage=[
                 ['root/development_convergence/coder[a]', 1],
@@ -1026,6 +1107,168 @@ class WebDataTests(unittest.TestCase):
         for secret in ('secret', 'user:pass', 'abc', 'ghp_123456789012345'):
             self.assertNotIn(secret, result)
         self.assertLessEqual(len(_safe('x' * 100000)), 801)
+
+    def test_parked_converge_breaker_projects_recommendation_and_submit_rework_dispatches(self):
+        from dispatcher_sdk.workflows import CircuitBreakerPolicy, CircuitBreakerTrippedError, Decision
+        from dispatcher_sdk.workflows.convergence import apply_unified_decision
+
+        self.engine.store.register_or_invalidate_ticket(
+            run_id='example', ticket_id='root/plan_lock', scope_path='root',
+            role='plan_lock', instance_key=None, kind='stage', reworkable=False,
+            owner_loop_key=None, input_digest='d0', input_lineage=[], payload={},
+        )
+        self.engine.store.settle_ticket(
+            run_id='example', ticket_id='root/plan_lock', rev=1, role='plan_lock',
+            instance_key=None, input_digest='d0', input_lineage=[],
+            data={'tasks': [{'id': 'a', 'owned_paths': ['src/A.java']}]},
+            artifacts={}, git_commit=None, session_id=None, invocation_id='inv0',
+        )
+        self.engine.store.register_or_invalidate_ticket(
+            run_id='example', ticket_id='root/development_convergence/coder[a]',
+            scope_path='root/development_convergence', role='coder', instance_key='a',
+            kind='stage', reworkable=True, owner_loop_key='root/development_convergence',
+            input_digest='d1', input_lineage=[['root/plan_lock', 1]], payload={},
+        )
+        self.engine.store.settle_ticket(
+            run_id='example', ticket_id='root/development_convergence/coder[a]', rev=1,
+            role='coder', instance_key='a', input_digest='d1',
+            input_lineage=[['root/plan_lock', 1]], data={'unit': 'a'},
+            artifacts={}, git_commit=None, session_id=None, invocation_id='inv1',
+        )
+        self.engine.store.register_or_invalidate_ticket(
+            run_id='example', ticket_id='root/development_convergence/target_integrate_build',
+            scope_path='root/development_convergence', role='target_integrate_build', instance_key=None,
+            kind='stage', reworkable=False, owner_loop_key='root/development_convergence',
+            input_digest='d2', input_lineage=[['root/development_convergence/coder[a]', 1]], payload={},
+        )
+        self.engine.store.settle_ticket(
+            run_id='example', ticket_id='root/development_convergence/target_integrate_build', rev=1,
+            role='target_integrate_build', instance_key=None, input_digest='d2',
+            input_lineage=[['root/development_convergence/coder[a]', 1]], data={'ok': True},
+            artifacts={}, git_commit=None, session_id=None, invocation_id='inv2',
+        )
+        self.engine.store.register_or_invalidate_ticket(
+            run_id='example', ticket_id='root/development_convergence/code_review',
+            scope_path='root/development_convergence', role='code_review', instance_key=None,
+            kind='decision', reworkable=False, owner_loop_key='root/development_convergence',
+            input_digest='d3', input_lineage=[['root/development_convergence/target_integrate_build', 1]], payload={},
+        )
+        self.engine.store.get_or_create_loop('example', 'root/development_convergence', max_rounds=1)
+        with self.assertRaises(CircuitBreakerTrippedError):
+            apply_unified_decision(
+                self.engine.store,
+                run_id='example',
+                decision_key='review:1',
+                source_kind='review',
+                reviewer_ticket_id='root/development_convergence/code_review',
+                decision=Decision.rework(
+                    target='root/development_convergence/coder[a]',
+                    instructions='fix block entity registration',
+                    reason='missing registry entry',
+                ),
+                allowed_target_ids=['root/development_convergence/coder[a]'],
+                loop_key='root/development_convergence',
+                round_num=1,
+                breaker=CircuitBreakerPolicy(max_rounds=1),
+            )
+        row = self.store.list_runs()[0]
+        ua = row['unblock_action']
+        self.assertTrue(ua['can_unblock'])
+        self.assertEqual('converge_breaker', ua['block_kind'])
+        self.assertEqual(['coder[a]'], ua['recommended_displays'])
+        self.assertEqual('fix block entity registration', ua['recommended_instructions'])
+
+        with patch('modport.web_data.ensure_run_driver_active', return_value={'driver_launched': True, 'driver_mode': 'detached_cli_driver'}) as launcher:
+            result = self.store.submit_rework(row['id'], instructions='also run compileJava')
+        launcher.assert_called_once_with(self.run, 'example')
+        self.assertTrue(result['ok'])
+        self.assertEqual('rework', result['applied_action'])
+        self.assertEqual(['coder[a]'], result['target_displays'])
+        self.assertEqual('running', self.engine.store.get_run('example')['status'])
+        coder_ticket = self.engine.store.get_ticket('example', 'root/development_convergence/coder[a]')
+        self.assertEqual('pending', coder_ticket['state'])
+        self.assertIn('also run compileJava', coder_ticket['rework_feedback']['instructions'])
+        self.assertIn('fix block entity registration', coder_ticket['rework_feedback']['instructions'])
+        build_ticket = self.engine.store.get_ticket('example', 'root/development_convergence/target_integrate_build')
+        self.assertEqual('invalidated', build_ticket['state'])
+        loop_row = self.engine.store.get_or_create_loop('example', 'root/development_convergence')
+        self.assertEqual('active', loop_row['state'])
+
+        # Resume-only mode reopens without invalidating settled upstream coder tickets.
+        self.engine.store.update_run_status('example', 'failed', error={'message': 'transient failure'})
+        with patch('modport.web_data.ensure_run_driver_active', return_value={'driver_launched': True, 'driver_mode': 'detached_cli_driver'}):
+            resume_res = self.store.submit_rework(row['id'], resume_only=True)
+        self.assertEqual('reopen', resume_res['applied_action'])
+        self.assertEqual('running', self.engine.store.get_run('example')['status'])
+
+    def test_parked_coordination_wait_projects_wait_reason_and_reopens_waiting_stage(self):
+        from dispatcher_sdk.workflows import Decision
+        from dispatcher_sdk.workflows.convergence import apply_unified_decision
+
+        self.engine.store.register_or_invalidate_ticket(
+            run_id='example', ticket_id='root/development_convergence/coder[__integrate__]',
+            scope_path='root/development_convergence', role='coder', instance_key='__integrate__',
+            kind='role', reworkable=True, owner_loop_key='root/development_convergence',
+            input_digest='d1', input_lineage=[], payload={},
+        )
+        self.engine.store.settle_ticket(
+            run_id='example', ticket_id='root/development_convergence/coder[__integrate__]', rev=1,
+            role='coder', instance_key='__integrate__', input_digest='d1',
+            input_lineage=[], data={'unit': '__integrate__'},
+            artifacts={}, git_commit=None, session_id=None, invocation_id='inv1',
+        )
+        self.engine.store.register_or_invalidate_ticket(
+            run_id='example', ticket_id='root/development_convergence/target_integrate_build',
+            scope_path='root/development_convergence', role='target_integrate_build', instance_key=None,
+            kind='step', reworkable=False, owner_loop_key='root/development_convergence',
+            input_digest='d2', input_lineage=[['root/development_convergence/coder[__integrate__]', 1]], payload={},
+        )
+        apply_unified_decision(
+            self.engine.store,
+            run_id='example',
+            decision_key='sup:wait:1',
+            source_kind='supervisor',
+            reviewer_ticket_id='supervisor:root/development_convergence/target_integrate_build',
+            decision=Decision(
+                action='wait',
+                wait_key='operator:example:rev24-evidence-access',
+                reason='Static checker flagged retired armor_material literals while evidence path was blocked.',
+                instructions='Operator intervention requested: verify alignment fix and resume waiting step.',
+            ),
+            allowed_target_ids=['root/development_convergence/coder[__integrate__]'],
+            loop_key='root/development_convergence',
+            round_num=1,
+            faulted_ticket_id='root/development_convergence/target_integrate_build',
+        )
+        (self.run / 'desktop-watchdog-state.json').write_text(json.dumps({
+            'instance': 'example',
+            'execution_run_id': 'example',
+            'state': 'running',
+            'reason': 'open_coordination_wait',
+        }), encoding='utf-8')
+        dead_snap = {'pid': 999999, 'birth': 'dead:1', 'status': 'stopped', 'timestamp': 10.0}
+        with patch('modport.web_data.driver_snapshot_from_observation', return_value=dead_snap), \
+                patch('modport.web_data.process_alive', return_value=False):
+            self.expire()
+            row = self.store.list_runs()[0]
+        self.assertEqual('waiting', row['state'])
+        self.assertEqual('stopped', row['runner_health']['status'])
+        ua = row['unblock_action']
+        self.assertTrue(ua['can_unblock'])
+        self.assertEqual('parked_escalated', ua['block_kind'])
+        self.assertIn('retired armor_material literals', ua['block_reason'])
+        self.assertNotEqual('open_coordination_wait', ua['block_reason'])
+        self.assertIn('Operator intervention requested', ua['recommended_instructions'])
+        self.assertEqual([], ua['recommended_targets'])
+
+        with patch('modport.web_data.ensure_run_driver_active', return_value={'driver_launched': True, 'driver_mode': 'watchdog_respawn'}):
+            resumed = self.store.submit_rework(row['id'])
+        self.assertTrue(resumed['ok'])
+        self.assertEqual('reopen', resumed['applied_action'])
+        self.assertEqual('running', self.engine.store.get_run('example')['status'])
+        self.assertEqual([], self.engine.store.list_open_waits('example'))
+        self.assertEqual('settled', self.engine.store.get_ticket('example', 'root/development_convergence/coder[__integrate__]')['state'])
+        self.assertEqual('pending', self.engine.store.get_ticket('example', 'root/development_convergence/target_integrate_build')['state'])
 
 class BoundedWebStatusTests(unittest.TestCase):
     """Current list projection and selected SDK evidence are separate reads."""

@@ -1,4 +1,4 @@
-"""Deterministic source preparation and project topology initialization steps."""
+"""Deterministic source version-evidence detection and project topology helpers."""
 
 from __future__ import annotations
 
@@ -8,9 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from dispatcher_sdk.workflows import StepContext
-
-from .triad_contracts import triad_step
+from .platform_matrix import normalize_java_major
 
 
 def _unwrap_map(val: Any) -> dict[str, Any]:
@@ -44,28 +42,37 @@ def validate_preparation(data: dict[str, Any], baseline: Path, request: Mapping[
             if path.resolve() != path.absolute() or not path.is_file():
                 raise ValueError("version evidence path unavailable")
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if line <= len(lines) and re.search(r"(?<![A-Za-z0-9])" + re.escape(value) + r"(?![A-Za-z0-9])", lines[line - 1]):
-                supported = True
+            if line <= len(lines):
+                line_text = lines[line - 1]
+                tokens = [value]
+                if field == "source_java" and value == "8":
+                    tokens.extend(["1.8", "1_8"])
+                if any(re.search(r"(?<![A-Za-z0-9])" + re.escape(tok) + r"(?![A-Za-z0-9])", line_text) for tok in tokens):
+                    supported = True
         if not supported:
             raise ValueError(f"{field} has no matching fixed-source line")
     return data
 
 
 _LOADER_PATS = (
-    re.compile(r"(?i)(?:forge_version|neo_version|neoforge_version|loader_version)\s*[=:]\s*['\"]?([0-9][0-9A-Za-z._-]*)"),
-    re.compile(r"net\.(?:minecraftforge:forge|neoforged:neoforge):(?:[0-9.]+-)?([0-9][0-9A-Za-z._-]*)"),
+    re.compile(r"(?i)(?:forge_version|neo_version|neoforge_version|fabric_loader_version|quilt_loader_version|loader_version)\s*[=:]\s*['\"]?([0-9][0-9A-Za-z._-]*)"),
+    re.compile(r"net\.(?:minecraftforge:forge|neoforged:neoforge|fabricmc:fabric-loader):(?:[0-9.]+-)?([0-9][0-9A-Za-z._-]*)"),
+    re.compile(r"org\.quiltmc:quilt-loader:([0-9][0-9A-Za-z._-]*)"),
+    re.compile(r'"(?:fabricloader|quilt_loader)"\s*:\s*"(?:>=|~|\^|=)?\s*([0-9][0-9A-Za-z._-]*)"'),
 )
 _JAVA_PATS = (
-    re.compile(r"JavaLanguageVersion\.of\(\s*([0-9]+)\s*\)"),
-    re.compile(r"(?i)(?:java_version|jvmTarget|sourceCompatibility|targetCompatibility|options\.release)\s*[=:(]\s*['\"]?(?:JavaVersion\.VERSION_)?([0-9]+)"),
+    re.compile(r"JavaLanguageVersion\.of\(\s*([0-9._]+)\s*\)"),
+    re.compile(r"jvmToolchain\(\s*([0-9._]+)\s*\)"),
+    re.compile(r"(?i)(?:java_version|jvmTarget|sourceCompatibility|targetCompatibility|options\.release(?:\.set)?)\s*[=:(]\s*['\"]?(?:JavaVersion\.VERSION_|JvmTarget\.JVM_)?([0-9._]+)"),
+    re.compile(r'"java"\s*:\s*"(?:>=|~|\^|=)?\s*([0-9._]+)"'),
 )
 
 
 def _scan_version_evidence(ws: Path, request: Mapping[str, Any]) -> tuple[str, str, list[dict[str, Any]], bool]:
-    names = {"gradle.properties", "build.gradle", "build.gradle.kts", "libs.versions.toml", "mods.toml", "neoforge.mods.toml"}
+    names = {"gradle.properties", "build.gradle", "build.gradle.kts", "libs.versions.toml", "mods.toml", "neoforge.mods.toml", "fabric.mod.json", "quilt.mod.json"}
     candidates = [p for p in sorted(ws.rglob("*")) if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws).parts and p.name in names]
     req_loader = str(request.get("source_loader_version") or "").strip() or None
-    req_java = str(request.get("source_java") or "").strip() or None
+    req_java = normalize_java_major(request.get("source_java")) if request.get("source_java") not in (None, "") else None
     loader_val, java_val, evidence = req_loader, req_java, []
     for fpath in candidates:
         rel = fpath.relative_to(ws).as_posix()
@@ -78,46 +85,54 @@ def _scan_version_evidence(ws: Path, request: Mapping[str, Any]) -> tuple[str, s
                         loader_val = m.group(1)
                         evidence.append({"field": "source_loader_version", "value": loader_val, "path": rel, "line": lineno})
                         break
-            if req_java and re.search(r"(?<![A-Za-z0-9])" + re.escape(req_java) + r"(?![A-Za-z0-9])", line):
+            if req_java and any(re.search(r"(?<![A-Za-z0-9])" + re.escape(tok) + r"(?![A-Za-z0-9])", line) for tok in (req_java, *(["1.8", "1_8"] if req_java == "8" else []))):
                 evidence.append({"field": "source_java", "value": req_java, "path": rel, "line": lineno})
             elif java_val is None:
                 for pat in _JAVA_PATS:
                     if m := pat.search(line):
-                        java_val = m.group(1)
-                        evidence.append({"field": "source_java", "value": java_val, "path": rel, "line": lineno})
-                        break
+                        norm_j = normalize_java_major(m.group(1))
+                        if norm_j is not None:
+                            java_val = norm_j
+                            evidence.append({"field": "source_java", "value": java_val, "path": rel, "line": lineno})
+                            break
     has_both = any(e["field"] == "source_loader_version" for e in evidence) and any(e["field"] == "source_java" for e in evidence)
-    return loader_val or "47.3.0", java_val or "17", evidence, has_both
+    src_loader = str(request.get("source_loader") or "").strip().lower()
+    default_loader = "0.15.11" if src_loader in {"fabric", "quilt"} else "47.3.0"
+    return loader_val or default_loader, java_val or "17", evidence, has_both
 
 
-@triad_step("preparation")
-def step_preparation(ctx: StepContext, *, source: Any, background: Any) -> dict[str, Any]:
-    del source, background
-    ws = ctx.workspace
-    src_meta = json.loads((ws / ".modport/in/source.json").read_text(encoding="utf-8")) if (ws / ".modport/in/source.json").is_file() else {}
-    req = src_meta.get("request") if isinstance(src_meta, Mapping) and isinstance(src_meta.get("request"), Mapping) else src_meta
-    req_map = req if isinstance(req, Mapping) else {}
-    loader_val, java_val, evidence, has_both = _scan_version_evidence(ws, req_map)
-    doc = {"schema_version": 1, "source_loader_version": loader_val, "source_java": java_val, "version_evidence": evidence}
+def detect_source_preparation(ws: Path, request: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically detect and validate source loader and Java version evidence inside ``ws``."""
+    loader_val, java_val, evidence, has_both = _scan_version_evidence(ws, request)
+    doc = {
+        "schema_version": 1,
+        "source_loader_version": loader_val,
+        "source_java": java_val,
+        "version_evidence": evidence,
+        "evidence_count": max(1, len(evidence)),
+    }
     if has_both:
-        validate_preparation(doc, ws, req_map)
-    out_path = ws / ".modport/out/preparation.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
-    return {"schema_version": 1, "source_loader_version": loader_val, "source_java": java_val, "evidence_count": max(1, len(evidence))}
+        validate_preparation(doc, ws, request)
+    return doc
 
 
-@triad_step("project_init")
-def step_project_init(ctx: StepContext, *, source: Any, env: Any) -> dict[str, Any]:
-    ws, src_map, env_map = ctx.workspace, _unwrap_map(source), _unwrap_map(env)
+def discover_project_topology(ws: Path, *, source: Any, env: Any) -> dict[str, Any]:
+    """Write ``.modport/out/project-init.md`` summarizing Gradle subprojects and build configuration."""
+    src_map, env_map = _unwrap_map(source), _unwrap_map(env)
     names = {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties"}
-    build_files = sorted(p.relative_to(ws).as_posix() for p in ws.rglob("*") if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws).parts and p.name in names)
+    build_files = sorted(
+        p.relative_to(ws).as_posix()
+        for p in ws.rglob("*")
+        if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws).parts and p.name in names
+    )
     subprojects = sorted({Path(bf).parent.as_posix() for bf in build_files if "/" in bf and Path(bf).name in {"build.gradle", "build.gradle.kts"}})
     has_wrapper = (ws / "gradlew").is_file() or (ws / "gradlew.bat").is_file()
+    target_loader = str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge")
+    loader_ver = str(env_map.get("loader_version") or env_map.get("neoforge_version") or "")
     lines = [
         f"# Project Structure Summary ({src_map.get('mod_id', 'mod')})",
         f"- Target Minecraft: {env_map.get('minecraft_version')}",
-        f"- Target NeoForge: {env_map.get('neoforge_version')}",
+        f"- Target Platform: {target_loader} ({loader_ver})",
         f"- Target Java: {env_map.get('java_version')}",
         f"- Gradle Wrapper Present: {has_wrapper}",
         f"- Subprojects ({len(subprojects)}): {', '.join(subprojects) or 'root-only'}",

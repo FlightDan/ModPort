@@ -17,11 +17,10 @@ from .client_harness import (
     parse_environment_report,
 )
 from .platform_files import atomic_write
+from .platform_matrix import is_mc_26_or_modern_identifier_era, normalize_loader
+from .probe_contract import PROBE_MARKER_PREFIX, PROBE_MOD_ID, expected_probe_files
 from .workspace import project_relative
 
-
-PROBE_MOD_ID = "modport_probe"
-PROBE_MARKER_PREFIX = "MODPORT_NEOFORGE_PROBE "
 
 PROBE_MODS_TOML = """modLoader="javafml"
 loaderVersion="[1,)"
@@ -786,6 +785,8 @@ public final class ModPortProbeMod {
 
 PROBE_CLIENT_JAVA = r"""package modport.probe;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -862,12 +863,14 @@ public final class ModPortProbeClient {
         }
         Minecraft mc = Minecraft.getInstance();
         ClientDiagnostics diag = ensureDiagnostics();
-        String screen = mc.screen == null ? "" : mc.screen.getClass().getName();
-        String overlay = mc.getOverlay() == null ? "" : mc.getOverlay().getClass().getName();
+        Screen curScreen = currentScreen(mc);
+        Object curOverlay = currentOverlay(mc);
+        String screen = curScreen == null ? "" : curScreen.getClass().getName();
+        String overlay = curOverlay == null ? "" : curOverlay.getClass().getName();
         boolean hasWorld = mc.level != null;
         boolean hasPlayer = mc.player != null;
 
-        if (mc.getOverlay() != null) {
+        if (curOverlay != null) {
             diag.enter("resource_loading");
             diag.observe(screen, overlay, hasWorld, hasPlayer);
             if (diag.stopped()) {
@@ -876,7 +879,7 @@ public final class ModPortProbeClient {
             return;
         }
 
-        if (mc.screen instanceof AccessibilityOnboardingScreen onboarding) {
+        if (curScreen instanceof AccessibilityOnboardingScreen onboarding) {
             diag.enter("onboarding");
             diag.observe(screen, overlay, hasWorld, hasPlayer);
             if (diag.stopped()) {
@@ -889,13 +892,13 @@ public final class ModPortProbeClient {
             } else {
                 onboardingTicks++;
                 if (onboardingTicks > 80) {
-                    mc.setScreen(new TitleScreen());
+                    showScreen(mc, new TitleScreen());
                 }
             }
             return;
         }
 
-        if (mc.screen instanceof TitleScreen) {
+        if (curScreen instanceof TitleScreen) {
             diag.enter("title");
             diag.observe(screen, overlay, hasWorld, hasPlayer);
             if (diag.stopped()) {
@@ -909,7 +912,7 @@ public final class ModPortProbeClient {
             return;
         }
 
-        if (mc.screen != null) {
+        if (curScreen != null) {
             diag.fail("unexpected_startup_screen", "unexpected client screen: " + screen, screen, overlay, hasWorld, hasPlayer);
             finishFailed(mc, "unexpected_startup_screen", "unexpected client screen: " + screen);
             return;
@@ -1020,8 +1023,14 @@ public final class ModPortProbeClient {
         String menuId,
         List<Map<String, String>> errors
     ) {
-        var factoryOpt = MenuScreens.getScreenFactory(menuType);
-        if (factoryOpt.isEmpty()) {
+        MenuScreens.ScreenConstructor<?, ?> factory;
+        try {
+            factory = lookupScreenConstructor(menuType);
+        } catch (Throwable exc) {
+            ModPortProbeMod.addError(errors, "menu", menuId, "screen_binding", exc);
+            return null;
+        }
+        if (factory == null) {
             ModPortProbeMod.addError(errors, "menu", menuId, "screen_binding",
                     new IllegalStateException("MenuType has no registered MenuScreens ScreenConstructor"));
             return null;
@@ -1044,13 +1053,69 @@ public final class ModPortProbeClient {
             return null;
         }
         try {
-            return invokeScreenConstructor(factoryOpt.get(), menu, inv, title);
+            return invokeScreenConstructor(factory, menu, inv, title);
         } catch (Throwable exc) {
             if (mc.player == null && isMissingPlayerContext(exc)) {
                 return null;
             }
             ModPortProbeMod.addError(errors, "menu_screen", menuId, "screen_instantiate", exc);
             return null;
+        }
+    }
+
+    // MenuScreens exposes Optional getScreenFactory through 26.3 and a public nullable getConstructor from 26.4.
+    private static MenuScreens.ScreenConstructor<?, ?> lookupScreenConstructor(MenuType<?> menuType) throws Throwable {
+        Object found;
+        try {
+            found = invokeStatic(MenuScreens.class, "getScreenFactory", menuType);
+            found = found instanceof java.util.Optional<?> opt ? opt.orElse(null) : found;
+        } catch (NoSuchMethodException absent) {
+            found = invokeStatic(MenuScreens.class, "getConstructor", menuType);
+        }
+        return found instanceof MenuScreens.ScreenConstructor<?, ?> ctor ? ctor : null;
+    }
+
+    private static Object invokeStatic(Class<?> owner, String name, MenuType<?> arg) throws Throwable {
+        Method method = owner.getMethod(name, MenuType.class);
+        try {
+            return method.invoke(null, arg);
+        } catch (java.lang.reflect.InvocationTargetException wrapped) {
+            throw wrapped.getCause();
+        }
+    }
+
+    private static boolean isWidgetVisible(AbstractWidget wgt) {
+        try {
+            return (Boolean) AbstractWidget.class.getMethod("isVisible").invoke(wgt);
+        } catch (NoSuchMethodException absent) {
+        } catch (Throwable ignored) {
+            return true;
+        }
+        try {
+            Field f = AbstractWidget.class.getDeclaredField("visible");
+            f.setAccessible(true);
+            return f.getBoolean(wgt);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    // Screen.extractRenderState takes (graphics, mouseX, mouseY, partialTick) through 26.3 and (graphics) from 26.4.
+    private static void extractScreenRenderState(Screen screen, GuiGraphicsExtractor extractor, int mouseX, int mouseY)
+            throws Throwable {
+        try {
+            Method method;
+            Object[] args;
+            try {
+                method = Screen.class.getMethod("extractRenderState", GuiGraphicsExtractor.class, int.class, int.class, float.class);
+                args = new Object[] {extractor, mouseX, mouseY, 0.0F};
+            } catch (NoSuchMethodException absent) {
+                method = Screen.class.getMethod("extractRenderState", GuiGraphicsExtractor.class);
+                args = new Object[] {extractor};
+            }
+            method.invoke(screen, args);
+        } catch (java.lang.reflect.InvocationTargetException wrapped) {
+            throw wrapped.getCause();
         }
     }
 
@@ -1082,7 +1147,7 @@ public final class ModPortProbeClient {
 
         List<AbstractWidget> interactive = new ArrayList<>();
         for (AbstractWidget wgt : widgets) {
-            if (!wgt.visible) {
+            if (!isWidgetVisible(wgt)) {
                 continue;
             }
             int wx = wgt.getX();
@@ -1115,8 +1180,8 @@ public final class ModPortProbeClient {
 
         if (screen instanceof AbstractContainerScreen<?> acs) {
             List<Slot> activeSlots = new ArrayList<>();
-            int guiLeft = acs.getGuiLeft();
-            int guiTop = acs.getGuiTop();
+            int guiLeft = containerGuiCoord(acs, "getGuiLeft", "leftPos");
+            int guiTop = containerGuiCoord(acs, "getGuiTop", "topPos");
             for (Slot slot : acs.getMenu().slots) {
                 if (!slot.isActive()) {
                     continue;
@@ -1153,11 +1218,92 @@ public final class ModPortProbeClient {
 
         try {
             GuiGraphicsExtractor extractor = new GuiGraphicsExtractor(mc, new GuiRenderState(), w / 2, h / 2);
-            screen.extractRenderState(extractor, w / 2, h / 2, 0.0F);
+            extractScreenRenderState(screen, extractor, w / 2, h / 2);
         } catch (Throwable exc) {
             if (!(mc.player == null && isMissingPlayerContext(exc))) {
                 ModPortProbeMod.addError(errors, "menu_screen", menuId, "render_smoke", exc);
             }
+        }
+    }
+
+    private static Screen currentScreen(Minecraft mc) {
+        if (mc == null) {
+            return null;
+        }
+        try {
+            Object val = mc.getClass().getField("screen").get(mc);
+            return val instanceof Screen s ? s : null;
+        } catch (NoSuchFieldException ignored) {
+        } catch (Throwable ignored) {
+            return null;
+        }
+        try {
+            Object gui = mc.getClass().getField("gui").get(mc);
+            if (gui != null) {
+                Object val = gui.getClass().getMethod("screen").invoke(gui);
+                return val instanceof Screen s ? s : null;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object currentOverlay(Minecraft mc) {
+        if (mc == null) {
+            return null;
+        }
+        try {
+            return mc.getClass().getMethod("getOverlay").invoke(mc);
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+            return null;
+        }
+        try {
+            Object gui = mc.getClass().getField("gui").get(mc);
+            if (gui != null) {
+                return gui.getClass().getMethod("overlay").invoke(gui);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void showScreen(Minecraft mc, Screen next) {
+        if (mc == null) {
+            return;
+        }
+        try {
+            mc.getClass().getMethod("setScreen", Screen.class).invoke(mc, next);
+            return;
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+            return;
+        }
+        try {
+            Object gui = mc.getClass().getField("gui").get(mc);
+            if (gui != null) {
+                gui.getClass().getMethod("setScreen", Screen.class).invoke(gui, next);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int containerGuiCoord(AbstractContainerScreen<?> acs, String getterName, String fieldName) {
+        try {
+            Object val = acs.getClass().getMethod(getterName).invoke(acs);
+            if (val instanceof Number n) {
+                return n.intValue();
+            }
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+            return 0;
+        }
+        try {
+            Field f = AbstractContainerScreen.class.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.getInt(acs);
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 
@@ -1217,8 +1363,1381 @@ _RESOURCE_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("tag_missing_reference", re.compile(r"Couldn't load tag .* missing references", re.IGNORECASE)),
     ("model_load_error", re.compile(r"Unable to load model|Missing model for", re.IGNORECASE)),
     ("missing_sound_event", re.compile(r"Missing sound for event|Missing SoundEvent", re.IGNORECASE)),
-    ("fatal_uncaught_exception", re.compile(r"Uncaught exception in thread|Crash report saved to|ModLoadingException", re.IGNORECASE)),
+    (
+        "fatal_uncaught_exception",
+        re.compile(
+            r"Uncaught exception in thread|Crash report saved to|ModLoadingException"
+            r"|Failed to create mod instance|Critical injection failure|^\s*Caused by:\s+\S+",
+            re.IGNORECASE,
+        ),
+    ),
 )
+
+
+PROBE_SERVER_JAVA_LEGACY_NEOFORGE = r"""package modport.probe;
+
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.server.ServerStartedEvent;
+
+@Mod("modport_probe")
+public final class ModPortProbeMod {
+    public static final String PROBE_MOD_ID = "modport_probe";
+    private boolean handled;
+
+    public ModPortProbeMod() {
+        String side = System.getProperty("modport.probe.side", "");
+        if ("server".equals(side)) {
+            NeoForge.EVENT_BUS.addListener(this::onServerStarted);
+        }
+    }
+
+    private void onServerStarted(ServerStartedEvent event) {
+        if (handled) return;
+        handled = true;
+        MinecraftServer server = event.getServer();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        List<Map<String, String>> errors = new ArrayList<>();
+        Map<String, Integer> exercisedCounts = new LinkedHashMap<>();
+
+        try {
+            probeModList(expectedMods, loadedMods, missingMods);
+            Map<String, List<String>> runtimeRegistries = collectRuntimeRegistries(expectedMods);
+            int[] beRoundTrips = new int[1];
+            exercisedCounts.put("blocks", probeBlocks(server, expectedMods, errors, beRoundTrips));
+            exercisedCounts.put("block_entities", probeBlockEntities(expectedMods, errors));
+            exercisedCounts.put("block_entity_roundtrips", beRoundTrips[0]);
+            exercisedCounts.put("items", probeItems(expectedMods, errors));
+            exercisedCounts.put("creative_tabs", probeCreativeTabs(expectedMods, errors));
+            try {
+                server.saveEverything(true, true, true);
+            } catch (Throwable exc) {
+                addError(errors, "server", "saveEverything", "save", exc);
+            }
+            boolean ok = missingMods.isEmpty() && errors.isEmpty();
+            emitReport("server", executionId, nonce, ok, false, loadedMods, missingMods,
+                    runtimeRegistries, exercisedCounts, errors);
+        } catch (Throwable fatal) {
+            addError(errors, "server", PROBE_MOD_ID, "probe", fatal);
+            emitReport("server", executionId, nonce, false, false, loadedMods, missingMods,
+                    Collections.emptyMap(), exercisedCounts, errors);
+        } finally {
+            server.halt(false);
+        }
+    }
+
+    static Set<String> splitExpectedMods(String raw) {
+        Set<String> result = new LinkedHashSet<>();
+        if (raw == null || raw.isBlank()) return result;
+        for (String token : raw.split(",")) {
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty() && !PROBE_MOD_ID.equals(trimmed)) result.add(trimmed);
+        }
+        return result;
+    }
+
+    static void probeModList(Set<String> expectedMods, List<String> loadedMods, List<String> missingMods) {
+        ModList modList = ModList.get();
+        for (String modId : expectedMods) {
+            if (modList.isLoaded(modId)) loadedMods.add(modId);
+            else missingMods.add(modId);
+        }
+    }
+
+    static boolean matchesNamespaces(String namespace, Set<String> expectedMods) {
+        if (PROBE_MOD_ID.equals(namespace) || "minecraft".equals(namespace) || "neoforge".equals(namespace)) {
+            return false;
+        }
+        return expectedMods.isEmpty() || expectedMods.contains(namespace);
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, List<String>> collectRuntimeRegistries(Set<String> expectedMods) {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        out.put("block", collectIds(BuiltInRegistries.BLOCK, expectedMods));
+        out.put("item", collectIds(BuiltInRegistries.ITEM, expectedMods));
+        out.put("block_entity_type", collectIds(BuiltInRegistries.BLOCK_ENTITY_TYPE, expectedMods));
+        out.put("entity_type", collectIds(BuiltInRegistries.ENTITY_TYPE, expectedMods));
+        out.put("menu", collectIds(BuiltInRegistries.MENU, expectedMods));
+        out.put("creative_mode_tab", collectIds(BuiltInRegistries.CREATIVE_MODE_TAB, expectedMods));
+        out.put("recipe_type", collectIds(BuiltInRegistries.RECIPE_TYPE, expectedMods));
+        out.put("recipe_serializer", collectIds(BuiltInRegistries.RECIPE_SERIALIZER, expectedMods));
+        try {
+            Object dreg = BuiltInRegistries.class.getField("DATA_COMPONENT_TYPE").get(null);
+            if (dreg instanceof Registry) out.put("data_component_type", collectIds((Registry<Object>) dreg, expectedMods));
+        } catch (Throwable ignored) {}
+        out.put("sound_event", collectIds(BuiltInRegistries.SOUND_EVENT, expectedMods));
+        out.put("fluid", collectIds(BuiltInRegistries.FLUID, expectedMods));
+        return out;
+    }
+
+    private static <T> List<String> collectIds(Registry<T> registry, Set<String> expectedMods) {
+        List<String> ids = new ArrayList<>();
+        for (T entry : registry) {
+            Object key = registry.getKey(entry);
+            if (key != null) {
+                String full = key.toString();
+                int idx = full.indexOf(':');
+                String ns = idx > 0 ? full.substring(0, idx) : "minecraft";
+                if (matchesNamespaces(ns, expectedMods)) ids.add(full);
+            }
+        }
+        Collections.sort(ids);
+        return ids;
+    }
+
+    private static int probeBlocks(MinecraftServer server, Set<String> expectedMods, List<Map<String, String>> errors, int[] beRoundTrips) {
+        var level = server.overworld();
+        level.getChunk(0, 0);
+        BlockPos pos = new BlockPos(8, 120, 8);
+        int count = 0;
+        for (Block block : BuiltInRegistries.BLOCK) {
+            var key = BuiltInRegistries.BLOCK.getKey(block);
+            if (key == null || !matchesNamespaces(key.getNamespace(), expectedMods)) continue;
+            count++;
+            try {
+                BlockState state = block.defaultBlockState();
+                block.getDescriptionId();
+                boolean hasValidBe = false;
+                if (block instanceof EntityBlock) {
+                    for (BlockEntityType<?> t : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
+                        if (t.isValid(state)) { hasValidBe = true; break; }
+                    }
+                    if (!hasValidBe) continue;
+                }
+                level.setBlock(pos, state, 3);
+                if (block instanceof EntityBlock) {
+                    BlockEntity be = level.getBlockEntity(pos);
+                    if (be == null) {
+                        addError(errors, "block_entity", key.toString(), "create",
+                                new IllegalStateException("EntityBlock returned null BlockEntity"));
+                    } else {
+                        beRoundTrips[0]++;
+                        try {
+                            Object saved = invokeBeSave(be, server);
+                            if (!(saved instanceof CompoundTag tag) || tag.isEmpty()) {
+                                addError(errors, "block_entity", key.toString(), "save_metadata",
+                                        new IllegalStateException("saveWithFullMetadata returned null or empty CompoundTag"));
+                            }
+                        } catch (Throwable exc) {
+                            addError(errors, "block_entity", key.toString(), "save_metadata", exc);
+                        }
+                    }
+                }
+            } catch (Throwable exc) {
+                addError(errors, "block", key.toString(), "place", exc);
+            } finally {
+                try { level.removeBlockEntity(pos); } catch (Throwable ignored) {}
+                try { level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3); } catch (Throwable ignored) {}
+            }
+        }
+        return count;
+    }
+
+    private static Object invokeBeSave(BlockEntity be, MinecraftServer server) throws Exception {
+        for (Method m : be.getClass().getMethods()) {
+            if ("saveWithFullMetadata".equals(m.getName()) && m.getParameterCount() == 1) {
+                return m.invoke(be, server.registryAccess());
+            }
+        }
+        for (Method m : be.getClass().getMethods()) {
+            if ("saveWithFullMetadata".equals(m.getName()) && m.getParameterCount() == 0) {
+                return m.invoke(be);
+            }
+        }
+        return null;
+    }
+
+    private static int probeBlockEntities(Set<String> expectedMods, List<Map<String, String>> errors) {
+        int count = 0;
+        for (BlockEntityType<?> type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
+            var key = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
+            if (key == null || !matchesNamespaces(key.getNamespace(), expectedMods)) continue;
+            count++;
+            boolean any = false;
+            for (Block b : BuiltInRegistries.BLOCK) {
+                if (type.isValid(b.defaultBlockState())) { any = true; break; }
+            }
+            if (!any) {
+                addError(errors, "block_entity_type", key.toString(), "valid_blocks",
+                        new IllegalStateException("BlockEntityType has no valid registered Block"));
+            }
+        }
+        return count;
+    }
+
+    static int probeItems(Set<String> expectedMods, List<Map<String, String>> errors) {
+        int count = 0;
+        for (Item item : BuiltInRegistries.ITEM) {
+            var key = BuiltInRegistries.ITEM.getKey(item);
+            if (key == null || !matchesNamespaces(key.getNamespace(), expectedMods)) continue;
+            count++;
+            try {
+                ItemStack stack = new ItemStack(item);
+                if (stack.isEmpty()) {
+                    addError(errors, "item", key.toString(), "instantiate",
+                            new IllegalStateException("new ItemStack returned empty stack"));
+                    continue;
+                }
+                item.getDescriptionId();
+                stack.getHoverName().getString();
+            } catch (Throwable exc) {
+                addError(errors, "item", key.toString(), "instantiate", exc);
+            }
+        }
+        return count;
+    }
+
+    static int probeCreativeTabs(Set<String> expectedMods, List<Map<String, String>> errors) {
+        int count = 0;
+        for (CreativeModeTab tab : BuiltInRegistries.CREATIVE_MODE_TAB) {
+            var key = BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab);
+            if (key == null || !matchesNamespaces(key.getNamespace(), expectedMods)) continue;
+            count++;
+            try {
+                tab.getDisplayName().getString();
+            } catch (Throwable exc) {
+                addError(errors, "creative_mode_tab", key.toString(), "inspect", exc);
+            }
+        }
+        return count;
+    }
+
+    static void addError(List<Map<String, String>> errors, String registry, String id, String phase, Throwable exc) {
+        Map<String, String> row = new LinkedHashMap<>();
+        row.put("registry", registry == null ? "" : registry);
+        row.put("id", id == null ? "" : id);
+        row.put("phase", phase == null ? "" : phase);
+        row.put("exception", exc == null ? "" : exc.getClass().getName());
+        String msg = exc == null || exc.getMessage() == null ? "" : exc.getMessage();
+        row.put("message", msg.length() > 512 ? msg.substring(0, 512) : msg);
+        errors.add(row);
+    }
+
+    static void emitReport(
+        String side, String executionId, String nonce, boolean passed, boolean reachedTitle,
+        List<String> loadedMods, List<String> missingMods, Map<String, List<String>> runtimeRegistries,
+        Map<String, Integer> exercisedCounts, List<Map<String, String>> errors
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("MODPORT_NEOFORGE_PROBE {\"schema_version\":1,\"kind\":\"neoforge_probe_report\"");
+        sb.append(",\"side\":").append(q(side)).append(",\"execution_id\":").append(q(executionId));
+        sb.append(",\"nonce\":").append(q(nonce)).append(",\"status\":").append(q(passed ? "passed" : "failed"));
+        sb.append(",\"reached_title\":").append(reachedTitle).append(",\"acceptance_evidence\":false");
+        sb.append(",\"loaded_mods\":").append(jsonList(loadedMods)).append(",\"missing_mods\":").append(jsonList(missingMods));
+        sb.append(",\"runtime_registries\":{");
+        boolean fr = true;
+        for (Map.Entry<String, List<String>> e : runtimeRegistries.entrySet()) {
+            if (!fr) sb.append(',');
+            fr = false;
+            sb.append(q(e.getKey())).append(':').append(jsonList(e.getValue()));
+        }
+        sb.append("},\"exercised_counts\":{");
+        boolean fc = true;
+        for (Map.Entry<String, Integer> e : exercisedCounts.entrySet()) {
+            if (!fc) sb.append(',');
+            fc = false;
+            sb.append(q(e.getKey())).append(':').append(e.getValue());
+        }
+        sb.append("},\"errors\":[");
+        for (int i = 0; i < errors.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append('{');
+            boolean ff = true;
+            for (Map.Entry<String, String> fld : errors.get(i).entrySet()) {
+                if (!ff) sb.append(',');
+                ff = false;
+                sb.append(q(fld.getKey())).append(':').append(q(fld.getValue()));
+            }
+            sb.append('}');
+        }
+        sb.append("]}");
+        System.out.println(sb.toString());
+        System.out.flush();
+    }
+
+    static String jsonList(List<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(q(values.get(i)));
+        }
+        return sb.append(']').toString();
+    }
+
+    static String q(String value) {
+        if (value == null) value = "";
+        StringBuilder sb = new StringBuilder("\"");
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || c == '\\') sb.append('\\').append(c);
+            else if (c < 32) sb.append(String.format("\\u%04x", (int) c));
+            else sb.append(c);
+        }
+        return sb.append('"').toString();
+    }
+}
+"""
+
+PROBE_CLIENT_JAVA_LEGACY_NEOFORGE = r"""package modport.probe;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import modport.harness.ClientDiagnostics;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.common.Mod;
+
+@Mod(value = "modport_probe", dist = Dist.CLIENT)
+public final class ModPortProbeClient {
+    private ClientDiagnostics diagnostics;
+    private boolean onboardingClosed;
+    private int onboardingTicks;
+    private int titleTicks;
+    private boolean finished;
+    private ScheduledExecutorService poller;
+
+    public ModPortProbeClient() {
+        if ("client".equals(System.getProperty("modport.probe.side", ""))) {
+            poller = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "modport-client-probe");
+                t.setDaemon(true);
+                return t;
+            });
+            poller.scheduleAtFixedRate(() -> {
+                Minecraft mc = Minecraft.getInstance();
+                if (mc != null) mc.execute(() -> tick(mc));
+            }, 500L, 250L, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private ClientDiagnostics ensureDiagnostics() {
+        if (diagnostics == null) {
+            String execId = System.getProperty("modport.probe.executionId", "probe-client");
+            Map<String, Long> deadlines = new HashMap<>();
+            deadlines.put("startup", 60_000L);
+            deadlines.put("resource_loading", 120_000L);
+            deadlines.put("onboarding", 30_000L);
+            deadlines.put("title", 30_000L);
+            deadlines.put("world_creation", 30_000L);
+            deadlines.put("world_ready", 30_000L);
+            deadlines.put("characterization", 30_000L);
+            deadlines.put("resource_reload", 30_000L);
+            deadlines.put("finished", 30_000L);
+            diagnostics = new ClientDiagnostics(execId, System.out, 180_000L, deadlines);
+        }
+        return diagnostics;
+    }
+
+    private void tick(Minecraft mc) {
+        if (finished) return;
+        ClientDiagnostics diag = ensureDiagnostics();
+        String screen = mc.screen == null ? "" : mc.screen.getClass().getName();
+        String overlay = mc.getOverlay() == null ? "" : mc.getOverlay().getClass().getName();
+        boolean hasWorld = mc.level != null;
+        boolean hasPlayer = mc.player != null;
+
+        if (mc.getOverlay() != null) {
+            diag.enter("resource_loading");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) finishFailed(mc, "client_resource_loading_timeout", "resource overlay exceeded deadline");
+            return;
+        }
+        if (mc.screen instanceof AccessibilityOnboardingScreen onboarding) {
+            diag.enter("onboarding");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) {
+                finishFailed(mc, "client_onboarding_timeout", "onboarding exceeded deadline");
+                return;
+            }
+            if (!onboardingClosed) {
+                onboardingClosed = true;
+                onboarding.onClose();
+            } else if (++onboardingTicks > 40) {
+                mc.setScreen(new TitleScreen());
+            }
+            return;
+        }
+        if (mc.screen instanceof TitleScreen) {
+            diag.enter("title");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) {
+                finishFailed(mc, "client_title_timeout", "title settle exceeded deadline");
+                return;
+            }
+            if (++titleTicks >= 3) runTitleProbe(mc, diag, screen, overlay, hasWorld, hasPlayer);
+            return;
+        }
+        if (mc.screen != null) {
+            diag.fail("unexpected_startup_screen", "unexpected client screen: " + screen, screen, overlay, hasWorld, hasPlayer);
+            finishFailed(mc, "unexpected_startup_screen", "unexpected client screen: " + screen);
+            return;
+        }
+        diag.observe(screen, overlay, hasWorld, hasPlayer);
+        if (diag.stopped()) finishFailed(mc, "client_startup_timeout", "client did not reach TitleScreen");
+    }
+
+    private void runTitleProbe(Minecraft mc, ClientDiagnostics diag, String screen, String overlay, boolean hasWorld, boolean hasPlayer) {
+        finished = true;
+        if (poller != null) poller.shutdownNow();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        List<Map<String, String>> errors = new ArrayList<>();
+        Map<String, Integer> exercisedCounts = new LinkedHashMap<>();
+        diag.enter("characterization");
+        try {
+            ModPortProbeMod.probeModList(expectedMods, loadedMods, missingMods);
+            exercisedCounts.put("items", ModPortProbeMod.probeItems(expectedMods, errors));
+            exercisedCounts.put("creative_tabs", ModPortProbeMod.probeCreativeTabs(expectedMods, errors));
+            Map<String, List<String>> runtimeRegistries = ModPortProbeMod.collectRuntimeRegistries(expectedMods);
+            diag.completedTest("neoforge_client_probe");
+            diag.enter("finished");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            boolean ok = missingMods.isEmpty() && errors.isEmpty() && !diag.stopped();
+            ModPortProbeMod.emitReport("client", executionId, nonce, ok, true, loadedMods, missingMods,
+                    runtimeRegistries, exercisedCounts, errors);
+        } catch (Throwable fatal) {
+            ModPortProbeMod.addError(errors, "client", ModPortProbeMod.PROBE_MOD_ID, "title_probe", fatal);
+            ModPortProbeMod.emitReport("client", executionId, nonce, false, true, loadedMods, missingMods,
+                    Collections.emptyMap(), exercisedCounts, errors);
+        } finally {
+            mc.stop();
+        }
+    }
+
+    private void finishFailed(Minecraft mc, String code, String message) {
+        finished = true;
+        if (poller != null) poller.shutdownNow();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        try { ModPortProbeMod.probeModList(expectedMods, loadedMods, missingMods); } catch (Throwable ignored) {}
+        List<Map<String, String>> errors = new ArrayList<>();
+        ModPortProbeMod.addError(errors, "client", ModPortProbeMod.PROBE_MOD_ID, code, new IllegalStateException(message));
+        ModPortProbeMod.emitReport("client", executionId, nonce, false, false, loadedMods, missingMods,
+                Collections.emptyMap(), Collections.emptyMap(), errors);
+        mc.stop();
+    }
+}
+"""
+
+PROBE_FABRIC_MOD_JSON = """{
+  "schemaVersion": 1,
+  "id": "modport_probe",
+  "version": "1.0.0",
+  "name": "ModPort Generic Probe",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["modport.probe.ModPortProbeMod"],
+    "client": ["modport.probe.ModPortProbeClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.12.0"
+  }
+}
+"""
+
+PROBE_FABRIC_SERVER_JAVA = r"""package modport.probe;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
+
+public final class ModPortProbeMod implements ModInitializer {
+    public static final String PROBE_MOD_ID = "modport_probe";
+    private boolean handled;
+    private ScheduledExecutorService serverWatcher;
+
+    @Override
+    public void onInitialize() {
+        if (!"server".equals(System.getProperty("modport.probe.side", ""))) {
+            return;
+        }
+        serverWatcher = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "modport-fabric-server-probe");
+            t.setDaemon(true);
+            return t;
+        });
+        serverWatcher.scheduleAtFixedRate(this::pollServerReady, 1500L, 1000L, TimeUnit.MILLISECONDS);
+    }
+
+    private void pollServerReady() {
+        if (handled) return;
+        for (Thread th : Thread.getAllStackTraces().keySet()) {
+            if ("Server thread".equals(th.getName()) && th.isAlive()) {
+                handled = true;
+                if (serverWatcher != null) serverWatcher.shutdownNow();
+                runServerReport();
+                return;
+            }
+        }
+    }
+
+    private void runServerReport() {
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        List<Map<String, String>> errors = new ArrayList<>();
+        Map<String, Integer> exercisedCounts = new LinkedHashMap<>();
+        try {
+            probeModList(expectedMods, loadedMods, missingMods);
+            Map<String, List<String>> runtimeRegistries = collectRuntimeRegistries(expectedMods);
+            exercisedCounts.put("blocks", runtimeRegistries.getOrDefault("block", Collections.emptyList()).size());
+            exercisedCounts.put("items", runtimeRegistries.getOrDefault("item", Collections.emptyList()).size());
+            exercisedCounts.put("creative_tabs", runtimeRegistries.getOrDefault("creative_mode_tab", Collections.emptyList()).size());
+            boolean ok = missingMods.isEmpty() && errors.isEmpty();
+            emitReport("server", executionId, nonce, ok, false, loadedMods, missingMods,
+                    runtimeRegistries, exercisedCounts, errors);
+        } catch (Throwable fatal) {
+            addError(errors, "server", PROBE_MOD_ID, "probe", fatal);
+            emitReport("server", executionId, nonce, false, false, loadedMods, missingMods,
+                    Collections.emptyMap(), exercisedCounts, errors);
+        } finally {
+            System.exit(0);
+        }
+    }
+
+    static Set<String> splitExpectedMods(String raw) {
+        Set<String> result = new LinkedHashSet<>();
+        if (raw == null || raw.trim().isEmpty()) return result;
+        for (String token : raw.split(",")) {
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty() && !PROBE_MOD_ID.equals(trimmed)) result.add(trimmed);
+        }
+        return result;
+    }
+
+    static void probeModList(Set<String> expectedMods, List<String> loadedMods, List<String> missingMods) {
+        FabricLoader loader = FabricLoader.getInstance();
+        for (String modId : expectedMods) {
+            if (loader.isModLoaded(modId)) loadedMods.add(modId);
+            else missingMods.add(modId);
+        }
+    }
+
+    static boolean matchesNamespaces(String namespace, Set<String> expectedMods) {
+        if (PROBE_MOD_ID.equals(namespace) || "minecraft".equals(namespace) || "fabric".equals(namespace) || namespace.startsWith("fabric-")) {
+            return false;
+        }
+        return expectedMods.isEmpty() || expectedMods.contains(namespace);
+    }
+
+    static Map<String, List<String>> collectRuntimeRegistries(Set<String> expectedMods) {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        String[][] mappings = new String[][] {
+            {"block", "BLOCK"},
+            {"item", "ITEM"},
+            {"block_entity_type", "BLOCK_ENTITY_TYPE"},
+            {"entity_type", "ENTITY_TYPE"},
+            {"menu", "MENU"},
+            {"creative_mode_tab", "CREATIVE_MODE_TAB"},
+            {"recipe_type", "RECIPE_TYPE"},
+            {"recipe_serializer", "RECIPE_SERIALIZER"},
+            {"sound_event", "SOUND_EVENT"},
+            {"fluid", "FLUID"},
+        };
+        Class<?> regHolder = null;
+        for (String clsName : new String[] {
+            "net.minecraft.core.registries.BuiltInRegistries",
+            "net.minecraft.core.Registry",
+            "net.minecraft.util.registry.Registry",
+        }) {
+            try {
+                regHolder = Class.forName(clsName);
+                break;
+            } catch (Throwable ignored) {}
+        }
+        for (String[] pair : mappings) {
+            List<String> ids = new ArrayList<>();
+            if (regHolder != null) {
+                try {
+                    Field f = regHolder.getField(pair[1]);
+                    Object regObj = f.get(null);
+                    if (regObj instanceof Iterable<?>) {
+                        Method getKey = regObj.getClass().getMethod("getKey", Object.class);
+                        for (Object entry : (Iterable<?>) regObj) {
+                            Object key = getKey.invoke(regObj, entry);
+                            if (key != null) {
+                                String full = key.toString();
+                                int idx = full.indexOf(':');
+                                String ns = idx > 0 ? full.substring(0, idx) : "minecraft";
+                                if (matchesNamespaces(ns, expectedMods)) ids.add(full);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            Collections.sort(ids);
+            out.put(pair[0], ids);
+        }
+        return out;
+    }
+
+    static void addError(List<Map<String, String>> errors, String registry, String id, String phase, Throwable exc) {
+        Map<String, String> row = new LinkedHashMap<>();
+        row.put("registry", registry == null ? "" : registry);
+        row.put("id", id == null ? "" : id);
+        row.put("phase", phase == null ? "" : phase);
+        row.put("exception", exc == null ? "" : exc.getClass().getName());
+        String msg = exc == null || exc.getMessage() == null ? "" : exc.getMessage();
+        row.put("message", msg.length() > 512 ? msg.substring(0, 512) : msg);
+        errors.add(row);
+    }
+
+    static void emitReport(
+        String side, String executionId, String nonce, boolean passed, boolean reachedTitle,
+        List<String> loadedMods, List<String> missingMods, Map<String, List<String>> runtimeRegistries,
+        Map<String, Integer> exercisedCounts, List<Map<String, String>> errors
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("MODPORT_NEOFORGE_PROBE {\"schema_version\":1,\"kind\":\"neoforge_probe_report\"");
+        sb.append(",\"side\":").append(q(side)).append(",\"execution_id\":").append(q(executionId));
+        sb.append(",\"nonce\":").append(q(nonce)).append(",\"status\":").append(q(passed ? "passed" : "failed"));
+        sb.append(",\"reached_title\":").append(reachedTitle).append(",\"acceptance_evidence\":false");
+        sb.append(",\"loaded_mods\":").append(jsonList(loadedMods)).append(",\"missing_mods\":").append(jsonList(missingMods));
+        sb.append(",\"runtime_registries\":{");
+        boolean fr = true;
+        for (Map.Entry<String, List<String>> e : runtimeRegistries.entrySet()) {
+            if (!fr) sb.append(',');
+            fr = false;
+            sb.append(q(e.getKey())).append(':').append(jsonList(e.getValue()));
+        }
+        sb.append("},\"exercised_counts\":{");
+        boolean fc = true;
+        for (Map.Entry<String, Integer> e : exercisedCounts.entrySet()) {
+            if (!fc) sb.append(',');
+            fc = false;
+            sb.append(q(e.getKey())).append(':').append(e.getValue());
+        }
+        sb.append("},\"errors\":[");
+        for (int i = 0; i < errors.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append('{');
+            boolean ff = true;
+            for (Map.Entry<String, String> fld : errors.get(i).entrySet()) {
+                if (!ff) sb.append(',');
+                ff = false;
+                sb.append(q(fld.getKey())).append(':').append(q(fld.getValue()));
+            }
+            sb.append('}');
+        }
+        sb.append("]}");
+        System.out.println(sb.toString());
+        System.out.flush();
+    }
+
+    static String jsonList(List<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(q(values.get(i)));
+        }
+        return sb.append(']').toString();
+    }
+
+    static String q(String value) {
+        if (value == null) value = "";
+        StringBuilder sb = new StringBuilder("\"");
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || c == '\\') sb.append('\\').append(c);
+            else if (c < 32) sb.append(String.format("\\u%04x", (int) c));
+            else sb.append(c);
+        }
+        return sb.append('"').toString();
+    }
+}
+"""
+
+PROBE_FABRIC_CLIENT_JAVA = r"""package modport.probe;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import modport.harness.ClientDiagnostics;
+import net.fabricmc.api.ClientModInitializer;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.TitleScreen;
+
+public final class ModPortProbeClient implements ClientModInitializer {
+    private ClientDiagnostics diagnostics;
+    private boolean onboardingClosed;
+    private int onboardingTicks;
+    private int titleTicks;
+    private boolean finished;
+    private ScheduledExecutorService poller;
+
+    @Override
+    public void onInitializeClient() {
+        if (!"client".equals(System.getProperty("modport.probe.side", ""))) {
+            return;
+        }
+        poller = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "modport-fabric-client-probe");
+            t.setDaemon(true);
+            return t;
+        });
+        poller.scheduleAtFixedRate(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null) mc.execute(() -> tick(mc));
+        }, 500L, 250L, TimeUnit.MILLISECONDS);
+    }
+
+    private ClientDiagnostics ensureDiagnostics() {
+        if (diagnostics == null) {
+            String execId = System.getProperty("modport.probe.executionId", "probe-client");
+            Map<String, Long> deadlines = new HashMap<>();
+            deadlines.put("startup", 60_000L);
+            deadlines.put("resource_loading", 120_000L);
+            deadlines.put("onboarding", 30_000L);
+            deadlines.put("title", 30_000L);
+            deadlines.put("world_creation", 30_000L);
+            deadlines.put("world_ready", 30_000L);
+            deadlines.put("characterization", 30_000L);
+            deadlines.put("resource_reload", 30_000L);
+            deadlines.put("finished", 30_000L);
+            diagnostics = new ClientDiagnostics(execId, System.out, 180_000L, deadlines);
+        }
+        return diagnostics;
+    }
+
+    private void tick(Minecraft mc) {
+        if (finished) return;
+        ClientDiagnostics diag = ensureDiagnostics();
+        Screen curScreen = currentScreen(mc);
+        Object curOverlay = currentOverlay(mc);
+        String screen = curScreen == null ? "" : curScreen.getClass().getName();
+        String overlay = curOverlay == null ? "" : curOverlay.getClass().getName();
+        boolean hasWorld = mc.level != null;
+        boolean hasPlayer = mc.player != null;
+
+        if (curOverlay != null) {
+            diag.enter("resource_loading");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) finishFailed(mc, "client_resource_loading_timeout", "resource overlay exceeded deadline");
+            return;
+        }
+        if (curScreen instanceof AccessibilityOnboardingScreen) {
+            diag.enter("onboarding");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) {
+                finishFailed(mc, "client_onboarding_timeout", "onboarding exceeded deadline");
+                return;
+            }
+            if (!onboardingClosed) {
+                onboardingClosed = true;
+                ((AccessibilityOnboardingScreen) curScreen).onClose();
+            } else if (++onboardingTicks > 40) {
+                showScreen(mc, new TitleScreen());
+            }
+            return;
+        }
+        if (curScreen instanceof TitleScreen) {
+            diag.enter("title");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) {
+                finishFailed(mc, "client_title_timeout", "title settle exceeded deadline");
+                return;
+            }
+            if (++titleTicks >= 3) runTitleProbe(mc, diag, screen, overlay, hasWorld, hasPlayer);
+            return;
+        }
+        if (curScreen != null) {
+            diag.fail("unexpected_startup_screen", "unexpected client screen: " + screen, screen, overlay, hasWorld, hasPlayer);
+            finishFailed(mc, "unexpected_startup_screen", "unexpected client screen: " + screen);
+            return;
+        }
+        diag.observe(screen, overlay, hasWorld, hasPlayer);
+        if (diag.stopped()) finishFailed(mc, "client_startup_timeout", "client did not reach TitleScreen");
+    }
+
+    private static Screen currentScreen(Minecraft mc) {
+        if (mc == null) return null;
+        try {
+            Object val = mc.getClass().getField("screen").get(mc);
+            return val instanceof Screen ? (Screen) val : null;
+        } catch (NoSuchFieldException ignored) {
+        } catch (Throwable ignored) {
+            return null;
+        }
+        try {
+            Object gui = mc.getClass().getField("gui").get(mc);
+            if (gui != null) {
+                Object val = gui.getClass().getMethod("screen").invoke(gui);
+                return val instanceof Screen ? (Screen) val : null;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Object currentOverlay(Minecraft mc) {
+        if (mc == null) return null;
+        try {
+            return mc.getClass().getMethod("getOverlay").invoke(mc);
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+            return null;
+        }
+        try {
+            Object gui = mc.getClass().getField("gui").get(mc);
+            if (gui != null) return gui.getClass().getMethod("overlay").invoke(gui);
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void showScreen(Minecraft mc, Screen next) {
+        if (mc == null) return;
+        try {
+            mc.getClass().getMethod("setScreen", Screen.class).invoke(mc, next);
+            return;
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+            return;
+        }
+        try {
+            Object gui = mc.getClass().getField("gui").get(mc);
+            if (gui != null) gui.getClass().getMethod("setScreen", Screen.class).invoke(gui, next);
+        } catch (Throwable ignored) {}
+    }
+
+    private void runTitleProbe(Minecraft mc, ClientDiagnostics diag, String screen, String overlay, boolean hasWorld, boolean hasPlayer) {
+        finished = true;
+        if (poller != null) poller.shutdownNow();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        List<Map<String, String>> errors = new ArrayList<>();
+        Map<String, Integer> exercisedCounts = new LinkedHashMap<>();
+        diag.enter("characterization");
+        try {
+            ModPortProbeMod.probeModList(expectedMods, loadedMods, missingMods);
+            Map<String, List<String>> runtimeRegistries = ModPortProbeMod.collectRuntimeRegistries(expectedMods);
+            exercisedCounts.put("items", runtimeRegistries.getOrDefault("item", Collections.emptyList()).size());
+            exercisedCounts.put("creative_tabs", runtimeRegistries.getOrDefault("creative_mode_tab", Collections.emptyList()).size());
+            diag.completedTest("fabric_client_probe");
+            diag.enter("finished");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            boolean ok = missingMods.isEmpty() && errors.isEmpty() && !diag.stopped();
+            ModPortProbeMod.emitReport("client", executionId, nonce, ok, true, loadedMods, missingMods,
+                    runtimeRegistries, exercisedCounts, errors);
+        } catch (Throwable fatal) {
+            ModPortProbeMod.addError(errors, "client", ModPortProbeMod.PROBE_MOD_ID, "title_probe", fatal);
+            ModPortProbeMod.emitReport("client", executionId, nonce, false, true, loadedMods, missingMods,
+                    Collections.emptyMap(), exercisedCounts, errors);
+        } finally {
+            mc.stop();
+        }
+    }
+
+    private void finishFailed(Minecraft mc, String code, String message) {
+        finished = true;
+        if (poller != null) poller.shutdownNow();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        try { ModPortProbeMod.probeModList(expectedMods, loadedMods, missingMods); } catch (Throwable ignored) {}
+        List<Map<String, String>> errors = new ArrayList<>();
+        ModPortProbeMod.addError(errors, "client", ModPortProbeMod.PROBE_MOD_ID, code, new IllegalStateException(message));
+        ModPortProbeMod.emitReport("client", executionId, nonce, false, false, loadedMods, missingMods,
+                Collections.emptyMap(), Collections.emptyMap(), errors);
+        mc.stop();
+    }
+}
+"""
+
+PROBE_FORGE_MODS_TOML = """modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+
+[[mods]]
+modId="modport_probe"
+version="1.0.0"
+displayName="ModPort Generic Probe"
+description='''
+Host-owned generic startup and registry hard-gate probe for Forge.
+'''
+"""
+
+PROBE_FORGE_SERVER_JAVA = r"""package modport.probe;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import net.minecraftforge.fml.ModList;
+import net.minecraftforge.fml.common.Mod;
+
+@Mod("modport_probe")
+public final class ModPortProbeMod {
+    public static final String PROBE_MOD_ID = "modport_probe";
+    private boolean handled;
+    private ScheduledExecutorService watcher;
+
+    public ModPortProbeMod() {
+        String side = System.getProperty("modport.probe.side", "");
+        if ("server".equals(side)) {
+            watcher = Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "modport-forge-server-probe");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+            watcher.scheduleAtFixedRate(new Runnable() {
+                @Override public void run() { pollServerReady(); }
+            }, 1500L, 1000L, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void pollServerReady() {
+        if (handled) return;
+        for (Thread th : Thread.getAllStackTraces().keySet()) {
+            if ("Server thread".equals(th.getName()) && th.isAlive()) {
+                handled = true;
+                if (watcher != null) watcher.shutdownNow();
+                runServerReport();
+                return;
+            }
+        }
+    }
+
+    private void runServerReport() {
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        List<Map<String, String>> errors = new ArrayList<>();
+        Map<String, Integer> exercisedCounts = new LinkedHashMap<>();
+        try {
+            probeModList(expectedMods, loadedMods, missingMods);
+            Map<String, List<String>> runtimeRegistries = collectRuntimeRegistries(expectedMods);
+            exercisedCounts.put("blocks", safeSize(runtimeRegistries, "block"));
+            exercisedCounts.put("items", safeSize(runtimeRegistries, "item"));
+            exercisedCounts.put("creative_tabs", safeSize(runtimeRegistries, "creative_mode_tab"));
+            boolean ok = missingMods.isEmpty() && errors.isEmpty();
+            emitReport("server", executionId, nonce, ok, false, loadedMods, missingMods,
+                    runtimeRegistries, exercisedCounts, errors);
+        } catch (Throwable fatal) {
+            addError(errors, "server", PROBE_MOD_ID, "probe", fatal);
+            emitReport("server", executionId, nonce, false, false, loadedMods, missingMods,
+                    Collections.<String, List<String>>emptyMap(), exercisedCounts, errors);
+        } finally {
+            haltServerIfAvailable();
+        }
+    }
+
+    private static int safeSize(Map<String, List<String>> map, String key) {
+        List<String> vals = map.get(key);
+        return vals == null ? 0 : vals.size();
+    }
+
+    private static void haltServerIfAvailable() {
+        for (String clsName : new String[] {
+            "net.minecraftforge.server.ServerLifecycleHooks",
+            "net.minecraftforge.fml.server.ServerLifecycleHooks",
+        }) {
+            try {
+                Class<?> c = Class.forName(clsName);
+                Object srv = c.getMethod("getCurrentServer").invoke(null);
+                if (srv != null) {
+                    srv.getClass().getMethod("halt", boolean.class).invoke(srv, false);
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
+        System.exit(0);
+    }
+
+    static Set<String> splitExpectedMods(String raw) {
+        Set<String> result = new LinkedHashSet<>();
+        if (raw == null || raw.trim().isEmpty()) return result;
+        for (String token : raw.split(",")) {
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty() && !PROBE_MOD_ID.equals(trimmed)) result.add(trimmed);
+        }
+        return result;
+    }
+
+    static void probeModList(Set<String> expectedMods, List<String> loadedMods, List<String> missingMods) {
+        ModList modList = ModList.get();
+        for (String modId : expectedMods) {
+            if (modList.isLoaded(modId)) loadedMods.add(modId);
+            else missingMods.add(modId);
+        }
+    }
+
+    static boolean matchesNamespaces(String namespace, Set<String> expectedMods) {
+        if (PROBE_MOD_ID.equals(namespace) || "minecraft".equals(namespace) || "forge".equals(namespace)) {
+            return false;
+        }
+        return expectedMods.isEmpty() || expectedMods.contains(namespace);
+    }
+
+    static Map<String, List<String>> collectRuntimeRegistries(Set<String> expectedMods) {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        String[][] mappings = new String[][] {
+            {"block", "BLOCK"},
+            {"item", "ITEM"},
+            {"block_entity_type", "BLOCK_ENTITY_TYPE"},
+            {"entity_type", "ENTITY_TYPE"},
+            {"menu", "MENU"},
+            {"creative_mode_tab", "CREATIVE_MODE_TAB"},
+            {"recipe_type", "RECIPE_TYPE"},
+            {"recipe_serializer", "RECIPE_SERIALIZER"},
+            {"sound_event", "SOUND_EVENT"},
+            {"fluid", "FLUID"},
+        };
+        Class<?> regHolder = null;
+        for (String clsName : new String[] {
+            "net.minecraft.core.registries.BuiltInRegistries",
+            "net.minecraft.core.Registry",
+            "net.minecraft.util.registry.Registry",
+        }) {
+            try {
+                regHolder = Class.forName(clsName);
+                break;
+            } catch (Throwable ignored) {}
+        }
+        for (String[] pair : mappings) {
+            List<String> ids = new ArrayList<>();
+            if (regHolder != null) {
+                try {
+                    Field f = regHolder.getField(pair[1]);
+                    Object regObj = f.get(null);
+                    if (regObj instanceof Iterable<?>) {
+                        Method getKey = regObj.getClass().getMethod("getKey", Object.class);
+                        for (Object entry : (Iterable<?>) regObj) {
+                            Object key = getKey.invoke(regObj, entry);
+                            if (key != null) {
+                                String full = key.toString();
+                                int idx = full.indexOf(':');
+                                String ns = idx > 0 ? full.substring(0, idx) : "minecraft";
+                                if (matchesNamespaces(ns, expectedMods)) ids.add(full);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            Collections.sort(ids);
+            out.put(pair[0], ids);
+        }
+        return out;
+    }
+
+    static void addError(List<Map<String, String>> errors, String registry, String id, String phase, Throwable exc) {
+        Map<String, String> row = new LinkedHashMap<>();
+        row.put("registry", registry == null ? "" : registry);
+        row.put("id", id == null ? "" : id);
+        row.put("phase", phase == null ? "" : phase);
+        row.put("exception", exc == null ? "" : exc.getClass().getName());
+        String msg = exc == null || exc.getMessage() == null ? "" : exc.getMessage();
+        row.put("message", msg.length() > 512 ? msg.substring(0, 512) : msg);
+        errors.add(row);
+    }
+
+    static void emitReport(
+        String side, String executionId, String nonce, boolean passed, boolean reachedTitle,
+        List<String> loadedMods, List<String> missingMods, Map<String, List<String>> runtimeRegistries,
+        Map<String, Integer> exercisedCounts, List<Map<String, String>> errors
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("MODPORT_NEOFORGE_PROBE {\"schema_version\":1,\"kind\":\"neoforge_probe_report\"");
+        sb.append(",\"side\":").append(q(side)).append(",\"execution_id\":").append(q(executionId));
+        sb.append(",\"nonce\":").append(q(nonce)).append(",\"status\":").append(q(passed ? "passed" : "failed"));
+        sb.append(",\"reached_title\":").append(reachedTitle).append(",\"acceptance_evidence\":false");
+        sb.append(",\"loaded_mods\":").append(jsonList(loadedMods)).append(",\"missing_mods\":").append(jsonList(missingMods));
+        sb.append(",\"runtime_registries\":{");
+        boolean fr = true;
+        for (Map.Entry<String, List<String>> e : runtimeRegistries.entrySet()) {
+            if (!fr) sb.append(',');
+            fr = false;
+            sb.append(q(e.getKey())).append(':').append(jsonList(e.getValue()));
+        }
+        sb.append("},\"exercised_counts\":{");
+        boolean fc = true;
+        for (Map.Entry<String, Integer> e : exercisedCounts.entrySet()) {
+            if (!fc) sb.append(',');
+            fc = false;
+            sb.append(q(e.getKey())).append(':').append(e.getValue());
+        }
+        sb.append("},\"errors\":[");
+        for (int i = 0; i < errors.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append('{');
+            boolean ff = true;
+            for (Map.Entry<String, String> fld : errors.get(i).entrySet()) {
+                if (!ff) sb.append(',');
+                ff = false;
+                sb.append(q(fld.getKey())).append(':').append(q(fld.getValue()));
+            }
+            sb.append('}');
+        }
+        sb.append("]}");
+        System.out.println(sb.toString());
+        System.out.flush();
+    }
+
+    static String jsonList(List<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(q(values.get(i)));
+        }
+        return sb.append(']').toString();
+    }
+
+    static String q(String value) {
+        if (value == null) value = "";
+        StringBuilder sb = new StringBuilder("\"");
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || c == '\\') sb.append('\\').append(c);
+            else if (c < 32) sb.append(String.format("\\u%04x", (int) c));
+            else sb.append(c);
+        }
+        return sb.append('"').toString();
+    }
+}
+"""
+
+PROBE_FORGE_CLIENT_JAVA = r"""package modport.probe;
+
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import modport.harness.ClientDiagnostics;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.TitleScreen;
+
+public final class ModPortProbeClient {
+    private static volatile ClientDiagnostics diagnostics;
+    private static volatile int titleTicks;
+    private static volatile boolean finished;
+    private static ScheduledExecutorService poller;
+
+    static {
+        if ("client".equals(System.getProperty("modport.probe.side", ""))) {
+            poller = Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "modport-forge-client-probe");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+            poller.scheduleAtFixedRate(new Runnable() {
+                @Override public void run() {
+                    try {
+                        final Minecraft mc = Minecraft.getInstance();
+                        if (mc != null) {
+                            mc.execute(new Runnable() {
+                                @Override public void run() { tick(mc); }
+                            });
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, 800L, 300L, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static ClientDiagnostics ensureDiagnostics() {
+        if (diagnostics == null) {
+            String execId = System.getProperty("modport.probe.executionId", "probe-client");
+            Map<String, Long> deadlines = new HashMap<>();
+            deadlines.put("startup", 60_000L);
+            deadlines.put("resource_loading", 120_000L);
+            deadlines.put("onboarding", 30_000L);
+            deadlines.put("title", 30_000L);
+            deadlines.put("world_creation", 30_000L);
+            deadlines.put("world_ready", 30_000L);
+            deadlines.put("characterization", 30_000L);
+            deadlines.put("resource_reload", 30_000L);
+            deadlines.put("finished", 30_000L);
+            diagnostics = new ClientDiagnostics(execId, System.out, 180_000L, deadlines);
+        }
+        return diagnostics;
+    }
+
+    private static Object getScreen(Minecraft mc) {
+        try { return mc.screen; } catch (Throwable ignored) {}
+        try {
+            Field f = Minecraft.class.getDeclaredField("currentScreen");
+            f.setAccessible(true);
+            return f.get(mc);
+        } catch (Throwable ignored) { return null; }
+    }
+
+    private static void tick(Minecraft mc) {
+        if (finished) return;
+        ClientDiagnostics diag = ensureDiagnostics();
+        Object scrObj = getScreen(mc);
+        String screen = scrObj == null ? "" : scrObj.getClass().getName();
+        String overlay = mc.getOverlay() == null ? "" : mc.getOverlay().getClass().getName();
+        boolean hasWorld = mc.level != null;
+        boolean hasPlayer = mc.player != null;
+
+        if (mc.getOverlay() != null) {
+            diag.enter("resource_loading");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) finishFailed(mc, "client_resource_loading_timeout", "resource overlay exceeded deadline");
+            return;
+        }
+        if (scrObj instanceof TitleScreen) {
+            diag.enter("title");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            if (diag.stopped()) {
+                finishFailed(mc, "client_title_timeout", "title settle exceeded deadline");
+                return;
+            }
+            if (++titleTicks >= 3) runTitleProbe(mc, diag, screen, overlay, hasWorld, hasPlayer);
+            return;
+        }
+        diag.observe(screen, overlay, hasWorld, hasPlayer);
+        if (diag.stopped()) finishFailed(mc, "client_startup_timeout", "client did not reach TitleScreen");
+    }
+
+    private static void runTitleProbe(Minecraft mc, ClientDiagnostics diag, String screen, String overlay, boolean hasWorld, boolean hasPlayer) {
+        finished = true;
+        if (poller != null) poller.shutdownNow();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        List<Map<String, String>> errors = new ArrayList<>();
+        Map<String, Integer> exercisedCounts = new LinkedHashMap<>();
+        diag.enter("characterization");
+        try {
+            ModPortProbeMod.probeModList(expectedMods, loadedMods, missingMods);
+            Map<String, List<String>> runtimeRegistries = ModPortProbeMod.collectRuntimeRegistries(expectedMods);
+            List<String> items = runtimeRegistries.get("item");
+            List<String> tabs = runtimeRegistries.get("creative_mode_tab");
+            exercisedCounts.put("items", items == null ? 0 : items.size());
+            exercisedCounts.put("creative_tabs", tabs == null ? 0 : tabs.size());
+            diag.completedTest("forge_client_probe");
+            diag.enter("finished");
+            diag.observe(screen, overlay, hasWorld, hasPlayer);
+            boolean ok = missingMods.isEmpty() && errors.isEmpty() && !diag.stopped();
+            ModPortProbeMod.emitReport("client", executionId, nonce, ok, true, loadedMods, missingMods,
+                    runtimeRegistries, exercisedCounts, errors);
+        } catch (Throwable fatal) {
+            ModPortProbeMod.addError(errors, "client", ModPortProbeMod.PROBE_MOD_ID, "title_probe", fatal);
+            ModPortProbeMod.emitReport("client", executionId, nonce, false, true, loadedMods, missingMods,
+                    Collections.<String, List<String>>emptyMap(), exercisedCounts, errors);
+        } finally {
+            mc.stop();
+        }
+    }
+
+    private static void finishFailed(Minecraft mc, String code, String message) {
+        finished = true;
+        if (poller != null) poller.shutdownNow();
+        String executionId = System.getProperty("modport.probe.executionId", "");
+        String nonce = System.getProperty("modport.probe.nonce", "");
+        Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
+        List<String> loadedMods = new ArrayList<>();
+        List<String> missingMods = new ArrayList<>();
+        try { ModPortProbeMod.probeModList(expectedMods, loadedMods, missingMods); } catch (Throwable ignored) {}
+        List<Map<String, String>> errors = new ArrayList<>();
+        ModPortProbeMod.addError(errors, "client", ModPortProbeMod.PROBE_MOD_ID, code, new IllegalStateException(message));
+        ModPortProbeMod.emitReport("client", executionId, nonce, false, false, loadedMods, missingMods,
+                Collections.<String, List<String>>emptyMap(), Collections.<String, Integer>emptyMap(), errors);
+        mc.stop();
+    }
+}
+"""
 
 
 def _safe_execution_token(execution_id: str) -> str:
@@ -1232,20 +2751,87 @@ def _sandbox_wiring_path(root: Path, relative_under_wiring: str) -> str:
     return "/modport-wiring/" + relative_under_wiring.lstrip("/")
 
 
-def stage_probe_support(root: Path, execution_id: str) -> dict[str, str]:
-    """Stage host-owned generic probe Java sources and descriptor into harness-wiring."""
+def _select_probe_templates(
+    *,
+    target_loader: str = "neoforge",
+    target_minecraft: str | None = None,
+) -> dict[str, str]:
+    loader = normalize_loader(target_loader)
+    if loader == "fabric":
+        return {
+            "src/modport/probe/ModPortProbeMod.java": PROBE_FABRIC_SERVER_JAVA,
+            "src/modport/probe/ModPortProbeClient.java": PROBE_FABRIC_CLIENT_JAVA,
+            "resources/fabric.mod.json": PROBE_FABRIC_MOD_JSON,
+        }
+    if loader == "forge":
+        return {
+            "src/modport/probe/ModPortProbeMod.java": PROBE_FORGE_SERVER_JAVA,
+            "src/modport/probe/ModPortProbeClient.java": PROBE_FORGE_CLIENT_JAVA,
+            "resources/META-INF/mods.toml": PROBE_FORGE_MODS_TOML,
+        }
+    if is_mc_26_or_modern_identifier_era(target_minecraft):
+        return {
+            "src/modport/probe/ModPortProbeMod.java": PROBE_SERVER_JAVA,
+            "src/modport/probe/ModPortProbeClient.java": PROBE_CLIENT_JAVA,
+            "resources/META-INF/neoforge.mods.toml": PROBE_MODS_TOML,
+        }
+    return {
+        "src/modport/probe/ModPortProbeMod.java": PROBE_SERVER_JAVA_LEGACY_NEOFORGE,
+        "src/modport/probe/ModPortProbeClient.java": PROBE_CLIENT_JAVA_LEGACY_NEOFORGE,
+        "resources/META-INF/neoforge.mods.toml": PROBE_MODS_TOML,
+    }
+
+
+def _load_locked_probe_files_if_present(
+    root: Path,
+    *,
+    target_loader: str = "neoforge",
+) -> dict[str, str] | None:
+    locked_dir = root / "artifacts" / "harness-wiring" / "locked-probe"
+    if not locked_dir.is_dir() or locked_dir.is_symlink():
+        return None
+    resolved_locked = locked_dir.resolve()
+    files: dict[str, str] = {}
+    for rel in expected_probe_files(target_loader):
+        fp = locked_dir / rel
+        if not fp.is_file() or fp.is_symlink() or not fp.resolve().is_relative_to(resolved_locked):
+            return None
+        try:
+            files[rel] = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+    return files
+
+
+def stage_probe_support(
+    root: Path,
+    execution_id: str,
+    *,
+    target_loader: str = "neoforge",
+    target_minecraft: str | None = None,
+    probe_files: Mapping[str, str] | None = None,
+    use_locked_probe: bool = True,
+) -> dict[str, str]:
+    """Stage host-owned or host-locked probe Java sources and descriptor into harness-wiring."""
     safe_id = _safe_execution_token(execution_id)
     wiring_root = root / "artifacts" / "harness-wiring"
     wiring_root.mkdir(parents=True, exist_ok=True)
     probe_dir = wiring_root / f"neoforge-probe-{safe_id}"
-    if probe_dir.is_symlink() or any(p.is_symlink() for p in probe_dir.rglob("*")) if probe_dir.exists() else False:
+    if probe_dir.is_symlink() or (any(p.is_symlink() for p in probe_dir.rglob("*")) if probe_dir.exists() else False):
         raise ValueError("unsafe neoforge probe support directory")
     support_files = client_harness_support_files()
+    if probe_files is not None:
+        templates = {str(k): str(v) for k, v in probe_files.items()}
+        probe_source = "explicit"
+    elif use_locked_probe and (locked := _load_locked_probe_files_if_present(root, target_loader=target_loader)) is not None:
+        templates = locked
+        probe_source = "locked"
+    else:
+        templates = _select_probe_templates(target_loader=target_loader, target_minecraft=target_minecraft)
+        probe_source = "template"
     staged_files = {
         "src/modport/harness/ClientDiagnostics.java": support_files["modport/harness/ClientDiagnostics.java"],
-        "src/modport/probe/ModPortProbeMod.java": PROBE_SERVER_JAVA,
-        "src/modport/probe/ModPortProbeClient.java": PROBE_CLIENT_JAVA,
-        "resources/META-INF/neoforge.mods.toml": PROBE_MODS_TOML,
+        **templates,
     }
     for rel, content in staged_files.items():
         target = probe_dir / rel
@@ -1257,6 +2843,7 @@ def stage_probe_support(root: Path, execution_id: str) -> dict[str, str]:
         "sandbox_dir": _sandbox_wiring_path(root, rel_dir),
         "sandbox_src_dir": _sandbox_wiring_path(root, rel_dir + "/src"),
         "sandbox_resources_dir": _sandbox_wiring_path(root, rel_dir + "/resources"),
+        "probe_source": probe_source,
     }
 
 
@@ -1280,8 +2867,12 @@ def build_probe_init_script(
     sandbox_src_dir: str,
     sandbox_resources_dir: str,
     binary_classes_sandbox_path: str | None = None,
+    target_loader: str = "neoforge",
+    target_minecraft: str | None = None,
 ) -> str:
-    """Return a Gradle init script that compiles the probe JAR and wires NeoForge runs."""
+    """Return a Gradle init script that compiles the probe JAR and wires loader runs."""
+    del target_minecraft
+    loader = normalize_loader(target_loader)
     if side not in {"server", "client"}:
         raise ValueError(f"unsupported NeoForge probe side: {side!r}")
     expected_csv = ",".join(str(m).strip() for m in expected_mods if str(m).strip())
@@ -1297,25 +2888,33 @@ def build_probe_init_script(
     p.sourceSets.test.java.setSrcDirs([])
     p.sourceSets.main.output.classesDirs.setFrom(binaryFiles)
     p.sourceSets.main.output.resourcesDir = p.file({bpath})
-    p.tasks.named('compileJava').configure {{ t -> t.enabled = false }}
-    p.tasks.named('processResources').configure {{ t -> t.enabled = false }}
+    p.tasks.matching {{ it.name in ['compileJava', 'compileKotlin', 'processResources'] }}.configureEach {{ t -> t.enabled = false }}
     p.tasks.withType(org.gradle.jvm.tasks.Jar).configureEach {{ t ->
         if (t.name != 'modportProbeJar') t.enabled = false
     }}
 """
 
-    return f"""// Host-owned NeoForge {side} probe wiring (do not edit in worktree).
+    return f"""// Host-owned {loader} {side} probe wiring (do not edit in worktree).
 gradle.projectsEvaluated {{
-    def p = rootProject
-    if (!p.plugins.hasPlugin('java')) {{
-        throw new GradleException('NeoForge probe requires a root Java project')
+    def allOrdered = [rootProject] + rootProject.subprojects.toList().sort {{ it.path }}
+    def p = allOrdered.find {{ proj ->
+        proj.plugins.hasPlugin('java') && (
+            proj.extensions.findByName('neoForge') != null ||
+            proj.extensions.findByName('loom') != null ||
+            proj.extensions.findByName('minecraft') != null ||
+            proj.extensions.findByName('runs') != null
+        )
+    }} ?: allOrdered.find {{ it.plugins.hasPlugin('java') }}
+    if (p == null) {{
+        throw new GradleException('Runtime probe requires at least one Java project')
     }}
 {binary_block}
     def probeClassesDir = p.layout.buildDirectory.dir('modport-probe/classes')
     def probeJarFile = p.layout.buildDirectory.file('modport-probe/modport-probe.jar')
 
     def compileProbe = p.tasks.register('compileModportProbeJava', org.gradle.api.tasks.compile.JavaCompile) {{ t ->
-        t.source = p.fileTree({groovy_literal(sandbox_src_dir)})
+        t.dependsOn(p.tasks.named('compileJava'), p.tasks.named('processResources'))
+        t.source = p.fileTree({groovy_literal(sandbox_src_dir)}){" { exclude '**/ModPortProbeClient.java' }" if side == "server" else ""}
         t.classpath = p.sourceSets.main.compileClasspath + p.sourceSets.main.output.classesDirs
         t.destinationDirectory.set(probeClassesDir)
         def javaExt = p.extensions.findByType(org.gradle.api.plugins.JavaPluginExtension)
@@ -1345,13 +2944,17 @@ gradle.projectsEvaluated {{
         }}
     }}
 
+    def applyProbeProps = {{ runObj ->
+        runObj.systemProperty('modport.probe.side', {groovy_literal(side)})
+        runObj.systemProperty('modport.probe.executionId', {groovy_literal(execution_id)})
+        runObj.systemProperty('modport.probe.nonce', {groovy_literal(nonce)})
+        runObj.systemProperty('modport.probe.expectedMods', {groovy_literal(expected_csv)})
+    }}
+
     def neoforge = p.extensions.findByName('neoForge')
     if (neoforge != null) {{
         neoforge.runs.configureEach {{ run ->
-            run.systemProperty('modport.probe.side', {groovy_literal(side)})
-            run.systemProperty('modport.probe.executionId', {groovy_literal(execution_id)})
-            run.systemProperty('modport.probe.nonce', {groovy_literal(nonce)})
-            run.systemProperty('modport.probe.expectedMods', {groovy_literal(expected_csv)})
+            applyProbeProps(run)
             if ({groovy_literal(side)} == 'server') {{
                 try {{
                     def cur = run.programArguments.getOrElse([])
@@ -1361,14 +2964,45 @@ gradle.projectsEvaluated {{
         }}
     }}
 
+    def loom = p.extensions.findByName('loom')
+    if (loom != null) {{
+        try {{
+            loom.runs.configureEach {{ run ->
+                try {{
+                    if (run.metaClass.respondsTo(run, 'property', String, String)) {{
+                        run.property('modport.probe.side', {groovy_literal(side)})
+                        run.property('modport.probe.executionId', {groovy_literal(execution_id)})
+                        run.property('modport.probe.nonce', {groovy_literal(nonce)})
+                        run.property('modport.probe.expectedMods', {groovy_literal(expected_csv)})
+                        run.property('fabric.addMods', probeJarFile.get().asFile.absolutePath)
+                    }}
+                    if ({groovy_literal(side)} == 'server' && run.metaClass.respondsTo(run, 'programArg', String)) {{
+                        run.programArg('--nogui')
+                    }}
+                }} catch (Throwable ignored) {{}}
+            }}
+        }} catch (Throwable ignored) {{}}
+    }}
+
+    def mcExt = p.extensions.findByName('minecraft')
+    if (mcExt != null && mcExt.hasProperty('runs')) {{
+        try {{
+            mcExt.runs.configureEach {{ run ->
+                try {{
+                    if (run.metaClass.respondsTo(run, 'property', String, String)) {{
+                        run.property('modport.probe.side', {groovy_literal(side)})
+                        run.property('modport.probe.executionId', {groovy_literal(execution_id)})
+                        run.property('modport.probe.nonce', {groovy_literal(nonce)})
+                        run.property('modport.probe.expectedMods', {groovy_literal(expected_csv)})
+                    }}
+                }} catch (Throwable ignored) {{}}
+            }}
+        }} catch (Throwable ignored) {{}}
+    }}
+
     def legacyRuns = p.extensions.findByName('runs')
     if (legacyRuns != null) {{
-        legacyRuns.configureEach {{ run ->
-            run.systemProperty('modport.probe.side', {groovy_literal(side)})
-            run.systemProperty('modport.probe.executionId', {groovy_literal(execution_id)})
-            run.systemProperty('modport.probe.nonce', {groovy_literal(nonce)})
-            run.systemProperty('modport.probe.expectedMods', {groovy_literal(expected_csv)})
-        }}
+        legacyRuns.configureEach {{ run -> applyProbeProps(run) }}
     }}
 
     p.tasks.matching {{ it.name == {groovy_literal(target_run_name)} }}.configureEach {{ t ->
@@ -1379,15 +3013,30 @@ gradle.projectsEvaluated {{
             t.systemProperty('modport.probe.executionId', {groovy_literal(execution_id)})
             t.systemProperty('modport.probe.nonce', {groovy_literal(nonce)})
             t.systemProperty('modport.probe.expectedMods', {groovy_literal(expected_csv)})
+            if (loom != null) {{
+                t.systemProperty('fabric.addMods', probeJarFile.get().asFile.absolutePath)
+            }}
         }}
         t.doFirst {{
+            String hostRuntimeDir = System.getenv('MODPORT_TARGET_RUNTIME_DIR')
             File gameDir = null
             if (t.hasProperty('gameDirectory') && t.gameDirectory != null && t.gameDirectory.present) {{
                 gameDir = t.gameDirectory.get().asFile
+            }} else if (hostRuntimeDir != null && !hostRuntimeDir.trim().isEmpty()) {{
+                gameDir = new File(hostRuntimeDir.trim(), 'games/' + java.net.URLEncoder.encode(t.name, 'UTF-8'))
+                if (t.hasProperty('workingDir')) {{
+                    t.workingDir = gameDir
+                }}
             }} else if (t.hasProperty('workingDir') && t.workingDir != null) {{
                 gameDir = t.workingDir
             }} else {{
                 gameDir = p.file('run')
+            }}
+            if (hostRuntimeDir != null && !hostRuntimeDir.trim().isEmpty() && gameDir != null && gameDir.toPath().startsWith(p.projectDir.toPath())) {{
+                gameDir = new File(hostRuntimeDir.trim(), 'games/' + java.net.URLEncoder.encode(t.name, 'UTF-8'))
+                if (t.hasProperty('workingDir')) {{
+                    t.workingDir = gameDir
+                }}
             }}
             gameDir.mkdirs()
             activeProbeGameDirs.add(gameDir)
@@ -1399,6 +3048,12 @@ gradle.projectsEvaluated {{
             File srcJar = probeJarFile.get().asFile
             File dstJar = new File(modsDir, 'modport-probe.jar')
             java.nio.file.Files.copy(srcJar.toPath(), dstJar.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }}
+    }}
+
+    if (p != rootProject && rootProject.tasks.findByName({groovy_literal(target_run_name)}) == null) {{
+        rootProject.tasks.register({groovy_literal(target_run_name)}) {{ rt ->
+            rt.dependsOn(p.tasks.named({groovy_literal(target_run_name)}))
         }}
     }}
 }}
@@ -1441,7 +3096,12 @@ def parse_probe_report(
     return matched
 
 
-def scan_log_resource_errors(log_text: str, mod_ids: Sequence[str]) -> list[str]:
+def scan_log_resource_errors(
+    log_text: str,
+    mod_ids: Sequence[str],
+    *,
+    fatal_only: bool = False,
+) -> list[str]:
     """Scan NeoForge process output for fatal crashes or mod-owned resource load errors."""
     namespaces = {str(m).strip().lower() for m in mod_ids if str(m).strip()}
     findings: list[str] = []
@@ -1451,6 +3111,8 @@ def scan_log_resource_errors(log_text: str, mod_ids: Sequence[str]) -> list[str]
         if not stripped or PROBE_MARKER_PREFIX in stripped or "MODPORT_CLIENT_STATE " in stripped:
             continue
         for label, pattern in _RESOURCE_ERROR_PATTERNS:
+            if fatal_only and label != "fatal_uncaught_exception":
+                continue
             if not pattern.search(stripped):
                 continue
             if label != "fatal_uncaught_exception" and namespaces:
@@ -1493,6 +3155,12 @@ def _run_probe_side(
     runtime_selection: Mapping[str, Any] | None = None,
     timeout_seconds: float = 1800.0,
     cancel_check: Any = None,
+    probe_files: Mapping[str, str] | None = None,
+    use_locked_probe: bool = True,
+    extra_init_gradle: str = "",
+    log_path_override: Path | None = None,
+    write_workspace_summary: bool = True,
+    fatal_only_log_scan: bool = False,
 ) -> dict[str, Any]:
     from .build_environment import _exec, _locked_java_executable, _locked_java_home, _sandboxed_build_command
 
@@ -1507,8 +3175,27 @@ def _run_probe_side(
         }
 
     expected = _default_mod_ids(mod_ids, manifest)
+    target_loader = (
+        getattr(manifest, "effective_target_loader", None)
+        or (manifest.get("target_loader") if isinstance(manifest, Mapping) else None)
+        or (getattr(getattr(manifest, "request", None), "target_loader", None))
+        or "neoforge"
+    )
+    target_loader = normalize_loader(str(target_loader))
+    target_mc = (
+        getattr(manifest, "minecraft_version", None)
+        or (manifest.get("minecraft_version") if isinstance(manifest, Mapping) else None)
+        or getattr(getattr(manifest, "request", None), "target_minecraft", None)
+    )
     nonce = secrets.token_hex(24)
-    staged = stage_probe_support(root, execution_id)
+    staged = stage_probe_support(
+        root,
+        execution_id,
+        target_loader=target_loader,
+        target_minecraft=target_mc,
+        probe_files=probe_files,
+        use_locked_probe=use_locked_probe,
+    )
     launch_script = _stage_client_launch_support(root, execution_id) if side == "client" else None
     binary_sandbox = (str(binary_classes_dir.resolve()) if os.name == "nt" else "/modport-artifact/classes") if binary_classes_dir is not None else None
     init_text = build_probe_init_script(
@@ -1519,7 +3206,11 @@ def _run_probe_side(
         sandbox_src_dir=staged["sandbox_src_dir"],
         sandbox_resources_dir=staged["sandbox_resources_dir"],
         binary_classes_sandbox_path=binary_sandbox,
+        target_loader=target_loader,
+        target_minecraft=target_mc,
     )
+    if extra_init_gradle:
+        init_text = init_text + "\n" + extra_init_gradle
     init_name = f"{_safe_execution_token(execution_id)}-{side}-probe.init.gradle"
     init_path = root / "artifacts" / "harness-wiring" / init_name
     atomic_write(init_path, init_text.encode("utf-8"))
@@ -1532,23 +3223,41 @@ def _run_probe_side(
     gradle = ["bash", "/workspace/gradlew", "--no-daemon", "--no-configuration-cache", "--init-script", init_arg, *tasks]
     workload = ["python3", "-I", str(launch_script), "--timeout", str(min(900.0, float(timeout_seconds))), "--", *gradle] if side == "client" else gradle
 
-    log_path = root / "logs" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.log"
+    eff_root = Path(root).resolve()
+    manifest_doc = (
+        manifest.to_dict()
+        if hasattr(manifest, "to_dict") and callable(manifest.to_dict)
+        else (dict(manifest) if isinstance(manifest, Mapping) else None)
+    )
+    probe_opts: dict[str, Any] = {}
+    if runtime_selection is not None:
+        probe_opts["target_runtime_selection"] = dict(runtime_selection)
+    probe_operation = {
+        "stage_id": "target_verify",
+        "run_dir": str(eff_root),
+        "command_id": execution_id,
+        "payload": {"locked_manifest": manifest_doc} if manifest_doc is not None else {},
+        "options": probe_opts,
+    }
+    log_path = log_path_override if log_path_override is not None else (eff_root / "logs" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.log")
     timed_out = False
     try:
-        java_home = _locked_java_executable(root, manifest).parent.parent if getattr(manifest, "java_toolchain", None) else _locked_java_home(root)
+        java_home = _locked_java_executable(eff_root, manifest).parent.parent if getattr(manifest, "java_toolchain", None) else _locked_java_home(eff_root)
         args = _sandboxed_build_command(
-            root,
+            eff_root,
             workspace,
             workload,
             cache_name=cache_name,
             java_home=java_home,
+            readonly_workspace=True,
+            operation=probe_operation,
             timeout_seconds=float(timeout_seconds),
             environment={"MODPORT_EXECUTION_ID": execution_id},
             artifact_runtime_directory=(binary_classes_dir.parent if binary_classes_dir is not None else None),
             artifact_init_script=(init_path if binary_classes_dir is not None else None),
             runtime_selection=runtime_selection,
         )
-        completed = _exec(args, cwd=root, log=log_path, timeout=float(timeout_seconds), cancel_check=cancel_check)
+        completed = _exec(args, cwd=eff_root, log=log_path, timeout=float(timeout_seconds), cancel_check=cancel_check)
     except TimeoutError:
         return {
             "status": "failed",
@@ -1587,6 +3296,8 @@ def _run_probe_side(
         log_path=log_path,
         include_client_diagnostics=(side == "client"),
         package_index=package_index,
+        write_workspace_summary=write_workspace_summary,
+        fatal_only_log_scan=fatal_only_log_scan,
     )
 
 
@@ -1604,6 +3315,12 @@ def run_server_probe(
     runtime_selection: Mapping[str, Any] | None = None,
     timeout_seconds: float = 1800.0,
     cancel_check: Any = None,
+    probe_files: Mapping[str, str] | None = None,
+    use_locked_probe: bool = True,
+    extra_init_gradle: str = "",
+    log_path_override: Path | None = None,
+    write_workspace_summary: bool = True,
+    fatal_only_log_scan: bool = False,
 ) -> dict[str, Any]:
     """Run headless `runServer` with the generic NeoForge probe (+ optional runGameTestServer)."""
     return _run_probe_side(
@@ -1620,6 +3337,12 @@ def run_server_probe(
         runtime_selection=runtime_selection,
         timeout_seconds=timeout_seconds,
         cancel_check=cancel_check,
+        probe_files=probe_files,
+        use_locked_probe=use_locked_probe,
+        extra_init_gradle=extra_init_gradle,
+        log_path_override=log_path_override,
+        write_workspace_summary=write_workspace_summary,
+        fatal_only_log_scan=fatal_only_log_scan,
     )
 
 
@@ -1636,6 +3359,12 @@ def run_client_probe(
     runtime_selection: Mapping[str, Any] | None = None,
     timeout_seconds: float = 1800.0,
     cancel_check: Any = None,
+    probe_files: Mapping[str, str] | None = None,
+    use_locked_probe: bool = True,
+    extra_init_gradle: str = "",
+    log_path_override: Path | None = None,
+    write_workspace_summary: bool = True,
+    fatal_only_log_scan: bool = False,
 ) -> dict[str, Any]:
     """Launch `runClient` under virtual Xvfb display hosting with the generic client probe."""
     return _run_probe_side(
@@ -1651,6 +3380,12 @@ def run_client_probe(
         runtime_selection=runtime_selection,
         timeout_seconds=timeout_seconds,
         cancel_check=cancel_check,
+        probe_files=probe_files,
+        use_locked_probe=use_locked_probe,
+        extra_init_gradle=extra_init_gradle,
+        log_path_override=log_path_override,
+        write_workspace_summary=write_workspace_summary,
+        fatal_only_log_scan=fatal_only_log_scan,
     )
 
 
@@ -1667,6 +3402,8 @@ def _summarize_probe_result(
     log_path: Path,
     include_client_diagnostics: bool,
     package_index: int | None = None,
+    write_workspace_summary: bool = True,
+    fatal_only_log_scan: bool = False,
 ) -> dict[str, Any]:
     log_text = completed.stdout or ""
     report_errors: list[str] = []
@@ -1676,19 +3413,26 @@ def _summarize_probe_result(
     except ValueError as exc:
         report_errors.append(str(exc))
 
-    resource_errors = scan_log_resource_errors(log_text, expected_mods)
+    resource_errors = scan_log_resource_errors(log_text, expected_mods, fatal_only=fatal_only_log_scan)
     env_diag = parse_environment_report(log_text, execution_id=execution_id) if include_client_diagnostics else None
     client_diag = collect_client_diagnostics(log_text, execution_id=execution_id) if include_client_diagnostics else None
 
+    effective_missing_mods: list[str] = []
     if parsed is not None:
-        if parsed.get("missing_mods"):
-            report_errors.append(f"missing expected mods in ModList: {parsed['missing_mods']}")
+        loaded_set = {str(m).strip() for m in (parsed.get("loaded_mods") or ()) if str(m).strip()}
+        reported_missing = [str(m).strip() for m in (parsed.get("missing_mods") or ()) if str(m).strip()]
+        unreported_missing = [m for m in expected_mods if m not in loaded_set and m not in reported_missing]
+        effective_missing_mods = [*reported_missing, *unreported_missing]
+        if effective_missing_mods:
+            report_errors.append(f"missing expected mods in ModList: {effective_missing_mods}")
         if parsed.get("errors"):
-            report_errors.extend(
-                f"{row.get('registry')}:{row.get('id')} ({row.get('phase')}): {row.get('exception')}: {row.get('message')}"
-                for row in parsed["errors"]
-                if isinstance(row, Mapping)
-            )
+            for row in parsed["errors"]:
+                if isinstance(row, Mapping):
+                    report_errors.append(
+                        f"{row.get('registry')}:{row.get('id')} ({row.get('phase')}): {row.get('exception')}: {row.get('message')}"
+                    )
+                elif row is not None and str(row).strip():
+                    report_errors.append(str(row).strip())
         if parsed.get("status") != "passed" and not report_errors:
             report_errors.append(f"NeoForge {side} probe reported failed status")
         if side == "client" and not parsed.get("reached_title"):
@@ -1714,7 +3458,7 @@ def _summarize_probe_result(
         "process_executed": True,
         "expected_mods": list(expected_mods),
         "loaded_mods": list(parsed.get("loaded_mods", [])) if parsed else [],
-        "missing_mods": list(parsed.get("missing_mods", [])) if parsed else list(expected_mods),
+        "missing_mods": effective_missing_mods if parsed else list(expected_mods),
         "runtime_registries": dict(parsed.get("runtime_registries", {})) if parsed else {},
         "exercised_counts": dict(parsed.get("exercised_counts", {})) if parsed else {},
         "errors": all_errors,
@@ -1723,12 +3467,25 @@ def _summarize_probe_result(
         "acceptance_evidence": False,
     }
     if side == "client":
+        seen_stages: list[str] = []
+        if isinstance(client_diag, Mapping):
+            for rec in client_diag.get("records") or ():
+                if isinstance(rec, Mapping):
+                    st = rec.get("stage")
+                    if isinstance(st, str) and st in CLIENT_STAGES and st not in seen_stages:
+                        seen_stages.append(st)
+            last_rec = client_diag.get("last_record")
+            if isinstance(last_rec, Mapping):
+                st = last_rec.get("stage")
+                if isinstance(st, str) and st in CLIENT_STAGES and st not in seen_stages:
+                    seen_stages.append(st)
         summary["reached_title"] = bool(parsed.get("reached_title")) if parsed else False
-        summary["client_stages_seen"] = list(CLIENT_STAGES)
+        summary["client_stages_seen"] = seen_stages
         summary["client_environment"] = env_diag
         summary["client_diagnostics"] = client_diag
 
-    out_file = workspace / ".modport" / "probes" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.json"
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(out_file, (json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+    if write_workspace_summary:
+        out_file = workspace / ".modport" / "probes" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.json"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(out_file, (json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
     return summary

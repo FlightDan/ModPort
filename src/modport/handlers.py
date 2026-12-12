@@ -28,6 +28,8 @@ from .build_environment import (
 from .contracts import target_build_requirements
 from .evidence import verified_path
 from .models import LockedManifest
+from .platform_matrix import extract_declared_java_version, normalize_java_major
+from .telemetry import redact
 from .triad_contracts import run_dir_from_ctx, triad_step
 
 PENDING_VERIFICATION_SCOPES: tuple[str, ...] = (
@@ -54,6 +56,198 @@ def _write_out_json(ws: Path, rel: str, payload: Mapping[str, Any]) -> Path:
     return atomic_publish_file(ws / rel, json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=False) + "\n")
 
 
+def _bounded_failure_tail(text: str, log_path: Path | None = None, *, max_chars: int = 4000) -> str:
+    raw = str(text or "")
+    streamed_omitted_bytes = 0
+    if not raw.strip() and log_path is not None and log_path.is_file() and not log_path.is_symlink():
+        try:
+            byte_cap = max(4096, max_chars * 4)
+            file_size = log_path.stat().st_size
+            if file_size <= byte_cap * 2:
+                raw = log_path.read_text(encoding="utf-8", errors="replace")
+            else:
+                with log_path.open("rb") as fh:
+                    head_b = fh.read(byte_cap)
+                    fh.seek(max(0, file_size - byte_cap))
+                    tail_b = fh.read(byte_cap)
+                streamed_omitted_bytes = max(0, file_size - len(head_b) - len(tail_b))
+                head_s = head_b.decode("utf-8", errors="replace").rstrip("\ufffd")
+                tail_s = tail_b.decode("utf-8", errors="replace").lstrip("\ufffd")
+                half = max(1, max_chars // 2)
+                cleaned_h = redact(head_s).strip()[:half]
+                cleaned_t = redact(tail_s).strip()[-half:]
+                return f"{cleaned_h}\n... [TRUNCATED ~{streamed_omitted_bytes} bytes] ...\n{cleaned_t}"
+        except OSError:
+            raw = ""
+    cleaned = redact(raw).strip()
+    if len(cleaned) > max_chars:
+        half = max(1, max_chars // 2)
+        omitted = len(cleaned) - (2 * half)
+        cleaned = f"{cleaned[:half]}\n... [TRUNCATED {omitted} chars] ...\n{cleaned[-half:]}"
+    return cleaned
+
+
+_COMPILER_ERR_PATH_RE = re.compile(
+    r"(?m)(?:^|\s|e:\s*)(?:file://)?([^\s:]+\.(?:java|kt|scala|groovy|gradle(?:\.kts)?|json|toml|cfg|mcmeta)):(\d+)(?::\d+)?:\s*error:"
+)
+
+
+def _extract_failing_source_files(log_text: str, ws: Path, *, max_files: int = 24, max_chars: int = 1600) -> str:
+    ws_prefix = ws.resolve().as_posix().rstrip("/") + "/"
+    counts: dict[str, int] = {}
+    first_line: dict[str, str] = {}
+    ordered: list[str] = []
+    for match in _COMPILER_ERR_PATH_RE.finditer(log_text or ""):
+        raw_p, line_no = match.group(1), match.group(2)
+        norm = raw_p.replace("\\", "/")
+        if norm.startswith("/workspace/"):
+            norm = norm[len("/workspace/"):]
+        elif norm.startswith(ws_prefix):
+            norm = norm[len(ws_prefix):]
+        elif "/.modport/" in norm:
+            continue
+        elif norm.startswith("/"):
+            idx = norm.find("/src/")
+            if idx != -1:
+                norm = norm[idx + 1:]
+            else:
+                norm = norm.lstrip("/")
+        norm = norm.removeprefix("./").strip("/")
+        if not norm:
+            continue
+        if norm not in counts:
+            ordered.append(norm)
+            first_line[norm] = line_no
+            counts[norm] = 0
+        counts[norm] += 1
+    if not ordered:
+        return ""
+    items: list[str] = []
+    total_len = 0
+    for path in ordered[:max_files]:
+        entry = f"{path}:{first_line[path]} ({counts[path]})"
+        if total_len + len(entry) + 4 > max_chars and items:
+            break
+        items.append(entry)
+        total_len += len(entry) + 2
+    more = len(ordered) - len(items)
+    suffix = f", ... (+{more} more)" if more > 0 else ""
+    return f"failing_files_summary ({len(ordered)} files): " + ", ".join(items) + suffix
+
+
+def _publish_failure_diagnostic(root: Path, filename: str, content: str) -> None:
+    atomic_publish_file(root / "artifacts" / "diagnostics" / filename, redact(content))
+
+
+def _clear_failure_diagnostic(root: Path, filename: str) -> None:
+    diag_p = root / "artifacts" / "diagnostics" / filename
+    try:
+        if diag_p.exists() or diag_p.is_symlink():
+            diag_p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+_PROBE_CRASH_ANCHOR_RE = re.compile(
+    r"(?i)(?:\bCaused by:|\bInjectionError\b|\bMixinTransformerError\b|\bMixinApplyError\b|\bMixinPrepareError\b"
+    r"|\bInvalidMixinException\b|\bModLoadingException\b|\[[^\]]*/(?:ERROR|FATAL)\]|(?:^|:\d+:\s*)error:\s+|Exception in thread\b"
+    r"|\bFatalStartupException\b|\bNoClassDefFoundError\b|\bClassNotFoundException\b|\bNoSuchMethodError\b"
+    r"|\bNoSuchFieldError\b|\bBootstrapMethodError\b|\bIncompatibleClassChangeError\b"
+    r"|\bIllegalStateException\b|\bRuntimeException\b|\bCritical injection failure\b|\bFailed to create mod instance\b)"
+)
+_PROBE_ROOT_CAUSE_RE = re.compile(
+    r"(?i)(?:\bCaused by:|\bCritical injection failure\b|\bInjectionError\b|\bInvalidMixinException\b"
+    r"|\bFailed to create mod instance\b|\bNoSuchMethodError\b|\bNoSuchFieldError\b"
+    r"|\bNoClassDefFoundError\b|\bClassNotFoundException\b|\bIllegalStateException\b)"
+)
+
+
+def _extract_probe_crash_excerpt(raw_text: str, *, max_chars: int = 5000) -> str:
+    lines = (raw_text or "").splitlines()
+    if not lines:
+        return ""
+    windows: list[tuple[int, int]] = []
+    n = len(lines)
+    for idx, line in enumerate(lines):
+        if _PROBE_CRASH_ANCHOR_RE.search(line):
+            start = max(0, idx - 2)
+            end = min(n, idx + 12)
+            if windows and start <= windows[-1][1] + 1:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+    if not windows:
+        return _bounded_failure_tail(raw_text, max_chars=max_chars)
+    causal_budget = max(1200, int(max_chars * 0.72))
+    tail_budget = max(600, max_chars - causal_budget - 64)
+
+    rendered: list[tuple[int, int, int, str, bool]] = []
+    for w_idx, (start, end) in enumerate(windows):
+        chunk = redact("\n".join(lines[start:end])).strip()
+        if not chunk:
+            continue
+        rendered.append((w_idx, start, end, chunk, bool(_PROBE_ROOT_CAUSE_RE.search(chunk))))
+    if not rendered:
+        return _bounded_failure_tail(raw_text, max_chars=max_chars)
+
+    sep_cost = 7
+    total_len = sum(len(item[3]) for item in rendered) + sep_cost * max(0, len(rendered) - 1)
+    selected: list[tuple[int, int, str]] = []
+    if total_len <= causal_budget:
+        selected = [(start, end, chunk) for _w, start, end, chunk, _rc in rendered]
+    else:
+        prioritized = sorted(rendered, key=lambda item: (0 if item[4] else 1, -item[0]))
+        used = 0
+        for _w_idx, start, end, chunk, is_rc in prioritized:
+            cost = len(chunk) + (sep_cost if selected else 0)
+            if used + cost <= causal_budget:
+                selected.append((start, end, chunk))
+                used += cost
+            else:
+                rem = causal_budget - used - (sep_cost if selected else 0) - 36
+                if rem > 160 and (not selected or is_rc):
+                    selected.append((start, end, chunk[:rem] + "\n... [CAUSAL BLOCK TRUNCATED]"))
+                    break
+        selected.sort(key=lambda item: item[0])
+
+    causal_text = "\n...\n".join(item[2] for item in selected)
+    last_covered = max(item[1] for item in selected)
+    if last_covered < n:
+        tail_raw = redact("\n".join(lines[last_covered:])).strip()
+        if tail_raw:
+            tail_slice = tail_raw[-tail_budget:] if len(tail_raw) > tail_budget else tail_raw
+            return f"{causal_text}\n... [LOG TAIL] ...\n{tail_slice}"
+    return causal_text
+
+
+def _probe_failure_log_tail(root: Path, probe: Mapping[str, Any], *, max_chars: int = 5000) -> str:
+    log_rel = str(probe.get("log_path") or "").strip()
+    if not log_rel:
+        return ""
+    cand = root / log_rel
+    try:
+        if cand.is_file() and not cand.is_symlink() and cand.resolve().is_relative_to(root.resolve()):
+            size = cand.stat().st_size
+            cap = 2 * 1024 * 1024
+            if size <= cap:
+                raw = cand.read_text(encoding="utf-8", errors="replace")
+            else:
+                half = cap // 2
+                with cand.open("rb") as fh:
+                    head_b = fh.read(half)
+                    fh.seek(max(0, size - half))
+                    tail_b = fh.read(half)
+                raw = (
+                    head_b.decode("utf-8", errors="replace")
+                    + "\n... [STREAM OMITTED] ...\n"
+                    + tail_b.decode("utf-8", errors="replace")
+                )
+            return _extract_probe_crash_excerpt(raw, max_chars=max_chars)
+    except OSError:
+        return ""
+    return ""
+
+
 def _combined_gate(reports: list[dict[str, Any]]) -> dict[str, Any]:
     if not reports:
         return {"status": "failed", "errors": ["No deliverable JAR"]}
@@ -65,6 +259,89 @@ def _combined_gate(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "packages": reports,
         "errors": [err for r in reports for err in r.get("errors", [])],
     }
+
+
+def _primary_jar_index(
+    jars: list[tuple[str, Path]],
+    *,
+    mod_id: str | None,
+    target_loader: str = "neoforge",
+) -> int:
+    from .manifest_alignment import extract_jar_manifest
+
+    if len(jars) <= 1 or not mod_id:
+        return 0
+    matching: list[tuple[bool, int]] = []
+    for idx, (rel, jar_p) in enumerate(jars):
+        jm = extract_jar_manifest(jar_p, fallback_mod_id=None, target_loader=target_loader)
+        if mod_id in (jm.get("declared_mod_ids") or ()):
+            norm_rel = rel.replace("\\", "/")
+            matching.append((not norm_rel.startswith("build/libs/"), idx))
+    if matching:
+        matching.sort()
+        return matching[0][1]
+    return 0
+
+
+def _select_primary_probe_jars(
+    sealed_jars: list[tuple[str, Path]],
+    *,
+    mod_id: str | None,
+    target_loader: str = "neoforge",
+) -> list[tuple[str, Path]]:
+    if len(sealed_jars) <= 1 or not mod_id:
+        return sealed_jars
+    return [sealed_jars[_primary_jar_index(sealed_jars, mod_id=mod_id, target_loader=target_loader)]]
+
+
+def _align_packaged_jars(
+    jars: list[Path],
+    *,
+    source_manifest: Mapping[str, Any] | None,
+    target_manifest: Mapping[str, Any] | None,
+    mod_id: str | None,
+    target_minecraft: str | None,
+    target_loader: str = "neoforge",
+    runtime_registries: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    from .manifest_alignment import align_manifests, extract_jar_manifest
+
+    fallback = mod_id if len(jars) == 1 else None
+    extracted = [(jar_p, extract_jar_manifest(jar_p, fallback_mod_id=fallback, target_loader=target_loader)) for jar_p in jars]
+    primary_indices = {
+        idx for idx, (_p, jm) in enumerate(extracted)
+        if not mod_id or mod_id in (jm.get("declared_mod_ids") or ())
+    }
+    if not primary_indices:
+        primary_indices = set(range(len(extracted)))
+    reports: list[dict[str, Any]] = []
+    for idx, (_jar_p, j_man) in enumerate(extracted):
+        if idx in primary_indices:
+            reports.append(
+                align_manifests(
+                    source_manifest,
+                    target_manifest,
+                    j_man,
+                    mod_id=mod_id,
+                    runtime_registries=runtime_registries,
+                    target_minecraft=target_minecraft,
+                    target_loader=target_loader,
+                )
+            )
+        else:
+            companion_ids = list(j_man.get("declared_mod_ids") or ())
+            companion_id = str(companion_ids[0]) if companion_ids else None
+            reports.append(
+                align_manifests(
+                    {},
+                    None,
+                    j_man,
+                    mod_id=companion_id,
+                    target_minecraft=target_minecraft,
+                    target_loader=target_loader,
+                )
+            )
+    return reports
 
 
 def _has_run_data_task(workspace: Path) -> bool:
@@ -79,6 +356,14 @@ def _has_run_data_task(workspace: Path) -> bool:
 def _copy_clean_checkout(checkout_dir: Path, dest_ws: Path) -> None:
     from .local_workspace_sandbox import is_sensitive_name
 
+    def ignore_nested(directory: str, names: list[str]) -> set[str]:
+        ignored = {name for name in names if name == ".git" or is_sensitive_name(name)}
+        for name in names:
+            item = Path(directory) / name
+            if name not in ignored and item.is_symlink():
+                raise ValueError(f"source checkout contains forbidden symlink: {item.relative_to(checkout_dir)}")
+        return ignored
+
     for item in sorted(checkout_dir.iterdir()):
         if item.name in {".git", ".modport", ".sdk-workspace-id", ".AgentAppinfo"} or is_sensitive_name(item.name):
             continue
@@ -90,14 +375,33 @@ def _copy_clean_checkout(checkout_dir: Path, dest_ws: Path) -> None:
                 item,
                 target,
                 symlinks=False,
-                ignore=lambda _d, names: [n for n in names if n == ".git" or is_sensitive_name(n)],
+                ignore=ignore_nested,
             )
         elif item.is_file():
             shutil.copy2(item, target)
 
 
+def _resolve_source_commit(repo: Path, revision: str, *, from_handoff: bool, root: Path, git_env: Mapping[str, str]) -> str:
+    candidates = [revision]
+    if not from_handoff:
+        if revision.startswith("refs/heads/"):
+            candidates.append("refs/remotes/origin/" + revision.removeprefix("refs/heads/"))
+        elif not revision.startswith("refs/"):
+            candidates.append(f"refs/remotes/origin/{revision}")
+    if not revision.startswith("-"):
+        for ref in candidates:
+            resolved = _exec(
+                ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+                cwd=root, log=root / "logs" / "source-resolve.log", timeout=60, env=git_env, combine_output=False,
+            )
+            if resolved.returncode == 0:
+                return resolved.stdout.strip()
+    raise ValueError(f"source_ref_invalid: cannot resolve source revision {revision}")
+
+
 @triad_step("source")
 def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[str, Any]:
+    from .artifact_handoff import validate_handoff
     from .manifest_alignment import extract_tree_manifest
 
     ws = ctx.workspace
@@ -118,7 +422,9 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
     src_loader = str(request.get("source_loader") or "forge")
     tgt_loader = str(request.get("target_loader") or "neoforge")
 
-    if mode == "skill_generation":
+    handoff_dir = root / "artifacts" / "handoff"
+    handoff = validate_handoff(handoff_dir) if (handoff_dir / "manifest.json").is_file() else None
+    if mode == "skill_generation" and handoff is None:
         empty_sha = ctx.base_sha or ctx.git.ensure_empty_root_commit()
         src_meta = {
             "source_commit": empty_sha,
@@ -137,13 +443,9 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
             "workflow_mode": mode,
         }
 
-    from .artifact_handoff import validate_handoff
-
-    handoff_manifest_path = root / "artifacts" / "handoff" / "manifest.json"
-    handoff = validate_handoff(root / "artifacts" / "handoff") if handoff_manifest_path.is_file() else None
     repository = str(request.get("source_repository") or "").strip()
     revision = str(request.get("source_revision") or "HEAD").strip()
-    clone_source = repository if handoff is None else str(root / "artifacts" / "handoff" / handoff["repository_bundle"]["path"])
+    clone_source = repository if handoff is None else str(handoff_dir / handoff["repository_bundle"]["path"])
     if not clone_source:
         raise ValueError("invalid_request: source_repository is required")
     if handoff is None:
@@ -158,6 +460,7 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
     }
+    handoff_changed_paths: list[str] = []
     with TemporaryDirectory(prefix="modport-src-import-") as tmp:
         stage_repo = Path(tmp) / "checkout"
         clone_cmd = ["git", "clone", *(["--no-checkout"] if request.get("source_snapshot") is True else []), clone_source, str(stage_repo)]
@@ -173,24 +476,44 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
                 "* -text -filter -ident -working-tree-encoding\n", encoding="utf-8"
             )
         checkout_rev = str(handoff["source"]["target_commit"]) if handoff is not None else revision
-        rev_res = _exec(
-            ["git", "-C", str(stage_repo), "rev-parse", f"{checkout_rev}^{{commit}}"],
-            cwd=root, log=root / "logs" / "source-resolve.log", timeout=60, env=git_env,
-        )
-        if rev_res.returncode:
-            raise ValueError(f"source_ref_invalid: cannot resolve source revision {checkout_rev}")
-        commit = rev_res.stdout.strip().splitlines()[-1]
+        commit = _resolve_source_commit(stage_repo, checkout_rev, from_handoff=handoff is not None, root=root, git_env=git_env)
         co_res = _exec(
             ["git", "-C", str(stage_repo), "checkout", "--detach", commit],
             cwd=root, log=root / "logs" / "source-checkout.log", timeout=120, env=git_env,
         )
         if co_res.returncode:
             raise RuntimeError(f"source_checkout_failed: could not checkout {commit}")
-        if handoff is not None and handoff["source"].get("source_commit"):
-            ctx.git.import_repo(stage_repo, ref=str(handoff["source"]["source_commit"]), dest_ref="refs/sdk/handoff-origin")
+        source_commit = str(handoff["source"]["source_commit"]) if handoff is not None else commit
+        if handoff is not None:
+            ctx.git.import_repo(stage_repo, ref=source_commit, dest_ref="refs/sdk/handoff-origin")
         imported = ctx.git.import_repo(stage_repo, ref=commit, dest_ref="refs/sdk/source")
         ctx.base_sha = imported.head_sha
         _copy_clean_checkout(stage_repo, ws)
+        manifest_tree = ws
+        if source_commit != commit:
+            if handoff is not None:
+                diff_res = _exec(
+                    ["git", "-C", str(stage_repo), "diff", "--no-renames", "--name-only", source_commit, commit],
+                    cwd=root, log=root / "logs" / "source-handoff-diff.log", timeout=60, env=git_env, combine_output=False,
+                )
+                if diff_res.returncode == 0:
+                    handoff_changed_paths = sorted({ln.strip() for ln in (diff_res.stdout or "").splitlines() if ln.strip()})
+            # Linked worktrees share the clone's info/attributes for frozen source snapshots.
+            origin_tree = Path(tmp) / "origin"
+            checkout = _exec(
+                ["git", "-C", str(stage_repo), "worktree", "add", "--detach", str(origin_tree), source_commit],
+                cwd=root, log=root / "logs" / "source-origin-checkout.log", timeout=120, env=git_env,
+                cancel_check=ctx._cancel_check,
+            )
+            if checkout.returncode:
+                raise RuntimeError(f"source_checkout_failed: could not checkout {source_commit}")
+            manifest_tree = Path(tmp) / "clean-origin"
+            manifest_tree.mkdir()
+            _copy_clean_checkout(origin_tree, manifest_tree)
+        source_manifest = extract_tree_manifest(manifest_tree, fallback_mod_id=mod_id)
+        from .analysis_stages import detect_source_preparation
+
+        prep_doc = detect_source_preparation(manifest_tree, request)
 
     if mode == "artifact_verification":
         input_desc_p = root / "artifacts" / "artifact-input.json"
@@ -204,14 +527,62 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
             out_jar = ws / ".modport/out/handoff.jar"
             out_jar.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(str(request["handoff_jar"])), out_jar)
+    elif mode == "migration" and handoff is not None and source_commit != commit:
+        carried_plan_texts: list[str] = []
+        carried_dep_texts: list[str] = []
+        for item in handoff.get("artifacts") or ():
+            if not isinstance(item, Mapping):
+                continue
+            rel_pkg = str(item.get("path") or "")
+            src_rel = str(item.get("source_path") or "")
+            art_file = (handoff_dir / rel_pkg) if rel_pkg else None
+            if art_file is None or not art_file.is_file():
+                continue
+            if src_rel == "migration-plan.md" or src_rel.endswith("/migration-plan.md"):
+                carried_plan_texts.append(art_file.read_text(encoding="utf-8", errors="replace").strip())
+            elif src_rel == "dependency-plan.md" or src_rel.endswith("/dependency-plan.md"):
+                carried_dep_texts.append(art_file.read_text(encoding="utf-8", errors="replace").strip())
+        int_report_doc: dict[str, Any] = {
+            "schema_version": 1,
+            "handoff_candidate": True,
+            "owned_paths": ["**"],
+            "ownership_note": (
+                "Candidate handoff mode runs a single coder[__integrate__] owning '**' (all repository files directly); "
+                "historical unit names in handoff_plan_excerpt are reference context only."
+            ),
+            "development_base": source_commit,
+            "merged_head_sha": commit,
+            "integrated_units": ["handoff_candidate"],
+            "changed_paths": handoff_changed_paths,
+            "units": [{"unit": "handoff_candidate", "head_sha": commit, "changed_paths": handoff_changed_paths}],
+        }
+        carried_combined = "\n\n".join([*(t for t in carried_plan_texts if t), *(t for t in carried_dep_texts if t)])
+        if carried_combined:
+            int_report_doc["handoff_plan_excerpt"] = carried_combined[:6000]
+        _write_out_json(ws, ".modport/out/integration-report.json", int_report_doc)
+        stray_logs = [p for p in handoff_changed_paths if p.startswith("logs/") or p.endswith(".log")]
+        summary_lines = [
+            "# Candidate Artifact Handoff Plan",
+            "",
+            f"- Source commit: `{source_commit}`",
+            f"- Candidate commit: `{commit}`",
+            f"- Changed files in candidate: {len(handoff_changed_paths)}",
+        ]
+        if stray_logs:
+            summary_lines.append(
+                f"- Cleanup note: candidate tree tracks temporary log files ({', '.join(stray_logs[:10])}); "
+                "remove stray build/probe logs before packaging if unintended."
+            )
+        plan_sections = ["\n".join(summary_lines), *(t for t in carried_plan_texts if t), *(t for t in carried_dep_texts if t)]
+        atomic_publish_file(ws / ".modport/out/migration-plan.md", "\n\n---\n\n".join(plan_sections) + "\n")
 
-    source_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
-    source_commit = str(handoff["source"]["source_commit"]) if handoff is not None else commit
     evidence: dict[str, Any] = {
         "source_repository": repository,
         "requested_revision": revision,
         "source_commit": source_commit,
         "imported_commit": commit,
+        "source_loader_version": prep_doc["source_loader_version"],
+        "source_java": prep_doc["source_java"],
         "workflow_mode": mode,
         "request": request,
     }
@@ -227,16 +598,25 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
     _write_out_json(ws, ".modport/out/source.json", evidence)
     _write_out_json(ws, ".modport/out/source-manifest.json", source_manifest)
     _write_json(root / "artifacts" / "source.json", {k: v for k, v in evidence.items() if k != "request"})
+    _write_json(root / "artifacts" / "preparation.json", prep_doc)
     _write_json(root / "request.json", request)
-    return {
+    result: dict[str, Any] = {
         "mod_id": mod_id,
         "source_commit": source_commit,
+        "imported_commit": commit,
         "source_minecraft": src_mc,
         "target_minecraft": tgt_mc,
         "source_loader": src_loader,
         "target_loader": tgt_loader,
+        "source_loader_version": prep_doc["source_loader_version"],
+        "source_java": prep_doc["source_java"],
         "workflow_mode": mode,
     }
+    if handoff is not None and source_commit != commit:
+        from .goal_planning import bound_path_list
+
+        result["handoff_changed_paths"], _ = bound_path_list(handoff_changed_paths)
+    return result
 
 
 def _materialize_sealed_jars(ctx: StepContext, ws: Path) -> list[tuple[str, Path]]:
@@ -265,19 +645,43 @@ def _materialize_sealed_jars(ctx: StepContext, ws: Path) -> list[tuple[str, Path
     return materialized
 
 
-@triad_step("target_build")
-def step_target_build(
+def _extract_snapshot_artifacts(val: Any) -> Mapping[str, Any]:
+    arts = getattr(val, "artifacts", None)
+    if isinstance(arts, Mapping):
+        return arts
+    if isinstance(val, Mapping):
+        nested_b = val.get("build")
+        nested_arts = getattr(nested_b, "artifacts", None)
+        if isinstance(nested_arts, Mapping):
+            return nested_arts
+    return {}
+
+
+def _materialize_build_inputs_from_snapshot(ws: Path, build: Any) -> None:
+    arts = _extract_snapshot_artifacts(build)
+    for art_key, dest_rel in (
+        ("packaged_jars_manifest", ".modport/in/packaged-jars.json"),
+        ("manifest_alignment_report", ".modport/in/manifest-alignment-report.json"),
+        ("primary_jar", ".modport/in/primary-mod.jar"),
+    ):
+        dest = ws / dest_rel
+        if dest.is_file():
+            continue
+        handle = arts.get(art_key)
+        if handle is not None and callable(getattr(handle, "read_bytes", None)):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(handle.read_bytes())
+
+
+def execute_target_build(
     ctx: StepContext,
     *,
-    candidate: Any,
     env: Any,
     source: Any,
-    base_commit: Any = None,
 ) -> dict[str, Any]:
     from .lifecycle import read_run_config_readonly
-    from .manifest_alignment import align_manifests, extract_jar_manifest, extract_tree_manifest
+    from .manifest_alignment import extract_tree_manifest
 
-    del candidate, base_commit
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map = _unwrap_map(source)
@@ -289,6 +693,10 @@ def step_target_build(
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
     locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
     manifest_obj = LockedManifest.from_mapping(locked_doc) if (locked_doc and "sdk_version" in locked_doc) else None
+    target_loader = (
+        manifest_obj.effective_target_loader if manifest_obj is not None
+        else str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge").strip().lower()
+    )
     defer_runtime = bool(manifest_obj and manifest_obj.request.validation_scope == "compile_package")
 
     if not (ws / "gradlew").is_file():
@@ -309,16 +717,23 @@ def step_target_build(
     )
     log_path = root / "logs" / "target-build.log"
     completed = _exec(cmd, cwd=root, log=log_path, timeout=7200.0, cancel_check=ctx._cancel_check)
-    atomic_publish_file(ws / ".modport/out/target-build.log", (completed.stdout or "") + "\n")
+    log_text = (completed.stdout or "") + "\n"
+    atomic_publish_file(ws / ".modport/out/target-build.log", log_text)
     if completed.returncode != 0:
-        raise RuntimeError(f"target_build_failed: Gradle exited with {completed.returncode}")
+        _publish_failure_diagnostic(root, "target-build.log", log_text)
+        file_summary = _extract_failing_source_files(log_text, ws)
+        tail = _bounded_failure_tail(log_text, log_path)
+        parts = [p for p in (file_summary, tail) if p]
+        detail_suffix = "\n" + "\n".join(parts) if parts else ""
+        raise RuntimeError(f"target_build_failed: Gradle exited with {completed.returncode}{detail_suffix}")
+    _clear_failure_diagnostic(root, "target-build.log")
 
     jars = discover_package_jars(ws)
     if not jars:
         raise RuntimeError("jar_missing: no deliverable JAR found in build/libs")
 
-    align_reports: list[dict[str, Any]] = []
     jar_entries: list[dict[str, Any]] = []
+    jar_pairs: list[tuple[str, Path]] = []
     for idx, jar_p in enumerate(jars):
         rel = jar_p.relative_to(ws).as_posix()
         size = jar_p.stat().st_size
@@ -329,11 +744,18 @@ def step_target_build(
             "size_bytes": size,
             "blob_handle": blob_handle.to_dict(),
         })
-        j_man = extract_jar_manifest(jar_p, fallback_mod_id=mod_id)
-        align_reports.append(align_manifests(source_manifest, target_manifest, j_man, mod_id=mod_id, target_minecraft=target_mc))
+        jar_pairs.append((rel, jar_p))
 
-    primary_jar = jars[0]
-    primary_rel = primary_jar.relative_to(ws).as_posix()
+    align_reports = _align_packaged_jars(
+        jars,
+        source_manifest=source_manifest,
+        target_manifest=target_manifest,
+        mod_id=mod_id,
+        target_minecraft=target_mc,
+        target_loader=target_loader,
+    )
+    primary_idx = _primary_jar_index(jar_pairs, mod_id=mod_id, target_loader=target_loader)
+    primary_rel, primary_jar = jar_pairs[primary_idx]
     out_primary = ws / ".modport/out/primary-mod.jar"
     out_primary.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(primary_jar, out_primary)
@@ -347,7 +769,66 @@ def step_target_build(
     })
     _write_out_json(ws, ".modport/out/manifest-alignment-report.json", alignment)
     if alignment.get("status") != "passed":
+        _publish_failure_diagnostic(
+            root,
+            "manifest-alignment-report.json",
+            json.dumps(alignment, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
         raise RuntimeError(f"manifest_alignment_failed: {'; '.join(alignment.get('errors', ())) or 'alignment mismatch'}")
+    _clear_failure_diagnostic(root, "manifest-alignment-report.json")
+    try:
+        from .deterministic_stages import build_deterministic_hints_doc
+        from .mixin_target_check import verify_mixin_targets
+
+        mixin_doc = verify_mixin_targets(
+            ws,
+            run_root=root,
+            manifest=manifest_obj if manifest_obj is not None else (locked_doc or None),
+        )
+        _write_out_json(ws, ".modport/out/mixin-target-check.json", mixin_doc)
+        if root.is_dir() and mixin_doc.get("mixin_check_complete"):
+            prior_hints: dict[str, Any] = {}
+            for hp in (root / "artifacts" / "deterministic-hints.json", ws / ".modport/in/deterministic-hints.json"):
+                if hp.is_file() and not hp.is_symlink():
+                    try:
+                        loaded_h = json.loads(hp.read_text(encoding="utf-8"))
+                        if isinstance(loaded_h, Mapping):
+                            prior_hints = dict(loaded_h)
+                            break
+                    except (OSError, json.JSONDecodeError):
+                        pass
+            scan_doc = _read_in_json(ws, ".modport/in/mod-scan.json") or _read_in_json(ws, ".modport/out/mod-scan.json")
+            cand_sha = ctx.base_sha or ("0" * 40)
+            wf_mode = str(prior_hints.get("workflow_mode") or src_map.get("workflow_mode") or "migration")
+            if scan_doc:
+                refreshed_hints = build_deterministic_hints_doc(
+                    workflow_mode=wf_mode,
+                    candidate_sha=cand_sha,
+                    resolved_doc=None,
+                    scan_doc=scan_doc,
+                    mixin_doc=mixin_doc,
+                )
+            else:
+                refreshed_hints = {
+                    "schema_version": 1,
+                    "workflow_mode": wf_mode,
+                    "candidate_commit": cand_sha,
+                    "scan_complete": bool(prior_hints.get("scan_complete", False)),
+                    "missing_skill_kinds": list(prior_hints.get("missing_skill_kinds") or ()),
+                    "scan_finding_count": int(prior_hints.get("scan_finding_count") or len(prior_hints.get("scan_findings") or ())),
+                    "scan_findings": list(prior_hints.get("scan_findings") or ()),
+                    "scan_findings_truncated": bool(prior_hints.get("scan_findings_truncated", False)),
+                    "manual_checks": list(prior_hints.get("manual_checks") or ()),
+                    "known_gaps": list(prior_hints.get("known_gaps") or ()),
+                    "mixin_target_check": mixin_doc,
+                    "acceptance_evidence": False,
+                }
+            atomic_publish_file(
+                root / "artifacts" / "deterministic-hints.json",
+                json.dumps(refreshed_hints, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            )
+    except Exception:
+        pass
     return {
         "status": "passed",
         "primary_jar_rel": primary_rel,
@@ -356,39 +837,159 @@ def step_target_build(
     }
 
 
-@triad_step("acceptance_preflight")
-def step_acceptance_preflight(
+@triad_step("target_integrate_build")
+def step_target_integrate_build(
     ctx: StepContext,
     *,
-    dev: Any,
     env: Any,
+    source: Any,
+    impl: Any = None,
+    coders: list[Any] | None = None,
+    units: list[str] | None = None,
+    candidate: Any = None,
+    base: Any = None,
     base_commit: Any = None,
+    allow_soft_build_failure: bool = False,
 ) -> dict[str, Any]:
-    del dev, base_commit
+    """Deterministically integrate unit commits, build deliverable JARs, and enforce manifest alignment."""
+    from .development import integrate_coder_units
+
+    del candidate
+    ws = ctx.workspace
+    extra_fields: dict[str, Any] = {}
+    if coders is not None:
+        int_res = integrate_coder_units(
+            ctx,
+            impl=impl,
+            coders=list(coders),
+            units=list(units or ()),
+            base=base,
+            base_commit=base_commit,
+        )
+        merged_sha = str(int_res["merged_head_sha"])
+        for k in ("integrated_units", "changed_paths", "changed_path_count", "changed_paths_truncated"):
+            if k in int_res:
+                extra_fields[k] = int_res[k]
+    else:
+        merged_sha = ctx.base_sha or ("0" * 40)
+        if not (ws / ".modport/out/integration-report.json").is_file():
+            _write_out_json(ws, ".modport/out/integration-report.json", {
+                "schema_version": 1,
+                "development_base": merged_sha,
+                "merged_head_sha": merged_sha,
+                "integrated_units": list(units or ["__integrate__"]),
+                "changed_paths": [],
+                "units": [],
+            })
+
+    try:
+        build_res = execute_target_build(ctx, env=env, source=source)
+        return {
+            "status": "passed",
+            "needs_integration_fix": False,
+            "merged_head_sha": merged_sha,
+            "primary_jar_rel": str(build_res["primary_jar_rel"]),
+            "jar_count": int(build_res["jar_count"]),
+            "alignment_status": "passed",
+            **extra_fields,
+        }
+    except RuntimeError as exc:
+        if not allow_soft_build_failure:
+            raise
+        if not (ws / ".modport/out/target-build.log").is_file():
+            atomic_publish_file(ws / ".modport/out/target-build.log", f"{exc}\n")
+        if not (ws / ".modport/out/packaged-jars.json").is_file():
+            _write_out_json(ws, ".modport/out/packaged-jars.json", {
+                "schema_version": 1,
+                "candidate_commit": merged_sha,
+                "primary_jar_rel": "pending",
+                "jars": [],
+            })
+        if not (ws / ".modport/out/manifest-alignment-report.json").is_file():
+            _write_out_json(ws, ".modport/out/manifest-alignment-report.json", {
+                "schema_version": 1,
+                "status": "failed",
+                "errors": [str(exc)],
+            })
+        rep_p = ws / ".modport/out/integration-report.json"
+        rep_doc = json.loads(rep_p.read_text(encoding="utf-8")) if rep_p.is_file() else {"schema_version": 1}
+        rep_doc["build_status"] = "needs_fix"
+        rep_doc["build_diagnostic"] = str(exc)[:6000]
+        _write_out_json(ws, ".modport/out/integration-report.json", rep_doc)
+        return {
+            "status": "needs_fix",
+            "needs_integration_fix": True,
+            "merged_head_sha": merged_sha,
+            "primary_jar_rel": "pending",
+            "jar_count": 0,
+            "alignment_status": "failed",
+            **extra_fields,
+        }
+
+
+def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any]:
     ws = ctx.workspace
     env_map = _unwrap_map(env)
+    locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
+    req_doc = locked_doc.get("request") if isinstance(locked_doc.get("request"), Mapping) else {}
+    target_loader = str(env_map.get("target_loader") or req_doc.get("target_loader") or "neoforge").strip().lower()
     excluded = {".git", ".gradle", ".modport", "build", "run", "runs", ".sdk-workspace-id", ".AgentAppinfo"}
-    forbidden = [
-        p.relative_to(ws).as_posix()
+    candidate_files = [
+        p
         for p in sorted(ws.rglob("*"))
         if p.is_file() and not p.is_symlink()
         and not any(part in excluded for part in p.relative_to(ws).parts)
-        and p.stat().st_size <= 4 * 1024 * 1024
-        and "net.minecraftforge" in p.read_text(encoding="utf-8", errors="replace").lower()
     ]
-    if forbidden:
-        raise RuntimeError(f"forbidden_dependency: Forge imports remain in {forbidden[:5]!r}")
+    if target_loader != "forge":
+        forbidden_forge = [
+            p.relative_to(ws).as_posix()
+            for p in candidate_files
+            if p.stat().st_size <= 4 * 1024 * 1024
+            and "net.minecraftforge" in p.read_text(encoding="utf-8", errors="replace").lower()
+        ]
+        if forbidden_forge:
+            raise RuntimeError(f"forbidden_dependency: Forge imports remain in {forbidden_forge[:5]!r}")
+    if target_loader != "fabric":
+        fabric_forbidden = [
+            p.relative_to(ws).as_posix()
+            for p in candidate_files
+            if p.name == "fabric.mod.json"
+            or p.name.endswith(".accesswidener")
+            or (
+                (p.name.endswith(".mixins.json") or p.suffix.lower() in {".java", ".kt", ".gradle", ".kts", ".toml"})
+                and p.stat().st_size <= 4 * 1024 * 1024
+                and "net.fabricmc" in p.read_text(encoding="utf-8", errors="replace").lower()
+            )
+        ]
+        if fabric_forbidden:
+            raise RuntimeError(f"forbidden_dependency: Fabric descriptors or net.fabricmc references remain in {fabric_forbidden[:5]!r}")
+    if target_loader != "neoforge":
+        neoforge_forbidden = [
+            p.relative_to(ws).as_posix()
+            for p in candidate_files
+            if p.name == "neoforge.mods.toml"
+            or (
+                (p.name.endswith(".mixins.json") or p.suffix.lower() in {".java", ".kt", ".gradle", ".kts", ".toml"})
+                and p.stat().st_size <= 4 * 1024 * 1024
+                and "net.neoforged" in p.read_text(encoding="utf-8", errors="replace").lower()
+            )
+        ]
+        if neoforge_forbidden:
+            raise RuntimeError(f"forbidden_dependency: NeoForge descriptors or net.neoforged references remain in {neoforge_forbidden[:5]!r}")
+    if target_loader == "fabric":
+        forge_desc = [p.relative_to(ws).as_posix() for p in candidate_files if p.name in {"mods.toml", "neoforge.mods.toml"}]
+        if forge_desc:
+            raise RuntimeError(f"forbidden_dependency: Forge/NeoForge descriptors remain in {forge_desc[:5]!r}")
 
-    locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
-    java_ver = int(env_map.get("java_version") or 21)
+    java_ver = int(normalize_java_major(env_map.get("java_version")) or 21)
     if locked_doc and "sdk_version" in locked_doc:
         manifest = LockedManifest.from_mapping(locked_doc)
-        java_ver = int(manifest.java_version)
+        java_ver = int(normalize_java_major(manifest.java_version) or manifest.java_version)
         reqs = target_build_requirements(manifest)
-        props_p, build_p = ws / reqs["properties_file"], ws / reqs["build_file"]
-        if props_p.is_file() and build_p.is_file():
+        props_p = ws / reqs["properties_file"]
+        build_candidates = [ws / bf for bf in reqs.get("build_files", (reqs["build_file"],)) if (ws / bf).is_file()]
+        if props_p.is_file() and build_candidates:
             prop_txt = props_p.read_text(encoding="utf-8", errors="replace")
-            build_txt = build_p.read_text(encoding="utf-8", errors="replace")
             for k, expected_v in reqs["properties"].items():
                 aliases = reqs.get("property_aliases", {}).get(k, [k])
                 observed = [
@@ -398,7 +999,9 @@ def step_acceptance_preflight(
                 ]
                 if not observed or any(actual != expected_v for actual in observed):
                     raise RuntimeError(f"target_toolchain_mismatch: {k} does not match locked manifest")
-            if re.search(rf"JavaLanguageVersion\s*\.\s*of\s*\(\s*{re.escape(reqs['java_version'])}\s*\)", build_txt) is None:
+            expected_java = normalize_java_major(reqs["java_version"]) or str(reqs["java_version"])
+            declared_java = extract_declared_java_version(ws)
+            if declared_java != expected_java:
                 raise RuntimeError("target_toolchain_mismatch: Java toolchain does not match locked manifest")
 
     align_doc = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
@@ -409,22 +1012,18 @@ def step_acceptance_preflight(
     return {"status": "passed", "java_version": java_ver, "forbidden_imports": []}
 
 
-@triad_step("acceptance_build")
-def step_acceptance_build(
+def execute_server_probe(
     ctx: StepContext,
     *,
-    preflight: Any,
-    build: Any,
     env: Any,
     source: Any,
-    base_commit: Any = None,
+    sealed_jars: list[tuple[str, Path]] | None = None,
 ) -> dict[str, Any]:
     from .artifact_verification import extract_binary
     from .lifecycle import read_run_config_readonly
-    from .manifest_alignment import align_manifests, extract_jar_manifest, extract_tree_manifest
+    from .manifest_alignment import extract_tree_manifest
     from .neoforge_probe import run_server_probe
 
-    del preflight, build, base_commit
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map, env_map = _unwrap_map(source), _unwrap_map(env)
@@ -434,15 +1033,19 @@ def step_acceptance_build(
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
     locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
     manifest_obj = LockedManifest.from_mapping(locked_doc) if (locked_doc and "sdk_version" in locked_doc) else None
+    target_loader = (
+        manifest_obj.effective_target_loader if manifest_obj is not None
+        else str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge").strip().lower()
+    )
     expected_mods = list(target_manifest.get("declared_mod_ids") or ([mod_id] if mod_id else []))
     rt_sel = read_run_config_readonly(root).get("target_runtime_selection")
 
-    sealed_jars = _materialize_sealed_jars(ctx, ws)
+    eff_jars = sealed_jars if sealed_jars is not None else _materialize_sealed_jars(ctx, ws)
+    probe_jars = _select_primary_probe_jars(eff_jars, mod_id=mod_id, target_loader=target_loader)
     probes: list[dict[str, Any]] = []
-    alignments: list[dict[str, Any]] = []
     rt_parent = root / "artifacts" / "artifact-runtime"
     rt_parent.mkdir(parents=True, exist_ok=True)
-    for idx, (_rel, jar_p) in enumerate(sealed_jars):
+    for idx, (_rel, jar_p) in enumerate(probe_jars):
         with TemporaryDirectory(dir=rt_parent) as tmp:
             classes = Path(tmp) / "classes"
             extract_binary(jar_p, classes)
@@ -455,23 +1058,24 @@ def step_acceptance_build(
                 cache_name="acceptance-probe-gradle-cache",
                 binary_classes_dir=classes,
                 run_gametest=bool(target_manifest.get("has_native_gametests")),
-                package_index=(idx if len(sealed_jars) > 1 else None),
+                package_index=(idx if len(probe_jars) > 1 else None),
                 runtime_selection=rt_sel,
                 cancel_check=ctx._cancel_check,
             )
             probes.append(raw)
-            alignments.append(
-                align_manifests(
-                    source_manifest,
-                    target_manifest,
-                    extract_jar_manifest(jar_p, fallback_mod_id=mod_id),
-                    mod_id=mod_id,
-                    runtime_registries=raw.get("runtime_registries") or None,
-                    target_minecraft=target_mc,
-                )
-            )
 
     probe = _combined_gate(probes)
+    raw_rt_regs = probe.get("runtime_registries")
+    rt_regs_arg = dict(raw_rt_regs) if isinstance(raw_rt_regs, Mapping) else {}
+    alignments = _align_packaged_jars(
+        [jar_p for _rel, jar_p in eff_jars],
+        source_manifest=source_manifest,
+        target_manifest=target_manifest,
+        mod_id=mod_id,
+        target_minecraft=target_mc,
+        target_loader=target_loader,
+        runtime_registries=rt_regs_arg,
+    )
     rt_align = _combined_gate(alignments)
     exec_ok = probe.get("process_executed") is True
     ok = probe.get("status") == "passed" and exec_ok and rt_align.get("status") == "passed"
@@ -486,9 +1090,20 @@ def step_acceptance_build(
         "acceptance_status": "unverified",
         "pending_verification": list(PENDING_VERIFICATION_SCOPES),
     }
-    _write_out_json(ws, ".modport/out/neoforge-server-probe-report.json", report_doc)
     if not ok:
-        raise RuntimeError(f"neoforge_server_probe_failed: {'; '.join(errors) or 'server probe failed'}")
+        log_tail = _probe_failure_log_tail(root, probe)
+        if log_tail:
+            report_doc["log_tail"] = log_tail
+        _write_out_json(ws, ".modport/out/neoforge-server-probe-report.json", report_doc)
+        _publish_failure_diagnostic(
+            root,
+            "neoforge-server-probe-report.json",
+            json.dumps(report_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
+        tail_suffix = f"\n{log_tail[:3000]}" if log_tail else ""
+        raise RuntimeError(f"neoforge_server_probe_failed: {'; '.join(errors) or 'server probe failed'}{tail_suffix}")
+    _write_out_json(ws, ".modport/out/neoforge-server-probe-report.json", report_doc)
+    _clear_failure_diagnostic(root, "neoforge-server-probe-report.json")
     return {
         "status": "passed",
         "process_executed": bool(probe.get("process_executed", True)),
@@ -497,22 +1112,17 @@ def step_acceptance_build(
     }
 
 
-@triad_step("client_smoke")
-def step_client_smoke(
+def execute_client_smoke(
     ctx: StepContext,
     *,
-    server_probe: Any,
-    build: Any,
-    env: Any,
     source: Any,
-    base_commit: Any = None,
+    sealed_jars: list[tuple[str, Path]] | None = None,
 ) -> dict[str, Any]:
     from .artifact_verification import extract_binary
     from .lifecycle import read_run_config_readonly
     from .manifest_alignment import extract_tree_manifest
     from .neoforge_probe import run_client_probe
 
-    del server_probe, build, env, base_commit
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map = _unwrap_map(source)
@@ -520,14 +1130,19 @@ def step_client_smoke(
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
     locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
     manifest_obj = LockedManifest.from_mapping(locked_doc) if (locked_doc and "sdk_version" in locked_doc) else None
+    target_loader = (
+        manifest_obj.effective_target_loader if manifest_obj is not None
+        else str(src_map.get("target_loader") or "neoforge").strip().lower()
+    )
     expected_mods = list(target_manifest.get("declared_mod_ids") or ([mod_id] if mod_id else []))
     rt_sel = read_run_config_readonly(root).get("target_runtime_selection")
 
-    sealed_jars = _materialize_sealed_jars(ctx, ws)
+    eff_jars = sealed_jars if sealed_jars is not None else _materialize_sealed_jars(ctx, ws)
+    probe_jars = _select_primary_probe_jars(eff_jars, mod_id=mod_id, target_loader=target_loader)
     probes: list[dict[str, Any]] = []
     rt_parent = root / "artifacts" / "artifact-runtime"
     rt_parent.mkdir(parents=True, exist_ok=True)
-    for idx, (_rel, jar_p) in enumerate(sealed_jars):
+    for idx, (_rel, jar_p) in enumerate(probe_jars):
         with TemporaryDirectory(dir=rt_parent) as tmp:
             classes = Path(tmp) / "classes"
             extract_binary(jar_p, classes)
@@ -540,7 +1155,7 @@ def step_client_smoke(
                     mod_ids=expected_mods,
                     cache_name="acceptance-client-gradle-cache",
                     binary_classes_dir=classes,
-                    package_index=(idx if len(sealed_jars) > 1 else None),
+                    package_index=(idx if len(probe_jars) > 1 else None),
                     runtime_selection=rt_sel,
                     cancel_check=ctx._cancel_check,
                 )
@@ -561,14 +1176,105 @@ def step_client_smoke(
         "acceptance_status": "unverified",
         "pending_verification": list(PENDING_VERIFICATION_SCOPES),
     }
-    _write_out_json(ws, ".modport/out/neoforge-client-probe-report.json", report_doc)
     if not ok:
-        raise RuntimeError(f"neoforge_client_probe_failed: {'; '.join(errors) or 'client TitleScreen probe failed'}")
+        log_tail = _probe_failure_log_tail(root, probe)
+        if log_tail:
+            report_doc["log_tail"] = log_tail
+        _write_out_json(ws, ".modport/out/neoforge-client-probe-report.json", report_doc)
+        _publish_failure_diagnostic(
+            root,
+            "neoforge-client-probe-report.json",
+            json.dumps(report_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
+        tail_suffix = f"\n{log_tail[:3000]}" if log_tail else ""
+        raise RuntimeError(f"neoforge_client_probe_failed: {'; '.join(errors) or 'client TitleScreen probe failed'}{tail_suffix}")
+    _write_out_json(ws, ".modport/out/neoforge-client-probe-report.json", report_doc)
+    _clear_failure_diagnostic(root, "neoforge-client-probe-report.json")
     return {
         "status": "passed",
         "process_executed": bool(probe.get("process_executed", True)),
         "reached_title": True,
         "loaded_mods": [str(m) for m in (probe.get("loaded_mods") or ())],
+    }
+
+
+@triad_step("target_verify")
+def step_target_verify(
+    ctx: StepContext,
+    *,
+    source: Any,
+    env: Any,
+    build: Any = None,
+    scope: str | None = None,
+    base_commit: Any = None,
+    probe: Any = None,
+) -> dict[str, Any]:
+    """Unified preflight, server boot/registry probe, client TitleScreen smoke, and artifact verification."""
+    from .artifact_verification import execute_artifact_verification
+
+    del base_commit, probe
+    ws = ctx.workspace
+    root = run_dir_from_ctx(ctx)
+    src_map = _unwrap_map(source)
+    mode = str(src_map.get("workflow_mode") or "")
+    has_handoff_input = (
+        mode == "artifact_verification"
+        or (
+            build is None
+            and (
+                (ws / ".modport/in/handoff.jar").is_file()
+                or (root / "artifacts" / "artifact-input.json").is_file()
+                or "handoff_jar" in (getattr(source, "artifacts", None) or {})
+            )
+        )
+    )
+    if has_handoff_input:
+        return execute_artifact_verification(ctx, source=source, env=env)
+
+    _materialize_build_inputs_from_snapshot(ws, build)
+    pref = execute_acceptance_preflight(ctx, env=env)
+    align_doc = _read_in_json(ws, ".modport/in/manifest-alignment-report.json") or {"schema_version": 1, "status": "passed"}
+    _write_out_json(ws, ".modport/out/manifest-alignment-report.json", align_doc)
+
+    locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
+    eff_scope = str(scope or "")
+    if not eff_scope:
+        if locked_doc and "sdk_version" in locked_doc:
+            eff_scope = LockedManifest.from_mapping(locked_doc).request.validation_scope
+        else:
+            eff_scope = "full"
+
+    if eff_scope != "full":
+        unverified_doc = {
+            "schema_version": 1,
+            "status": "unverified",
+            "probe": {"status": "unverified", "process_executed": False},
+            "process_executed": False,
+            "acceptance_status": "unverified",
+        }
+        _write_out_json(ws, ".modport/out/neoforge-server-probe-report.json", unverified_doc)
+        _write_out_json(ws, ".modport/out/neoforge-client-probe-report.json", unverified_doc)
+        return {
+            "preflight_status": "passed",
+            "alignment_status": "passed",
+            "server_probe_status": "unverified",
+            "client_probe_status": "unverified",
+            "java_version": int(pref["java_version"]),
+            "forbidden_imports": [],
+        }
+
+    sealed_jars = _materialize_sealed_jars(ctx, ws)
+    srv = execute_server_probe(ctx, env=env, source=source, sealed_jars=sealed_jars)
+    cli = execute_client_smoke(ctx, source=source, sealed_jars=sealed_jars)
+    return {
+        "preflight_status": "passed",
+        "alignment_status": "passed",
+        "server_probe_status": "passed",
+        "client_probe_status": "passed",
+        "java_version": int(pref["java_version"]),
+        "forbidden_imports": [],
+        "loaded_mods": list(srv["loaded_mods"]),
+        "reached_title": bool(cli["reached_title"]),
     }
 
 
@@ -579,21 +1285,19 @@ def step_delivery(
     source: Any,
     env: Any,
     build: Any,
-    preflight: Any,
-    server_probe: Any = None,
-    client_probe: Any = None,
-    final_cleanup: Any = None,
+    verify: Any,
     base_commit: Any = None,
 ) -> dict[str, Any]:
     from .desktop_local_source import export_verified_tree_to_local_workspace
-    from .manifest_alignment import align_manifests, extract_jar_manifest, extract_tree_manifest
+    from .manifest_alignment import extract_tree_manifest
     from .workspace import workspace_spec
 
-    del build, final_cleanup, base_commit
+    del base_commit
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
-    src_map, env_map, pref_map = _unwrap_map(source), _unwrap_map(env), _unwrap_map(preflight)
-    if pref_map.get("status") != "passed":
+    _materialize_build_inputs_from_snapshot(ws, build)
+    src_map, env_map, ver_map = _unwrap_map(source), _unwrap_map(env), _unwrap_map(verify)
+    if ver_map.get("preflight_status") != "passed":
         raise RuntimeError("preflight_failed: acceptance preflight did not pass")
 
     sealed_align = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
@@ -605,33 +1309,34 @@ def step_delivery(
     source_manifest = _read_in_json(ws, ".modport/in/source-manifest.json") or extract_tree_manifest(ws, fallback_mod_id=mod_id)
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
 
+    target_loader = str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge").strip().lower()
     sealed_jars = _materialize_sealed_jars(ctx, ws)
-    rechecks = [
-        align_manifests(
-            source_manifest,
-            target_manifest,
-            extract_jar_manifest(jar_p, fallback_mod_id=mod_id),
-            mod_id=mod_id,
-            target_minecraft=target_mc,
-        )
-        for _rel, jar_p in sealed_jars
-    ]
+    rechecks = _align_packaged_jars(
+        [jar_p for _rel, jar_p in sealed_jars],
+        source_manifest=source_manifest,
+        target_manifest=target_manifest,
+        mod_id=mod_id,
+        target_minecraft=target_mc,
+        target_loader=target_loader,
+    )
     recheck_gate = _combined_gate(rechecks)
     if recheck_gate.get("status") != "passed":
         raise RuntimeError(f"manifest_alignment_failed: sealed JARs disagree with terminal workspace ({recheck_gate.get('errors')})")
 
-    full_scope = server_probe is not None or client_probe is not None
+    srv_st = str(ver_map.get("server_probe_status") or "unverified")
+    cli_st = str(ver_map.get("client_probe_status") or "unverified")
+    full_scope = srv_st != "unverified" or cli_st != "unverified"
     if full_scope:
-        srv_map, cli_map = _unwrap_map(server_probe), _unwrap_map(client_probe)
-        if srv_map.get("status") != "passed" or srv_map.get("process_executed") is False:
+        if srv_st != "passed":
             raise RuntimeError("neoforge_server_probe_failed: server probe did not execute and pass")
-        if cli_map.get("status") != "passed" or cli_map.get("process_executed") is False or not cli_map.get("reached_title", True):
+        if cli_st != "passed" or ver_map.get("reached_title") is False:
             raise RuntimeError("neoforge_client_probe_failed: client smoke probe did not execute and pass")
-        for snap_in, art_key, out_name in (
-            (server_probe, "neoforge_server_probe_report", "neoforge-server-probe-report.json"),
-            (client_probe, "neoforge_client_probe_report", "neoforge-client-probe-report.json"),
+        ver_arts = _extract_snapshot_artifacts(verify)
+        for art_key, out_name in (
+            ("neoforge_server_probe_report", "neoforge-server-probe-report.json"),
+            ("neoforge_client_probe_report", "neoforge-client-probe-report.json"),
         ):
-            handle = (getattr(snap_in, "artifacts", None) or {}).get(art_key)
+            handle = ver_arts.get(art_key)
             if handle is not None and callable(getattr(handle, "read_json", None)):
                 pdoc = handle.read_json()
                 if not isinstance(pdoc, Mapping) or pdoc.get("status") != "passed" or ((pdoc.get("probe") or {}).get("process_executed") is False):

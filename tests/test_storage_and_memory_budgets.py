@@ -254,7 +254,7 @@ class StorageSettlementTests(unittest.TestCase):
         if self.fill_reserve:
             self.pressure['sdk_bytes'] = 480 * _src4_MIB
         tid = f'root/{stage_id}'
-        kind = 'role' if (is_agent if is_agent is not None else stage_id == 'research_cleanup') else 'stage'
+        kind = 'role' if (is_agent if is_agent is not None else stage_id == 'architect') else 'stage'
         engine.store.register_or_invalidate_ticket(
             run_id=self.run.run_id, ticket_id=tid, scope_path='root', role=stage_id,
             instance_key=None, kind=kind, reworkable=False, owner_loop_key=None,
@@ -278,7 +278,7 @@ class StorageSettlementTests(unittest.TestCase):
                 assignments = before['application_state']['agent_assignments']
                 self.pressure['sdk_bytes'] = 480 * _src4_MIB
                 with self.assertRaises(StorageBudgetError):
-                    self._run_stage(engine, 'research_cleanup')
+                    self._run_stage(engine, 'architect')
             finally:
                 engine.close()
             cancelled = self.operations.cancel(self.root, self.run.run_id).snapshot
@@ -296,12 +296,12 @@ class StorageSettlementTests(unittest.TestCase):
                 self.pressure['sdk_bytes'] = 480 * _src4_MIB
                 for _ in range(3):
                     with self.assertRaises(StorageBudgetError):
-                        self._run_stage(engine, 'research_cleanup')
+                        self._run_stage(engine, 'architect')
                     snap_mid = read_run_snapshot_readonly(self.root, self.run.run_id)
                     self.assertEqual(revision, snap_mid['revision'])
                     self.assertEqual(assignments, snap_mid['application_state']['agent_assignments'])
                 self.pressure['sdk_bytes'] = 0
-                self._run_stage(engine, 'research_cleanup')
+                self._run_stage(engine, 'architect')
                 after = read_run_snapshot_readonly(self.root, self.run.run_id)
                 self.assertEqual(before['input'], after['input'])
                 self.assertEqual(before['definition'], after['definition'])
@@ -314,9 +314,9 @@ class StorageSettlementTests(unittest.TestCase):
         try:
             with self.measured_pressure():
                 self.fill_reserve = True
-                exec_id, _ = self._run_stage(engine, 'research_cleanup')
+                exec_id, _ = self._run_stage(engine, 'architect')
                 self.assertEqual([exec_id], self.calls)
-                attempt = read_run_snapshot_readonly(self.root, self.run.run_id)['tasks']['research_cleanup']['attempts'][0]
+                attempt = read_run_snapshot_readonly(self.root, self.run.run_id)['tasks']['architect']['attempts'][0]
                 self.assertEqual('succeeded', attempt['state'])
                 self.assertEqual('completed', attempt['result']['value']['status'])
         finally:
@@ -355,11 +355,11 @@ class StorageSettlementTests(unittest.TestCase):
         engine = open_modport_workflow_engine(self.root, enable_dbos=False)
         try:
             with self.measured_pressure():
-                exec_id, first_res = self._run_stage(engine, 'research_cleanup', attempt=1)
+                exec_id, first_res = self._run_stage(engine, 'architect', attempt=1)
                 self.assertEqual('completed', first_res['status'])
                 self.assertEqual([exec_id], self.calls)
                 self.pressure['sdk_bytes'] = 480 * _src4_MIB
-                settled = engine.store.get_snapshot(self.run.run_id, 'root/research_cleanup', rev=1)
+                settled = engine.store.get_snapshot(self.run.run_id, 'root/architect', rev=1)
                 self.assertIsNotNone(settled)
                 self.assertEqual('completed', settled['data']['status'])
                 self.assertEqual([exec_id], self.calls)
@@ -405,7 +405,7 @@ class TargetRuntimeStorageTests(unittest.TestCase):
         self.workspace = self.root / 'worktree'
         self.workspace.mkdir()
         self.command = SimpleNamespace(
-            run_id='run', task_id='target', stage_id='target_build', command_id='author-child:attempt',
+            run_id='run', task_id='target', stage_id='target_integrate_build', command_id='author-child:attempt',
             run_dir=str(self.root), payload={}, options={'workflow_version': WORKFLOW_VERSION},
         )
 
@@ -503,12 +503,11 @@ class TargetRuntimeStorageTests(unittest.TestCase):
     def test_current_author_prompt_preserves_sources_and_routes_runtime_to_host_environment(self):
         from modport.prompts import role_prompt_text
         prompt_text = role_prompt_text('coder')
-        self.assertIn(TARGET_RUNTIME_ENV, prompt_text)
-        self.assertIn('Reuse existing worlds by default', prompt_text)
-        self.assertIn('MODPORT_GRADLE_LAUNCHER', prompt_text)
-        self.assertIn('shared by prerequisite versions across migrations', prompt_text)
+        self.assertIn('modport_sandbox_run_project_command', prompt_text)
+        self.assertNotIn(TARGET_RUNTIME_ENV, prompt_text)
+        self.assertNotIn('MODPORT_GRADLE_LAUNCHER', prompt_text)
         self.assertIn('preserve observable behavior, public APIs, registrations, resources, persistence, networking, frozen IDs and assertions', prompt_text)
-        self.assertIn('Host runs deterministic manifest alignment and generic NeoForge probes; sandbox execution only', prompt_text)
+        self.assertIn('Host runs deterministic manifest alignment and generic target-loader runtime probes; sandbox execution only', prompt_text)
         self.assertNotIn('Keep game fixtures under .modport/run-client', prompt_text)
         self.assertFalse((self.root / 'artifacts/executions').exists())
 
@@ -576,15 +575,15 @@ class HostMemoryProbeTests(unittest.TestCase):
     def test_every_model_and_bootstrap_build_stage_has_a_reservation(self):
         from modport.workflow import AGENT_STAGES, SUPERVISOR_STAGE
         policy = MemoryPolicy()
-        for stage in AGENT_STAGES | {SUPERVISOR_STAGE, "environment", "development_prepare",
-                                     "independent_fixture_smoke", "target_fixture_smoke"}:
+        for stage in AGENT_STAGES | {SUPERVISOR_STAGE, "environment", "codemod_prepare",
+                                     "compile_inventory", "target_integrate_build", "target_verify"}:
             with self.subTest(stage=stage):
                 self.assertIsNotNone(policy.for_stage(stage))
         self.assertEqual(policy, policy.for_stage("environment"))
-        self.assertEqual(policy, policy.for_stage("development_prepare"))
-        self.assertEqual(policy, policy.for_stage("early_compile"))
-        self.assertEqual(policy, policy.for_stage("independent_fixture_smoke"))
-        self.assertEqual(policy, policy.for_stage("target_fixture_smoke"))
+        self.assertEqual(policy, policy.for_stage("codemod_prepare"))
+        self.assertEqual(policy, policy.for_stage("compile_inventory"))
+        self.assertEqual(policy, policy.for_stage("target_integrate_build"))
+        self.assertEqual(policy, policy.for_stage("target_verify"))
         self.assertIsNone(policy.for_stage("delivery"))
 
     def test_proc_meminfo_uses_available_ram_and_never_swap(self):

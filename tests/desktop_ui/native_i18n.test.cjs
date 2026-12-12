@@ -154,6 +154,8 @@ test('production native IPC persists language, rejects foreign frames and attach
   handles.get('modport:set-language')(event, 'zh-CN');
   await handles.get('modport:request')(event, {method: 'GET', path: '/api/bootstrap'});
   assert.equal(headers.at(-1)['Accept-Language'], 'zh-CN');
+  await handles.get('modport:request')(event, {method: 'GET', path: '/api/budget-settings'});
+  await handles.get('modport:request')(event, {method: 'POST', path: '/api/budget-settings', body: {unlimited_budget: true}});
   assert.equal((await handles.get('modport:select-source-directory')(event)).cancelled, true);
   assert.equal(dialogs.at(-1).title, '选择本地 Mod 源码文件夹');
   assert.equal(new LanguageSettings(root, ['en']).language, 'zh-CN');

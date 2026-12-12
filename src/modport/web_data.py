@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
 import json
@@ -15,10 +16,14 @@ import time
 from typing import Any
 
 from .contracts import FORMAT_VERSION
+from .desktop_state import read_sdk_token_breakdown_by_role_readonly, read_sdk_token_budget_readonly
 from .lifecycle import (
     _runner_health,
     driver_snapshot_from_observation,
+    ensure_run_driver_active,
+    inspect_rework_recommendation_readonly,
     read_driver_observation_readonly,
+    submit_rework_or_unblock,
 )
 from .native_projection import read_run_snapshot_readonly
 from .operations import header_matches_sdk_input
@@ -62,6 +67,7 @@ _GENERIC_RESULTS = {
 _LABELS: dict[str, str] = {
     "skill_resolve": "解析现有迁移规则",
     "build_prepare": "准备目标构建",
+    "env_prepare": "构建环境适配",
     "codemod": "机械迁移",
     "early_compile": "早期目标编译",
     "source": "获取源码",
@@ -126,17 +132,30 @@ _LABELS: dict[str, str] = {
     "artifact_test_execute": "执行产物验证测试",
     "artifact_test_report": "生成产物验证报告",
     "target_partial_build": "局部目标编译诊断",
+    "codemod_prepare": "规则迁移与构建预备",
+    "compile_inventory": "预编译与迁移清单",
+    "architect": "架构适配与拆包规划",
+    "plan_lock": "冻结拆包拓扑",
+    "target_integrate_build": "集成与目标构建",
+    "target_verify": "目标预检与运行探针",
+    "skill_diff": "提取版本差异规则",
+    "skill_review": "迁移规则审查",
+    "probe_prepare_pipeline": "探针并行准备流水线",
+    "probe_prepare": "探针预检与缓存查找",
+    "probe_adapter": "探针版本适配编写",
+    "probe_validate": "探针编译与反例验证",
+    "probe_lock": "锁定只读探针",
 }
 for _scope, _name in (("contract", "契约"), ("target", "目标")):
     for _suffix, _action in (("diagnose", "诊断"), ("repair_plan", "修复计划"), ("repair_tasks", "修复任务"), ("repair_review", "修复审查")):
         _LABELS[f"{_scope}_{_suffix}"] = f"{_name}{_action}"
 
 _GROUPS = (
-    ("prepare", "源码与环境准备", ("source", "skill_resolve", "mod_scan", "codemod", "background", "preparation", "environment", "project_init", "build_prepare", "early_compile", "baseline_build", "skill_lookup", "skill_publish", "test_prepare", "test_prepare_check")),
+    ("prepare", "源码与环境准备", ("source", "environment", "probe_prepare_pipeline", "probe_prepare", "probe_adapter", "probe_validate", "probe_lock", "codemod_prepare", "skill_lookup", "skill_diff", "skill_review", "skill_publish", "skill_resolve", "mod_scan", "codemod", "background", "preparation", "project_init", "build_prepare", "early_compile", "baseline_build", "test_prepare", "test_prepare_check")),
     ("analysis", "源码梳理与行为契约", ("research_cleanup", "behavior_extract", "behavior_review", "behavior_freeze", "mod_analysis", "contract_draft", "contract_verify", "contract_review", "contract_freeze")),
-    ("planning", "迁移规划", ("migration_inventory", "migration_plan", "migration_tasks", "parallel_review")),
-    ("implementation", "编码迁移与集成", ("implementation", "goal_prepare", "coder", "development_integrate", "code_cleanup")),
-    ("validation", "独立测试与目标验证", ("target_fixture_smoke", "target_fixture_review", "target_contract_freeze", "target_build", "code_review", "test_design", "independent_fixture_smoke", "test_review", "test_assemble", "test_execute", "acceptance_preflight", "acceptance_build", "client_smoke", "gap_review", "final_cleanup", "artifact_test_design", "artifact_test_execute", "artifact_test_report")),
+    ("planning", "架构适配与迁移规划", ("architect", "compile_inventory", "plan_lock", "migration_inventory", "migration_plan", "migration_tasks", "parallel_review")),
+    ("implementation", "编码迁移与集成构建", ("coder", "target_integrate_build", "implementation", "goal_prepare", "development_integrate", "code_cleanup")),
+    ("validation", "目标探针与独立审查", ("target_verify", "code_review", "artifact_test_report", "target_fixture_smoke", "target_fixture_review", "target_contract_freeze", "target_build", "test_design", "independent_fixture_smoke", "test_review", "test_assemble", "test_execute", "acceptance_preflight", "acceptance_build", "client_smoke", "gap_review", "final_cleanup", "artifact_test_design", "artifact_test_execute")),
     ("delivery", "交付", ("delivery",)),
     ("support", "监督、返工与支持", ()),
 )
@@ -177,6 +196,19 @@ _PURPOSES: dict[str, str] = {
     "client_smoke": "在 Xvfb 虚拟显示中运行通用 NeoForge 客户端探针至主界面并核对物品与创造模式标签页。",
     "gap_review": "审查未解决缺口是否影响交付。",
     "delivery": "校验所有确定性硬门禁通过并整理 JAR、硬门禁报告与待验证清单。",
+    "codemod_prepare": "在单工作区内完成规则解析、源码扫描、机械迁移与初始构建脚手架准备。",
+    "architect": "在同一连续会话内完成构建环境适配与有界深度的拆包拓扑规划。",
+    "compile_inventory": "基于适配后的构建环境运行预编译并生成带文件归因的迁移清单。",
+    "probe_prepare_pipeline": "与主线并行地按目标版本准备、验证并锁定只读运行时探针。",
+    "probe_prepare": "检查探针缓存；26.x 目标先编译验证宿主模板，其他版本交由探针适配代理编写。",
+    "probe_adapter": "在隔离空工作区内按固定宿主契约编写或适配目标版本探针源码。",
+    "probe_validate": "在空 MDK 项目中编译并运行基线与宿主反例模组以校验探针未削弱检查。",
+    "probe_lock": "将通过宿主验证的探针锁定到只读目录供目标验证使用。",
+    "plan_lock": "确定性校验拆包拓扑深度与全覆盖性，并一次性切分所有单元目标。",
+    "target_integrate_build": "合并开发单元改动、执行目标打包构建与静态清单对齐门禁。",
+    "target_verify": "一次物化目标 JAR，执行静态预检以及服务端与客户端真实启动探针。",
+    "skill_diff": "提取源/目标版本之间的平台或 Java 迁移规则包。",
+    "skill_review": "独立审查生成的迁移规则包准确性、证据与正则安全性。",
 }
 
 
@@ -223,6 +255,81 @@ def _review_verdict(outputs: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _format_deterministic_scan_brief(outputs: Any) -> list[str]:
+    if not isinstance(outputs, dict):
+        return []
+    lines: list[str] = []
+    if "source_scan_complete" in outputs or "scan_complete" in outputs:
+        sc = outputs["source_scan_complete"] if "source_scan_complete" in outputs else outputs["scan_complete"]
+        f_cnt = outputs.get("finding_count", outputs.get("scan_finding_count"))
+        missing_k = outputs.get("missing_skill_kinds")
+        if sc is False:
+            if isinstance(missing_k, list) and missing_k:
+                joined = ", ".join(_safe(x, 32) for x in missing_k if _safe(x, 32))
+                lines.append(f"规则扫描：未完整覆盖（缺少版本对规则：{joined}）")
+            else:
+                lines.append("规则扫描：未完整覆盖")
+        elif sc is True and isinstance(f_cnt, int):
+            lines.append(f"规则扫描：已完成（候选改动 {f_cnt} 处）")
+    if "mixin_checked_count" in outputs or "mixin_mismatch_count" in outputs:
+        mc_ok = outputs.get("mixin_check_complete", True)
+        mc_checked = int(outputs.get("mixin_checked_count") or 0)
+        mc_mm = int(outputs.get("mixin_mismatch_count") or 0)
+        if mc_ok is False:
+            if mc_mm:
+                lines.append(f"@Mixin 目标核对：未完成（目标 JAR 未就绪，检测到 {mc_checked} 个 Mixin，已检出 {mc_mm} 处问题）")
+            else:
+                lines.append(f"@Mixin 目标核对：未完成（目标 JAR 未就绪，共 {mc_checked} 个 Mixin）")
+        elif mc_checked > 0 or mc_mm > 0:
+            lines.append(f"@Mixin 目标核对：已核对 {mc_checked} 个，发现 {mc_mm} 处目标/签名不匹配")
+    return lines
+
+
+def _format_unblock_action(raw: Mapping[str, Any]) -> dict[str, Any]:
+    def _target_label(role: str, display: str) -> str:
+        role_label = _LABELS.get(role, _safe(role, 64))
+        return f"{role_label} · {display}" if display and display != role else role_label
+
+    targets = []
+    label_by_display: dict[str, str] = {}
+    for item in raw.get("available_targets") or ():
+        if not isinstance(item, Mapping):
+            continue
+        role = _safe(item.get("role"), 64)
+        display = _safe(item.get("display"), 120)
+        label = _target_label(role, display)
+        if display:
+            label_by_display[display] = label
+        targets.append({
+            "ticket_id": _safe(item.get("ticket_id"), 256),
+            "role": role,
+            "instance_key": _safe(item.get("instance_key"), 120) or None,
+            "display": display,
+            "label": label,
+            "reworkable": bool(item.get("reworkable")),
+            "state": _safe(item.get("state"), 32) or "unknown",
+        })
+    rec_displays = [_safe(d, 120) for d in (raw.get("recommended_displays") or ()) if _safe(d, 120)]
+    rec_labels = []
+    for disp in rec_displays:
+        if disp in label_by_display:
+            rec_labels.append(label_by_display[disp])
+        else:
+            role_part = disp.split("[", 1)[0]
+            rec_labels.append(_target_label(role_part, disp))
+    return {
+        "can_unblock": bool(raw.get("can_unblock")),
+        "block_kind": _safe(raw.get("block_kind"), 48) or "unknown",
+        "block_reason": _safe(raw.get("block_reason"), 300) or None,
+        "disabled_reason": _safe(raw.get("disabled_reason"), 64) or None,
+        "recommended_targets": [_safe(t, 256) for t in (raw.get("recommended_targets") or ()) if _safe(t, 256)],
+        "recommended_displays": rec_displays,
+        "recommended_labels": rec_labels,
+        "recommended_instructions": _safe(raw.get("recommended_instructions"), 1200) or None,
+        "available_targets": targets,
+    }
+
+
 def _step(stage: str, task: dict[str, Any] | None = None) -> dict[str, Any]:
     attempts = (task or {}).get("attempts", [])
     last = attempts[-1] if attempts else {}
@@ -255,6 +362,10 @@ def _step(stage: str, task: dict[str, Any] | None = None) -> dict[str, Any]:
         att_detail = _safe(val.get("detail"))
         if (not att_detail or att_detail in _GENERIC_RESULTS) and att_reason:
             att_detail = _safe(att_reason)
+        if not att_detail or att_detail in _GENERIC_RESULTS:
+            att_scan_lines = _format_deterministic_scan_brief(att_outputs)
+            if att_scan_lines:
+                att_detail = "；".join(att_scan_lines)
         rows.append({
             "label": "业务执行 %d%s" % (index, "（返工）" if index > 1 else ""),
             "state": b_state if b_state in {"failed", "blocked"} else attempt.get("state", "pending"),
@@ -267,6 +378,7 @@ def _step(stage: str, task: dict[str, Any] | None = None) -> dict[str, Any]:
     if (not detail_text or detail_text in _GENERIC_RESULTS) and reason:
         detail_text = _safe(reason)
     brief = [detail_text or _safe(execution_error.get("message"))]
+    brief.extend(_format_deterministic_scan_brief(outputs))
     if isinstance(outputs, dict):
         shown_verdict = outputs.get("verdict") if outputs.get("verdict") is not None else verdict
         if shown_verdict is not None:
@@ -499,10 +611,10 @@ class ProgressStore:
             "revision": self._metric(snapshot.get("revision")),
             "observed_at": now,
             "stale": False,
-            "last_code_change": _latest_match({"codemod", "coder", "development_integrate", "code_cleanup", "final_cleanup"}),
+            "last_code_change": _latest_match({"codemod_prepare", "architect", "coder", "target_integrate_build", "codemod", "development_integrate", "code_cleanup"}),
             "last_successful_authenticated_verification": _latest_match({
-                "early_compile", "test_prepare_check", "independent_fixture_smoke", "target_fixture_smoke",
-                "target_build", "test_execute", "acceptance_build", "client_smoke", "artifact_test_execute",
+                "compile_inventory", "target_integrate_build", "target_verify",
+                "early_compile", "target_build", "acceptance_build", "client_smoke", "artifact_test_execute",
             }),
             "current_wait": {
                 "status": wait_status,
@@ -634,6 +746,47 @@ class ProgressStore:
             "failed": sum(1 for s in flat_steps if s["state"] in {"failed", "blocked", "dead", "timed_out"}),
             "planned": sum(1 for s in flat_steps if s["state"] in {"planned", "pending"}),
         }
+        token_budget = read_sdk_token_budget_readonly(path, header["run_id"])
+        token_roles = read_sdk_token_breakdown_by_role_readonly(path, header["run_id"], limit=16)
+        raw_bd = token_budget.get("token_breakdown") if isinstance(token_budget.get("token_breakdown"), Mapping) else {}
+        token_usage = {
+            "used_tokens": self._metric(token_budget.get("used_tokens")),
+            "max_tokens": self._metric(token_budget.get("max_tokens")),
+            "usage_complete": bool(token_budget.get("usage_complete")),
+            "exhausted": bool(token_budget.get("exhausted")),
+            "token_breakdown": {
+                "input_tokens": self._metric(raw_bd.get("input_tokens")),
+                "cache_creation_input_tokens": self._metric(raw_bd.get("cache_creation_input_tokens")),
+                "cache_read_input_tokens": self._metric(raw_bd.get("cache_read_input_tokens")),
+                "total_input_tokens": self._metric(raw_bd.get("total_input_tokens")),
+                "output_tokens": self._metric(raw_bd.get("output_tokens")),
+                "reasoning_tokens": self._metric(raw_bd.get("reasoning_tokens")),
+                "visible_output_tokens": self._metric(raw_bd.get("visible_output_tokens")),
+                "total_tokens": self._metric(raw_bd.get("total_tokens")),
+                "cache_hit_ratio": self._finite_number(raw_bd.get("cache_hit_ratio")),
+                "reasoning_ratio": self._finite_number(raw_bd.get("reasoning_ratio")),
+                "breakdown_complete": bool(raw_bd.get("breakdown_complete")),
+            },
+            "by_role": [
+                {
+                    "role": _safe(item.get("role"), 96),
+                    "calls": self._metric(item.get("calls")),
+                    "model_turns": self._metric(item.get("model_turns")),
+                    "input_tokens": self._metric(item.get("input_tokens")),
+                    "cache_creation_input_tokens": self._metric(item.get("cache_creation_input_tokens")),
+                    "cache_read_input_tokens": self._metric(item.get("cache_read_input_tokens")),
+                    "total_input_tokens": self._metric(item.get("total_input_tokens")),
+                    "output_tokens": self._metric(item.get("output_tokens")),
+                    "reasoning_tokens": self._metric(item.get("reasoning_tokens")),
+                    "visible_output_tokens": self._metric(item.get("visible_output_tokens")),
+                    "total_tokens": self._metric(item.get("total_tokens")),
+                    "cache_hit_ratio": self._finite_number(item.get("cache_hit_ratio")),
+                    "reasoning_ratio": self._finite_number(item.get("reasoning_ratio")),
+                    "breakdown_complete": bool(item.get("breakdown_complete")),
+                }
+                for item in token_roles
+            ],
+        }
         value = {
             "id": identifier,
             "run_id": _safe(header["run_id"], 150),
@@ -656,6 +809,7 @@ class ProgressStore:
             "step_counts": step_counts,
             "groups": groups,
             "watchdog_health": self._read_watchdog_health(path),
+            "token_usage": token_usage,
             "last_code_change": evidence["last_code_change"],
             "last_successful_authenticated_verification": evidence["last_successful_authenticated_verification"],
             "current_wait": evidence["current_wait"],
@@ -742,7 +896,8 @@ class ProgressStore:
                     snapshot=snapshot,
                     namespace_match=namespace_match,
                 )
-                if row["state"] in {"running", "waiting"} and row["runner_health"]["status"] in {"interrupted", "unresponsive"}:
+                parked_wait = obs.get("status") in {"waiting", "parked_action_required"} or bool(obs.get("open_waits"))
+                if row["state"] == "running" and not parked_wait and row["runner_health"]["status"] in {"interrupted", "unresponsive"}:
                     row["state"] = "interrupted"
                     row["active_steps"] = ["执行驱动失联；需核对恢复状态，不能直接重跑任务。"]
         except (OSError, ValueError, RuntimeError):
@@ -773,7 +928,60 @@ class ProgressStore:
                 row["error"] = safe_err
             elif safe_err and safe_err not in str(row.get("error")):
                 row["error"] = _safe(f"{row['error']} · 底层异常：{safe_err}", 300)
+        try:
+            row["unblock_action"] = _format_unblock_action(
+                inspect_rework_recommendation_readonly(path, row.get("run_id") or None)
+            )
+        except (OSError, ValueError, RuntimeError):
+            row["unblock_action"] = _format_unblock_action({"can_unblock": False, "block_kind": "unavailable", "disabled_reason": "unavailable"})
         return row
+
+    def submit_rework(
+        self,
+        identifier: str,
+        *,
+        target_ticket_ids: list[str] | None = None,
+        instructions: str | None = None,
+        resume_only: bool = False,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            path = self._discover().get(identifier)
+            if path is None:
+                raise KeyError(identifier)
+            header = self._read_header(path, max_bytes=_MAX_STATUS_HEADER_BYTES)
+        from contextlib import nullcontext
+        from .desktop_state import managed_instance_id, managed_state
+        from .platform_files import FileLock
+
+        d_state = managed_state(header)
+        inst_id = managed_instance_id(header)
+        ctrl_ctx = FileLock(d_state.root / f"control-{inst_id}.lock") if (d_state is not None and inst_id is not None) else nullcontext()
+        with ctrl_ctx:
+            rework_res = submit_rework_or_unblock(
+                path,
+                header["run_id"],
+                target_ticket_ids=target_ticket_ids,
+                instructions=instructions,
+                reason="webui operator rework",
+                resume_only=resume_only,
+                operation_id=operation_id,
+            )
+            driver_res = ensure_run_driver_active(path, header["run_id"])
+        with self._lock:
+            self._cache.pop(identifier, None)
+            self._evidence_cache.pop(identifier, None)
+            self._live_cache.pop(identifier, None)
+        return {
+            "ok": True,
+            "run_id": _safe(header["run_id"], 150),
+            "reopen_epoch": self._metric(rework_res.get("reopen_epoch")),
+            "applied_action": _safe(rework_res.get("applied_action"), 32),
+            "target_displays": [_safe(x, 120) for x in (rework_res.get("target_displays") or ())],
+            "driver_launched": bool(driver_res.get("driver_launched")),
+            "driver_mode": _safe(driver_res.get("driver_mode"), 64),
+            "run": self.get_run(identifier),
+        }
 
     def list_runs(self) -> list[dict[str, Any]]:
         with self._lock:

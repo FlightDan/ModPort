@@ -30,7 +30,8 @@ MAX_DOCUMENT_TOTAL_BYTES = 2 * 1024 * 1024
 COPY_TIMEOUT_SECONDS = 60
 DOCUMENT_PATHS = ('gradle.properties', 'build.gradle', 'build.gradle.kts',
                   'gradle/libs.versions.toml', 'src/main/resources/META-INF/mods.toml',
-                  'src/main/resources/META-INF/neoforge.mods.toml')
+                  'src/main/resources/META-INF/neoforge.mods.toml',
+                  'src/main/resources/fabric.mod.json')
 EXCLUDED_NAMES = frozenset({
     '.git', '.gradle', 'build', 'out', 'node_modules',
     '.aws', '.ssh', '.codex', '.modport', '.kube', '.docker', '.azure',
@@ -442,7 +443,36 @@ def _new_workspace_path(source, snapshot_id):
     return source.with_name(source.name + '-modport-' + snapshot_id[8:20] + '-' + secrets.token_hex(4))
 
 
-def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch=None):
+def _validate_new_branch(source, controls, branch, deadline, overrides):
+    normalized = _git_text(source, controls, 'check-ref-format', '--branch', branch,
+                           deadline=deadline, overrides=overrides)
+    if normalized != branch:
+        raise ValueError('请输入明确的新分支名称，不支持分支切换表达式。')
+    existing = _git(source, controls, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch,
+                    deadline=deadline, overrides=overrides, check=False)
+    if existing.returncode == 0:
+        raise ValueError('该 Git 分支已经存在；请输入尚未使用的新分支名称。')
+    if existing.returncode != 1:
+        raise ValueError('无法检查新 Git 分支是否可用。')
+
+
+def validate_new_workspace_branch(path, branch):
+    if (not isinstance(branch, str) or not branch or len(branch) > 240 or branch != branch.strip()
+            or any(ord(char) < 32 for char in branch) or branch.startswith('-') or branch == 'HEAD'):
+        raise ValueError('请输入有效的新 Git 分支名称。')
+    source = Path(path)
+    with tempfile.TemporaryDirectory(prefix='modport-branch-check-') as directory:
+        controls = Path(directory)
+        deadline = time.monotonic() + COPY_TIMEOUT_SECONDS
+        _validate_new_branch(source, controls, branch, deadline, _repository_overrides(source, controls, deadline=deadline))
+
+
+def workspace_destination(path, snapshot_id, mode):
+    source = Path(path).resolve(strict=True)
+    return source if mode == 'direct' else _new_workspace_path(source, snapshot_id)
+
+
+def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch=None, destination=None):
     """Freeze source and prepare the actual developer folder, without running project code.
 
     Git bookkeeping additions belong only to ``git_worktree``. Direct mode never
@@ -464,7 +494,14 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
                 or branch != branch.strip() or any(ord(char) < 32 for char in branch)
                 or branch.startswith('-') or branch == 'HEAD'):
             raise ValueError('请输入有效的新 Git 分支名称。')
-    destination = source if mode == 'direct' else _new_workspace_path(source, snapshot_id)
+    if destination is None:
+        destination = workspace_destination(source, snapshot_id, mode)
+    else:
+        destination = Path(destination)
+        if mode == 'direct' and destination != source or mode != 'direct' and (
+            destination == source or destination.parent != source.parent or not destination.name.startswith(source.name + '-modport-')
+        ):
+            raise ValueError('无效的工作区预留路径。')
     # Validate before any output: the sibling may coincide with an application
     # root supplied by a caller, even though the selected project does not.
     application = Path(application_root).expanduser().absolute()
@@ -480,16 +517,7 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
         tracked = None
         if mode == 'git_worktree':
             overrides = _repository_overrides(source, controls, deadline=deadline)
-            normalized = _git_text(source, controls, 'check-ref-format', '--branch', branch,
-                                   deadline=deadline, overrides=overrides)
-            if normalized != branch:
-                raise ValueError('请输入明确的新分支名称，不支持分支切换表达式。')
-            existing = _git(source, controls, 'show-ref', '--verify', '--quiet', 'refs/heads/' + branch,
-                            deadline=deadline, overrides=overrides, check=False)
-            if existing.returncode == 0:
-                raise ValueError('该 Git 分支已经存在；请输入尚未使用的新分支名称。')
-            if existing.returncode != 1:
-                raise ValueError('无法检查新 Git 分支是否可用。')
+            _validate_new_branch(source, controls, branch, deadline, overrides)
             parent_commit = _git_text(source, controls, 'rev-parse', '--verify', 'HEAD^{commit}',
                                       deadline=deadline, overrides=overrides)
             tracked = _tracked_paths(source, controls, deadline=deadline, overrides=overrides)

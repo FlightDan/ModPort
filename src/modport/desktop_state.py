@@ -16,7 +16,7 @@ from typing import Any
 import uuid
 
 from .evidence import atomic_json
-from .lifecycle import read_driver_observation_readonly
+from .lifecycle import inspect_rework_recommendation_readonly, read_driver_observation_readonly
 from .platform_files import FileLock
 from .runner import is_driver_lease_held
 from .sdk_compat import open_sdk_state_readonly, sdk_state_db_path
@@ -40,11 +40,101 @@ def read_json(path: Path, *, limit: int = MAX_JSON_BYTES) -> Any:
     return json.loads(data)
 
 
+_TOKEN_BREAKDOWN_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "reasoning_tokens",
+)
+_ROLE_UNIT_RE = re.compile(r"([A-Za-z0-9_]+\[[^\]/:]{1,96}\])")
+
+
+def _build_token_breakdown(
+    used_docs: list[Mapping[str, Any]],
+    *,
+    used_tokens: int | None,
+) -> dict[str, Any]:
+    """Build a normalized token/cache/reasoning breakdown from sdk_budgets used_json dicts."""
+    empty: dict[str, Any] = {
+        "input_tokens": None,
+        "cache_creation_input_tokens": None,
+        "cache_read_input_tokens": None,
+        "total_input_tokens": None,
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "visible_output_tokens": None,
+        "total_tokens": used_tokens,
+        "cache_hit_ratio": None,
+        "reasoning_ratio": None,
+        "breakdown_complete": False,
+    }
+    if not used_docs:
+        return empty
+    total_turns = sum(int(d.get("model_turns") or 0) for d in used_docs if isinstance(d, Mapping))
+    has_any_breakdown = any(
+        isinstance(d, Mapping) and any(k in d for k in _TOKEN_BREAKDOWN_KEYS)
+        for d in used_docs
+    )
+    if not has_any_breakdown:
+        if used_tokens == 0 and total_turns == 0:
+            return {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "total_input_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "visible_output_tokens": 0,
+                "total_tokens": 0,
+                "cache_hit_ratio": None,
+                "reasoning_ratio": None,
+                "breakdown_complete": True,
+            }
+        return empty
+
+    sums = {k: 0 for k in _TOKEN_BREAKDOWN_KEYS}
+    for doc in used_docs:
+        if not isinstance(doc, Mapping):
+            continue
+        for key in _TOKEN_BREAKDOWN_KEYS:
+            val = doc.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                sums[key] += val
+    total_in = sums["input_tokens"] + sums["cache_creation_input_tokens"] + sums["cache_read_input_tokens"]
+    out_tok = sums["output_tokens"]
+    reas_tok = sums["reasoning_tokens"]
+    visible_out = max(0, out_tok - reas_tok)
+    accounted_total = total_in + out_tok
+    eff_total = used_tokens if used_tokens is not None else accounted_total
+    complete = (used_tokens is not None and accounted_total == used_tokens) or (used_tokens is None)
+    return {
+        "input_tokens": sums["input_tokens"],
+        "cache_creation_input_tokens": sums["cache_creation_input_tokens"],
+        "cache_read_input_tokens": sums["cache_read_input_tokens"],
+        "total_input_tokens": total_in,
+        "output_tokens": out_tok,
+        "reasoning_tokens": reas_tok,
+        "visible_output_tokens": visible_out,
+        "total_tokens": eff_total,
+        "cache_hit_ratio": round(sums["cache_read_input_tokens"] / total_in, 6) if total_in > 0 else None,
+        "reasoning_ratio": round(reas_tok / out_tok, 6) if out_tok > 0 else None,
+        "breakdown_complete": bool(complete),
+    }
+
+
 def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = None) -> dict[str, Any]:
     """Read token and call budget consumption strictly read-only from state.sqlite3."""
     root = Path(run_dir).resolve()
     db_path = sdk_state_db_path(root)
-    result: dict[str, Any] = {"used_tokens": None, "max_tokens": None, "limit_tokens": None, "exhausted": False, "usage_complete": False}
+    result: dict[str, Any] = {
+        "used_tokens": None,
+        "max_tokens": None,
+        "limit_tokens": None,
+        "exhausted": False,
+        "usage_complete": False,
+        "token_breakdown": _build_token_breakdown([], used_tokens=None),
+    }
     if not db_path.is_file() or db_path.is_symlink():
         return result
     try:
@@ -57,8 +147,10 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
             if eff_id is None:
                 top_rows = conn.execute("SELECT used_json FROM sdk_budgets WHERE parent_scope_id IS NULL").fetchall()
                 if top_rows:
-                    result["used_tokens"] = sum(int((json.loads(r[0]) if r[0] else {}).get("tokens") or 0) for r in top_rows)
+                    docs = [json.loads(r[0]) if r[0] else {} for r in top_rows]
+                    result["used_tokens"] = sum(int(d.get("tokens") or 0) for d in docs)
                     result["usage_complete"] = True
+                    result["token_breakdown"] = _build_token_breakdown(docs, used_tokens=result["used_tokens"])
                 return result
             brow = conn.execute(
                 "SELECT limits_json, used_json FROM sdk_budgets WHERE scope_id = ?",
@@ -68,7 +160,8 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
                 "SELECT used_json FROM sdk_budgets WHERE root_run_id = ? AND parent_scope_id IS NULL AND scope_id != ?",
                 (eff_id, f"run:{eff_id}"),
             ).fetchall()
-            extra_tok = sum(int((json.loads(r[0]) if r[0] else {}).get("tokens") or 0) for r in extra_rows)
+            extra_docs = [json.loads(r[0]) if r[0] else {} for r in extra_rows]
+            extra_tok = sum(int(d.get("tokens") or 0) for d in extra_docs)
             if brow is not None:
                 spec = json.loads(brow["limits_json"]) if brow["limits_json"] else {}
                 used = json.loads(brow["used_json"]) if brow["used_json"] else {}
@@ -79,22 +172,89 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
                 if isinstance(used_tok, int) and not isinstance(used_tok, bool):
                     result["used_tokens"] = used_tok + extra_tok
                     result["usage_complete"] = True
+                    result["token_breakdown"] = _build_token_breakdown([used, *extra_docs], used_tokens=result["used_tokens"])
                 if isinstance(max_tok, int) and not isinstance(max_tok, bool):
                     result["max_tokens"] = max_tok
                     result["limit_tokens"] = max_tok
                     if (result["used_tokens"] or 0) >= max_tok:
                         result["exhausted"] = True
                 if isinstance(max_calls, int) and not isinstance(max_calls, bool) and isinstance(used_calls, int):
-                    if used_calls >= max_calls and max_calls == 0:
+                    if max_calls >= 0 and used_calls >= max_calls:
                         result["exhausted"] = True
             elif extra_rows:
                 result["used_tokens"] = extra_tok
                 result["usage_complete"] = True
+                result["token_breakdown"] = _build_token_breakdown(extra_docs, used_tokens=result["used_tokens"])
         finally:
             conn.close()
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return result
     return result
+
+
+def read_sdk_token_breakdown_by_role_readonly(
+    run_dir: str | Path,
+    run_id: str | None = None,
+    *,
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    """Aggregate read-only per-role/unit token, cache hit, and reasoning metrics from sdk_budgets."""
+    root = Path(run_dir).resolve()
+    db_path = sdk_state_db_path(root)
+    if not db_path.is_file() or db_path.is_symlink():
+        return []
+    try:
+        conn = open_sdk_state_readonly(db_path)
+        try:
+            eff_id = run_id
+            if eff_id is None:
+                r = conn.execute("SELECT run_id FROM wf_runs ORDER BY created_at DESC LIMIT 1").fetchone()
+                eff_id = str(r[0]) if r else None
+            if eff_id is None:
+                return []
+            rows = conn.execute(
+                "SELECT b.scope_id, b.used_json, i.agent, i.request_id "
+                "FROM sdk_budgets b "
+                "LEFT JOIN sdk_invocations i ON i.invocation_id = b.scope_id "
+                "WHERE b.root_run_id = ? AND b.scope_id != ? "
+                "AND (b.parent_scope_id IS NULL OR b.parent_scope_id = ?)",
+                (eff_id, f"run:{eff_id}", f"run:{eff_id}"),
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return []
+
+    grouped_docs: dict[str, list[dict[str, Any]]] = {}
+    grouped_meta: dict[str, dict[str, int]] = {}
+    for scope_id, used_raw, agent, req_id in rows:
+        try:
+            used = json.loads(used_raw) if used_raw else {}
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(used, Mapping):
+            continue
+        req_text = str(req_id or "")
+        match = _ROLE_UNIT_RE.search(req_text)
+        role_label = match.group(1) if match else str(agent or str(scope_id).split("-", 1)[0] or "unknown")
+        grouped_docs.setdefault(role_label, []).append(dict(used))
+        meta = grouped_meta.setdefault(role_label, {"calls": 0, "model_turns": 0, "tokens": 0})
+        meta["calls"] += 1
+        meta["model_turns"] += int(used.get("model_turns") or 0)
+        meta["tokens"] += int(used.get("tokens") or 0)
+
+    entries: list[dict[str, Any]] = []
+    for role_label, docs in grouped_docs.items():
+        meta = grouped_meta[role_label]
+        bd = _build_token_breakdown(docs, used_tokens=meta["tokens"])
+        entries.append({
+            "role": role_label,
+            "calls": meta["calls"],
+            "model_turns": meta["model_turns"],
+            **bd,
+        })
+    entries.sort(key=lambda item: (int(item.get("total_tokens") or 0), item["calls"]), reverse=True)
+    return entries[: max(1, int(limit))]
 
 
 def _watchdog_terminal_or_suppressed(run_root: Path, instance_id: str, header: dict[str, Any] | None = None) -> bool:
@@ -137,21 +297,24 @@ def _is_unrecoverable_failure(obs: Mapping[str, Any]) -> bool:
     return bool(err.get("type") == "BudgetError" or rep.get("hard_stop") is True or "quota" in msg)
 
 
-def _driver_history_process_alive(obs: Mapping[str, Any]) -> bool:
+def _predecessor_exit_unverified(obs: Mapping[str, Any]) -> bool:
     from .platform_runtime import driver_namespace_match, process_identity_state
 
     hist = obs.get("driver_history")
     if not isinstance(hist, Mapping):
-        return False
+        return bool(obs.get("driver_epoch"))
     if driver_namespace_match(hist) is False:
-        return False
+        return True
     pid = hist.get("pid")
     birth = hist.get("birth")
     if not isinstance(birth, str) or not birth:
         boot, ticks = hist.get("boot_id"), hist.get("start_ticks")
         if boot and ticks is not None:
             birth = f"{boot}:{ticks}"
-    return process_identity_state(pid if type(pid) is int else None, birth if isinstance(birth, str) else None) is True
+    if type(pid) is int and pid > 0 and not birth:
+        import psutil
+        return psutil.pid_exists(pid)
+    return process_identity_state(pid if type(pid) is int else None, birth if isinstance(birth, str) else None) is not False
 
 
 def _projection_version(doc: dict[str, Any] | None, *, rev_key: str) -> tuple[int, int] | None:
@@ -292,6 +455,66 @@ class DesktopState:
                 "path TEXT PRIMARY KEY, instance TEXT NOT NULL UNIQUE)"
             )
 
+            connection.execute("CREATE TABLE IF NOT EXISTS create_operations (operation_id TEXT PRIMARY KEY, "
+                               "request_json TEXT NOT NULL, instance TEXT NOT NULL UNIQUE, plan_json TEXT NOT NULL)")
+            migrations = {
+                "instances": {"phase": "TEXT NOT NULL DEFAULT 'ready'", "marker_json": "TEXT",
+                              "desired_state": "TEXT NOT NULL DEFAULT 'running'", "control_rev": "INTEGER NOT NULL DEFAULT 0"},
+                "messages": {"request_id": "TEXT", "payload_json": "TEXT", "claim_id": "TEXT"},
+                "workspace_reservations": {"version": "TEXT NOT NULL DEFAULT 'legacy'"},
+            }
+            for table, columns in migrations.items():
+                current = {r["name"] for r in connection.execute(f"PRAGMA table_info({table})")}
+                for column, definition in columns.items():
+                    if column not in current:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def creation(self, operation_id: str, request_json: str):
+        with self.transaction() as db:
+            op = db.execute("SELECT * FROM create_operations WHERE operation_id=?", (operation_id,)).fetchone()
+        if op and op["request_json"] != request_json:
+            from .desktop_i18n import t
+            raise ValueError(t("该 operation_id 已绑定不同的创建参数。"))
+        return dict(op) if op else None
+
+    def begin_creation(self, operation_id, request_json, instance, name, plan, workspace_path):
+        marker = {"id": instance, "application_root": str(self.root),
+                  "source_identity_notice": plan["notice"], "source_details": None}
+        with self.transaction() as db:
+            db.execute("INSERT INTO create_operations VALUES (?,?,?,?)",
+                       (operation_id, request_json, instance, json.dumps(plan)))
+            db.execute("INSERT INTO instances(id,project_name,created,phase,marker_json) VALUES (?,?,?,'preparing',?)",
+                       (instance, name, time.time(), json.dumps(marker)))
+            if workspace_path:
+                self._reserve(db, instance, Path(workspace_path).resolve())
+
+    def set_phase(self, instance, phase):
+        with self.transaction() as db:
+            db.execute("UPDATE instances SET phase=? WHERE id=?", (phase, instance))
+
+    def creation_operation_id(self, instance: str) -> str | None:
+        with self.transaction() as db:
+            row = db.execute("SELECT operation_id FROM create_operations WHERE instance=?", (instance,)).fetchone()
+        return str(row["operation_id"]) if row and row["operation_id"] else None
+
+    def abandon_preparation(self, instance):
+        root = self.run_dir(instance)
+        if (root / "run.json").is_file():
+            return False
+        with self.transaction() as db:
+            if db.execute(
+                "UPDATE instances SET phase='abandoned', desired_state='stopped' "
+                "WHERE id=? AND phase IN ('preparing', 'preparing_workspace', 'submitting')",
+                (instance,),
+            ).rowcount:
+                db.execute("DELETE FROM workspace_reservations WHERE instance=?", (instance,))
+                return True
+        return False
+
+    def request_stop(self, instance):
+        with self.transaction() as db:
+            db.execute("UPDATE instances SET desired_state='stopped',control_rev=control_rev+1 WHERE id=?", (instance,))
+
     @contextmanager
     def transaction(self):
         connection = sqlite3.connect(self.database, timeout=10)
@@ -334,59 +557,68 @@ class DesktopState:
     ) -> None:
         root = self.run_dir(instance_id)
         with self.transaction() as connection:
-            connection.execute(
-                "INSERT INTO instances(id,project_name,created) VALUES (?,?,?)",
-                (instance_id, project_name, time.time()),
-            )
-        atomic_json(root / "desktop-instance.json", {
-            "id": instance_id, "application_root": str(self.root),
-            "source_identity_notice": source_identity_notice, "source_details": source_details,
-        })
+            marker = {"id": instance_id, "application_root": str(self.root),
+                      "source_identity_notice": source_identity_notice, "source_details": source_details}
+            connection.execute("INSERT INTO instances(id,project_name,created,marker_json) VALUES (?,?,?,?) "
+                               "ON CONFLICT(id) DO UPDATE SET marker_json=excluded.marker_json",
+                               (instance_id, project_name, time.time(), json.dumps(marker)))
+        atomic_json(root / "desktop-instance.json", marker)
+
+    @staticmethod
+    def _reserve(connection, instance_id, resolved):
+        for row in connection.execute("SELECT path,instance FROM workspace_reservations"):
+            other = Path(row["path"])
+            if row["instance"] == instance_id and other == resolved:
+                return
+            if row["instance"] == instance_id or resolved == other or resolved in other.parents or other in resolved.parents:
+                raise ValueError("该目录与另一迁移实例的开发区重叠；请先结束该实例或选择独立开发区。")
+        connection.execute("INSERT INTO workspace_reservations(path,instance,version) VALUES (?,?,?)",
+                           (str(resolved), instance_id, uuid.uuid4().hex))
 
     def reserve_workspace(self, instance_id: str, path: str | Path) -> None:
         self.run_dir(instance_id)
         resolved = Path(path).resolve(strict=True)
-        with self.transaction() as connection:
-            for row in connection.execute("SELECT path,instance FROM workspace_reservations").fetchall():
-                if row["instance"] == instance_id:
-                    if Path(row["path"]) != resolved:
-                        raise ValueError("实例不能更换已经预留的开发目录。")
-                    return
-                other = Path(row["path"])
-                if resolved == other or resolved in other.parents or other in resolved.parents:
-                    raise ValueError("该目录与另一迁移实例的开发区重叠；请先结束该实例或选择独立开发区。")
-            connection.execute("INSERT INTO workspace_reservations(path,instance) VALUES (?,?)", (str(resolved), instance_id))
+        with self.transaction() as db:
+            self._reserve(db, instance_id, resolved)
 
     def release_workspace(self, instance_id: str) -> None:
-        with self.transaction() as connection:
-            connection.execute("DELETE FROM workspace_reservations WHERE instance=?", (instance_id,))
+        self.release_workspace_if_quiescent(instance_id, self.run_dir(instance_id))
 
     def ensure_workspace_reserved(self, instance_id: str, path: str | Path) -> None:
         self.reserve_workspace(instance_id, path)
 
     def release_workspace_if_quiescent(
         self, instance_id: str, run_root: str | Path, *,
-        state: str | None = None, watchdog_terminal: bool = False,
+        state: str | None = None, watchdog_terminal: bool = False, expected_epoch: int | None = None,
     ) -> bool:
         """Release direct workspace reservation only when all 4 quiescence & terminal conditions hold."""
         root = Path(run_root).resolve()
-        if is_driver_lease_held(root):
+        from .evidence import workspace_lock
+        from .runner import DriverLeaseBusyError, hold_driver_lock_nonblocking
+
+        if root != self.run_dir(instance_id).resolve():
             return False
-        obs = read_driver_observation_readonly(root)
-        if _driver_history_process_alive(obs):
+        observed = read_driver_observation_readonly(root)
+        if not observed.get("run_id") or observed.get("lease_held") or expected_epoch is not None and expected_epoch != observed.get("reopen_epoch"):
             return False
-        auth_state = obs.get("status") if obs.get("status") != "unknown" else state
-        terminal_ok = (
-            auth_state in IRREVERSIBLE_TERMINAL
-            or (auth_state == "failed" and (watchdog_terminal or _is_unrecoverable_failure(obs)))
-        )
-        if not terminal_ok:
+        with self.transaction() as db:
+            reservation = db.execute("SELECT version FROM workspace_reservations WHERE instance=?", (instance_id,)).fetchone()
+        if reservation is None:
             return False
-        with self.transaction() as connection:
-            if is_driver_lease_held(root):
-                return False
-            connection.execute("DELETE FROM workspace_reservations WHERE instance=?", (instance_id,))
-        return True
+        try:
+            with workspace_lock(root / ".locks" / "continuation", blocking=False), hold_driver_lock_nonblocking(root):
+                obs = read_driver_observation_readonly(root)
+                if (obs.get("run_id") != observed["run_id"] or obs.get("reopen_epoch") != observed.get("reopen_epoch")
+                        or _predecessor_exit_unverified(obs)):
+                    return False
+                status = obs.get("status")
+                if not (status in IRREVERSIBLE_TERMINAL or status == "failed" and (watchdog_terminal or _is_unrecoverable_failure(obs))):
+                    return False
+                with self.transaction() as db:
+                    return bool(db.execute("DELETE FROM workspace_reservations WHERE instance=? AND version=?",
+                                           (instance_id, reservation["version"])).rowcount)
+        except (BlockingIOError, DriverLeaseBusyError):
+            return False
 
     def update_supervisor_atomic(self, instance_id: str, updater: Any, *, error: Any = False) -> dict[str, Any]:
         """Atomically read-modify-write `instances.supervisor` inside `BEGIN IMMEDIATE`, querying SDK authority."""
@@ -453,24 +685,38 @@ class DesktopState:
     def queued_message(self, instance_id: str) -> dict[str, Any] | None:
         with self.transaction() as connection:
             row = connection.execute(
-                "SELECT * FROM messages WHERE instance=? AND state='queued' ORDER BY created LIMIT 1",
+                "SELECT * FROM messages WHERE instance=? AND state IN ('queued','running') ORDER BY created LIMIT 1",
                 (instance_id,),
             ).fetchone()
         return dict(row) if row else None
 
-    def complete_message(self, message_id: str, reply: str, *, task_id: str | None = None) -> None:
-        with self.transaction() as connection:
-            connection.execute(
-                "UPDATE messages SET state='completed',task_id=COALESCE(?,task_id),reply=? WHERE id=?",
-                (task_id, str(reply)[:24000], message_id),
-            )
+    def reconnect_message(self, message_id, request_id, payload):
+        with self.transaction() as db:
+            db.execute("UPDATE messages SET request_id=?, payload_json=?, claim_id=COALESCE(claim_id,?) "
+                       "WHERE id=? AND state='running' AND (request_id IS NULL OR request_id=?)",
+                       (request_id, json.dumps(payload), uuid.uuid4().hex, message_id, request_id))
 
-    def fail_message(self, message_id: str, reason: str) -> None:
-        with self.transaction() as connection:
-            connection.execute(
-                "UPDATE messages SET state='failed',error=? WHERE id=? AND state IN ('queued','running')",
-                (str(reason)[:12000], message_id),
-            )
+    def claim_message(self, message_id, payload):
+        with self.transaction() as db:
+            row = db.execute("UPDATE messages SET state='running',request_id=?,payload_json=?,claim_id=? "
+                             "WHERE id=? AND state='queued' RETURNING *",
+                             ("desktop-chat:" + message_id, json.dumps(payload), uuid.uuid4().hex, message_id)).fetchone()
+            if row is None:
+                row = db.execute("SELECT * FROM messages WHERE id=? AND state='running' AND claim_id IS NOT NULL "
+                                 "AND request_id IS NOT NULL AND payload_json IS NOT NULL", (message_id,)).fetchone()
+            return dict(row) if row else None
+
+    def complete_message(self, message_id, reply, *, task_id, claim_id):
+        with self.transaction() as db:
+            return bool(db.execute("UPDATE messages SET state='completed',task_id=?,reply=?,error=NULL "
+                                   "WHERE id=? AND state='running' AND claim_id=?",
+                                   (task_id, str(reply)[:24000], message_id, claim_id)).rowcount)
+
+    def fail_message(self, message_id, reason, *, claim_id=None):
+        with self.transaction() as db:
+            db.execute("UPDATE messages SET state='failed',error=?,reply=NULL WHERE id=? AND "
+                       "((state='queued' AND ? IS NULL) OR (state='running' AND claim_id=?))",
+                       (str(reason)[:12000], message_id, claim_id, claim_id))
 
     def messages(self, instance_id: str) -> list[dict[str, Any]]:
         with self.transaction() as connection:
@@ -516,14 +762,14 @@ class DesktopState:
                 execution_state = attempt.get("state")
                 if execution_state == "succeeded" and result.get("status") == "completed":
                     reply = str(result.get("outputs", {}).get("desktop_chat_reply", result.get("detail") or "Supervisor 已完成处理。"))[:24000]
-                    connection.execute("UPDATE messages SET state='completed',task_id=?,reply=? WHERE id=?", (task_id, reply, row["id"]))
+                    connection.execute("UPDATE messages SET state='completed',error=NULL,task_id=?,reply=? WHERE id=?", (task_id, reply, row["id"]))
                 elif execution_state in {"failed", "cancelled", "rejected", "timed_out", "dead"} or result.get("status") in {"failed", "blocked"}:
                     detail = result.get("detail") or json.dumps(attempt.get("error") or {}, ensure_ascii=False) or execution_state
-                    connection.execute("UPDATE messages SET state='failed',task_id=?,error=? WHERE id=?", (task_id, str(detail)[:12000], row["id"]))
+                    connection.execute("UPDATE messages SET state='failed',reply=NULL,task_id=?,error=? WHERE id=?", (task_id, str(detail)[:12000], row["id"]))
                 elif execution_state != "planned":
                     if snapshot["state"] in TERMINAL:
                         connection.execute(
-                            "UPDATE messages SET state='failed',task_id=?,error=? WHERE id=?",
+                            "UPDATE messages SET state='failed',reply=NULL,task_id=?,error=? WHERE id=?",
                             (task_id, "实例已结束，监督任务结果未恢复；消息处理是否完成尚未验证。", row["id"]),
                         )
                     else:
@@ -551,6 +797,10 @@ class DesktopState:
     def status(self, instance_id: str) -> dict[str, Any]:
         record = self.get(instance_id)
         root = self.run_dir(instance_id)
+        if record["phase"] in {"preparing", "preparing_workspace", "submitting", "abandoned"} and not (root / "run.json").is_file():
+            return {"id": instance_id, "project_name": record["project_name"], "status": record["phase"],
+                    "desired_state": record["desired_state"], "budget": {}, "stages": {}, "messages": [],
+                    "supervisor": {"busy": False}, "elapsed_seconds": 0, "observed_at": record["created"]}
         header = read_json(root / "run.json")
         try:
             value = read_json(root / "desktop-status.json")
@@ -588,7 +838,10 @@ class DesktopState:
         token = read_sdk_token_budget_readonly(root, header["run_id"])
         value["budget"]["used_tokens"] = token["used_tokens"]
         value["budget"]["token_usage_complete"] = token["usage_complete"]
-        metadata = read_json(root / "desktop-instance.json", limit=8192)
+        value["budget"]["token_breakdown"] = token["token_breakdown"]
+        marker_path = root / "desktop-instance.json"
+        metadata = (read_json(marker_path, limit=MAX_JSON_BYTES) if marker_path.exists()
+                    else json.loads(record["marker_json"] or "{}"))
         from .workspace import validate_workspace_spec
 
         workspace = header.get("request", {}).get("local_workspace")
@@ -607,6 +860,10 @@ class DesktopState:
             notice_parts.append({"kind": "framework", "text": "状态投影超过 30 秒未更新；这不证明进程已退出。请查看持久监督器或环境检查。"})
         value["_desktop_notice_parts"] = [part for part in notice_parts if part["text"]]
         value["notice"] = "\n".join(str(part["text"]) for part in notice_parts if part["text"]) or None
+        try:
+            value["unblock_action"] = inspect_rework_recommendation_readonly(root, header["run_id"])
+        except (OSError, ValueError, RuntimeError):
+            value["unblock_action"] = {"can_unblock": False, "block_kind": "unavailable", "disabled_reason": "unavailable", "recommended_targets": [], "recommended_displays": [], "recommended_instructions": None, "available_targets": []}
         return value
 
 
@@ -614,7 +871,22 @@ def managed_state(header: Mapping[str, Any]) -> DesktopState | None:
     root = Path(header["run_dir"])
     marker = root / "desktop-instance.json"
     if not marker.exists():
-        return None
+        if not INSTANCE_ID.fullmatch(root.name) or root.parent.name != "instances" or not (root.parent.parent / "desktop.sqlite3").is_file():
+            return None
+        state = DesktopState(root.parent.parent)
+        record = state.get(root.name)
+        if record["marker_json"]:
+            metadata = json.loads(record["marker_json"])
+        else:
+            # Original registries stored the source notice only in the marker.
+            if header.get("run_id") != root.name or Path(header["run_dir"]).resolve() != state.run_dir(root.name):
+                raise ValueError("cannot recover unbound legacy instance marker")
+            metadata = {"id": root.name, "application_root": str(state.root),
+                        "source_identity_notice": None, "source_details": None}
+            with state.transaction() as db:
+                db.execute("UPDATE instances SET marker_json=? WHERE id=? AND marker_json IS NULL",
+                           (json.dumps(metadata), root.name))
+        atomic_json(marker, metadata)
     info = marker.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("desktop instance marker must be a regular file")
@@ -622,13 +894,21 @@ def managed_state(header: Mapping[str, Any]) -> DesktopState | None:
     cached = _managed_stores.get(str(root))
     if cached and cached[0] == key:
         return cached[1]
-    value = read_json(marker, limit=4096)
+    value = read_json(marker, limit=MAX_JSON_BYTES)
     state = DesktopState(value["application_root"])
     if state.run_dir(value["id"]).resolve() != root.resolve():
         raise ValueError("desktop instance marker lies outside its application root")
     state.get(value["id"])
     _managed_stores[str(root)] = (key, state)
     return state
+
+
+def ensure_driver_workspace(header):
+    workspace = (header.get("request") or {}).get("local_workspace")
+    if workspace and workspace.get("mode") == "direct":
+        state = managed_state(header)
+        if state is not None:
+            state.ensure_workspace_reserved(Path(header["run_dir"]).name, workspace["path"])
 
 
 def managed_instance_id(header: Mapping[str, Any]) -> str | None:
@@ -638,14 +918,14 @@ def managed_instance_id(header: Mapping[str, Any]) -> str | None:
 def group_for_stage(stage: str) -> str:
     if stage == "supervisor":
         return "preparation"
-    if stage in {"coder", "goal_prepare", "implementation", "development_integrate", "code_cleanup"}:
+    if stage in {"plan_lock", "coder", "target_integrate_build", "goal_prepare", "implementation", "development_integrate", "code_cleanup"}:
         return "implementation"
-    if stage in {"target_build", "code_review", "delivery", "final_cleanup"} or stage.startswith(("acceptance_", "client_", "artifact_")):
+    if stage in {"target_verify", "target_build", "code_review", "delivery", "final_cleanup"} or stage.startswith(("acceptance_", "client_", "artifact_")):
         return "testing"
     return "preparation"
 
 
-def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, force: bool = False) -> None:
+def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, force: bool = False) -> bool:
     """Publish monotonic read-only desktop-status.json projections."""
     if snapshot.get("run_id", header["run_id"]) != header["run_id"]:
         raise ValueError("desktop snapshot names a different execution Run")
@@ -656,7 +936,7 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
     with _publish_lock:
         previous = _published.get(header["run_dir"])
         if not force and previous and previous[0] == key and now - previous[1] < 3:
-            return
+            return False
         _published[header["run_dir"]] = (key, now)
     run_root = Path(header["run_dir"])
     lock_dir = run_root / ".locks"
@@ -664,9 +944,11 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
     with FileLock(lock_dir / "projection.lock"):
         state = managed_state(header)
         if state is None:
-            return
+            return False
         instance_id = managed_instance_id(header)
         assert instance_id is not None
+        if read_json(run_root / "run.json").get("run_id") != header["run_id"]:
+            return False
         projection = run_root / "desktop-status.json"
         prev_desktop = None
         if projection.is_file() and not projection.is_symlink():
@@ -679,10 +961,10 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
             state_key="sdk_state", rev_key="sdk_revision",
             new_gen=new_gen, new_rev=new_rev, new_state=str(snapshot["state"]),
         ):
-            return
+            return False
         if snapshot["state"] in TERMINAL:
             state.release_workspace_if_quiescent(
-                instance_id, run_root, state=str(snapshot["state"]),
+                instance_id, run_root, state=str(snapshot["state"]), expected_epoch=snapshot.get("sdk_reopen_epoch"),
                 watchdog_terminal=_watchdog_terminal_or_suppressed(run_root, instance_id, dict(header)),
             )
         state.settle_messages(snapshot, instance_id=instance_id)
@@ -758,3 +1040,4 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
             if prev_desktop.get("status") in TERMINAL and prev_desktop.get("execution_run_id") == header["run_id"] and prev_desktop.get("sdk_revision") == snapshot.get("revision"):
                 value["elapsed_seconds"] = prev_desktop["elapsed_seconds"]
         atomic_json(projection, value)
+        return True

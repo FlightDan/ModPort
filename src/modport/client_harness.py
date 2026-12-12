@@ -443,9 +443,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PREFIX = "MODPORT_CLIENT_PREFLIGHT "
+CRASH_MARKERS = (
+    b"#@!@# Game crashed! Crash report saved to: #@!@#",
+    b"There was a fatal startup error:",
+)
 owned = []
 cancelled = 0
 
@@ -466,9 +471,12 @@ def spawn(argv, **kwargs):
     return process
 
 
-def stop_owned():
+def stop_processes(processes):
+    targets = [p for p in processes if p is not None]
+    if not targets:
+        return
     if os.name == "nt":
-        for process in reversed(owned):
+        for process in targets:
             if process.poll() is None:
                 process.terminate()
             try:
@@ -476,25 +484,37 @@ def stop_owned():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=1)
+            if process in owned:
+                owned.remove(process)
         # This cleans immediate children; descendant cleanup is verified by
         # the outer host AppContainer Job, never inferred from these waits.
         return
     # Every group was created by this wrapper with start_new_session=True.
     # Never signal the parent sandbox group or any existing display process.
-    for process in reversed(owned):
+    for process in targets:
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
     deadline = time.monotonic() + 1
-    while time.monotonic() < deadline and any(p.poll() is None for p in owned):
+    while time.monotonic() < deadline and any(p.poll() is None for p in targets):
         time.sleep(0.02)
-    for process in reversed(owned):
+    for process in targets:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         process.wait()
+        if process in owned:
+            owned.remove(process)
+
+
+def stop_process(process):
+    stop_processes([process])
+
+
+def stop_owned():
+    stop_processes(list(reversed(owned)))
 
 
 def report(error, environment=None):
@@ -504,24 +524,69 @@ def report(error, environment=None):
     print(PREFIX + json.dumps(value, sort_keys=True), flush=True)
 
 
-def wait_for(process, deadline):
+def stream_workload_output(stream, crash_seen_at):
+    fd = stream.fileno()
+    out_buf = getattr(sys.stdout, "buffer", None)
+    carry = b""
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        if out_buf is not None:
+            out_buf.write(chunk)
+            out_buf.flush()
+        else:
+            sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+            sys.stdout.flush()
+        if crash_seen_at[0] is None:
+            buf = carry + chunk
+            if any(marker in buf for marker in CRASH_MARKERS):
+                crash_seen_at[0] = time.monotonic()
+                carry = b""
+            else:
+                nl = buf.rfind(b"\n")
+                tail = buf[nl + 1:] if nl >= 0 else buf
+                carry = tail[-256:]
+
+
+def wait_for(process, deadline, crash_seen_at=None, crash_grace=0.0, display_owned=False):
     while process.poll() is None:
-        if cancelled or time.monotonic() >= deadline:
-            return None
+        now = time.monotonic()
+        if cancelled or now >= deadline:
+            return None, False
+        if (
+            display_owned
+            and crash_seen_at is not None
+            and crash_seen_at[0] is not None
+            and now >= crash_seen_at[0] + crash_grace
+        ):
+            return 1, True
         time.sleep(0.02)
-    return process.returncode
+    return process.returncode, False
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--display-timeout", type=float, default=10)
     parser.add_argument("--timeout", type=float, default=900)
+    parser.add_argument("--crash-grace", type=float, default=5.0)
     parser.add_argument("--game-directory", default=str(Path(os.environ['MODPORT_TARGET_RUNTIME_DIR']) / 'games' / 'client')
                         if 'MODPORT_TARGET_RUNTIME_DIR' in os.environ else '.modport/run-client')
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command or not math.isfinite(args.timeout) or not math.isfinite(args.display_timeout) or args.timeout <= 0 or args.display_timeout <= 0:
+    if (
+        not command
+        or not math.isfinite(args.timeout)
+        or not math.isfinite(args.display_timeout)
+        or not math.isfinite(args.crash_grace)
+        or args.timeout <= 0
+        or args.display_timeout <= 0
+        or args.crash_grace < 0
+    ):
         parser.error("command and positive deadlines required")
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
@@ -572,13 +637,17 @@ def main():
                     report("display_start_failed")
                     return 69
                 environment["DISPLAY"] = ":" + number.strip().decode("ascii")
+                # SDL3 (LWJGL 3.4 / Minecraft 26.3+) requests an sRGB-capable visual
+                # that Xvfb's software GLX cannot match; EGL on X11 succeeds via Mesa.
+                environment.setdefault("SDL_VIDEO_FORCE_EGL", "1")
+                environment.setdefault("CI", "true")
             # File capture avoids a stdout pipe deadlock and keeps probes under
             # the same process-group cancellation and overall deadline.
             with tempfile.TemporaryFile(mode="w+") as output:
                 preflight = spawn([sys.executable, str(Path(__file__).with_name("preflight.py")),
                                    "--game-directory=" + args.game_directory], env=environment,
                                   stdout=output, stderr=subprocess.STDOUT)
-                result = wait_for(preflight, min(deadline, time.monotonic() + 45))
+                result, _ = wait_for(preflight, min(deadline, time.monotonic() + 45))
                 if result is None:
                     report("execution_cancelled" if cancelled else "preflight_timeout")
                     return 128 + cancelled if cancelled else 124
@@ -601,8 +670,34 @@ def main():
                 return 128 + cancelled
             if time.monotonic() >= deadline:
                 return 124
-            workload = spawn(command, env=environment)
-            result = wait_for(workload, deadline)
+            display_owned = bool(observed.get("display_owned"))
+            if display_owned:
+                sys.stdout.flush()
+                workload = spawn(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                crash_seen_at = [None]
+                reader_thread = threading.Thread(target=stream_workload_output, args=(workload.stdout, crash_seen_at), daemon=True)
+                reader_thread.start()
+                result, crash_reaped = wait_for(
+                    workload,
+                    deadline,
+                    crash_seen_at=crash_seen_at,
+                    crash_grace=args.crash_grace,
+                    display_owned=True,
+                )
+                if result is None or crash_reaped:
+                    stop_process(workload)
+                reader_thread.join(timeout=1.0)
+                if reader_thread.is_alive():
+                    stop_process(workload)
+                    reader_thread.join(timeout=1.0)
+                if not reader_thread.is_alive():
+                    try:
+                        workload.stdout.close()
+                    except OSError:
+                        pass
+            else:
+                workload = spawn(command, env=environment)
+                result, _ = wait_for(workload, deadline)
             if result is None:
                 report("execution_cancelled" if cancelled else "workload_timeout", observed)
                 return 128 + cancelled if cancelled else 124

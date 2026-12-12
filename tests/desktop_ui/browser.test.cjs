@@ -18,9 +18,9 @@ const chromium = candidates.find(candidate => fs.existsSync(candidate));
 
 test('desktop renderer: repository → config → run, task visibility, chat, cancel and reconnect', {skip: !chromium, timeout: 45000}, async () => {
     const modelConfig = {default: {model: 'test-default', reasoning_effort: 'max'}, roles: {planner: {model: 'test-planner', reasoning_effort: 'high', fallback: {model: 'test/fallback', reasoning_effort: 'low'}}, coder: {model: 'test-author', reasoning_effort: 'high'}, supervisor: {model: 'test-supervisor', reasoning_effort: 'max'}}, stages: {code_review: {model: 'test-stage-review', reasoning_effort: 'medium'}}};
-    let modelSettings = {providers: [], model_config: modelConfig};
+    let modelSettings = {providers: [], model_config: modelConfig, unlimited_budget: false};
     const requests = []; let offline = false; let cancelled = false; let showWorkspace = true; let runNotice = null; const messages = [];
-    const runRecords = new Map([['browser-test', {workspace: {mode: 'copy', path: '/fixture/workspaces/browser-test'}}]]); let runSequence = 0; let runFetchSequence = 0;
+    const runRecords = new Map([['browser-test', {workspace: {mode: 'copy', path: '/fixture/workspaces/browser-test'}}]]); let lostCreateReplies = 0; let runSequence = 0; let runFetchSequence = 0;
     const stageItems = [{id: 'pending-test', label: '尚未开始的测试', state: 'pending', active_agents: 0, active_subagents: null}, {id: 'done-test', label: '已完成测试', state: 'completed', active_agents: 0, active_subagents: 0}, {id: 'failed-test', label: '必须可见的失败', state: 'failed', detail: '<script>this is plain text</script>', active_agents: 0, active_subagents: null}, ...Array.from({length: 6}, (_, i) => ({id: `active-${i}`, label: `独立任务 ${i}`, state: 'running', active_agents: i + 1, active_subagents: i}))];
     const server = http.createServer(async (req, res) => {
         const chunks = []; for await (const chunk of req) chunks.push(chunk);
@@ -29,13 +29,18 @@ test('desktop renderer: repository → config → run, task visibility, chat, ca
         if (req.url.startsWith('/api/')) {
             res.setHeader('Content-Type', 'application/json');
             const send = data => res.end(JSON.stringify(data));
-            if (req.url === '/api/bootstrap') return send({workflow_version: 'test-current', platform: 'test', defaults: {max_seconds: 7200, max_tokens: 10000}, model_config: modelConfig, roles: [{id: 'default', label: '默认', group: 'author', target: 'default'}, {id: 'planner', label: '规划', group: 'author', target: 'role'}, {id: 'coder', label: '编写', group: 'author', target: 'role'}, {id: 'supervisor', label: '监督', group: 'review', target: 'role'}, {id: 'stage:code_review', label: '代码审查', group: 'review', target: 'stage', stage: 'code_review'}], environment: {ready: true, checks: [{id: 'python', label: 'Python', ready: true, detail: 'test environment'}]}, recent_runs: [{id: 'browser-test', project_name: '浏览器测试实例', status: 'running'}]});
+            if (req.url === '/api/bootstrap') return send({workflow_version: 'test-current', platform: 'test', defaults: {max_seconds: 7200, max_tokens: 10000, unlimited_budget: modelSettings.unlimited_budget}, model_config: modelConfig, roles: [{id: 'default', label: '默认', group: 'author', target: 'default'}, {id: 'planner', label: '规划', group: 'author', target: 'role'}, {id: 'coder', label: '编写', group: 'author', target: 'role'}, {id: 'supervisor', label: '监督', group: 'review', target: 'role'}, {id: 'stage:code_review', label: '代码审查', group: 'review', target: 'stage', stage: 'code_review'}], environment: {ready: true, checks: [{id: 'python', label: 'Python', ready: true, detail: 'test environment'}]}, recent_runs: [{id: 'browser-test', project_name: '浏览器测试实例', status: 'running'}]});
+            if (req.url === '/api/budget-settings') {
+                if (req.method === 'POST') modelSettings.unlimited_budget = Boolean(body.unlimited_budget);
+                return send({unlimited_budget: modelSettings.unlimited_budget});
+            }
             if (req.url === '/api/model-settings') {
-                if (req.method === 'POST') modelSettings = {model_config: body.model_config, providers: body.providers.map(({api_key, ...provider}) => ({...provider, api_key_configured: Boolean(api_key)}))};
+                if (req.method === 'POST') modelSettings = {...modelSettings, model_config: body.model_config, providers: body.providers.map(({api_key, ...provider}) => ({...provider, api_key_configured: Boolean(api_key)}))};
                 return send(modelSettings);
             }
             if (req.url === '/api/repository') return send({branches: ['main', 'release'], tags: ['test-tag'], default_revision: 'main', detected: {source_minecraft: '1.20.1', source_loader: 'forge', source_loader_version: '47.test'}, warnings: ['测试仓库版本需确认']});
             if (req.url === '/api/runs') {
+                if (lostCreateReplies > 0) { lostCreateReplies--; return res.end("{"); }
                 const id = `browser-test-${++runSequence}`;
                 const workspace = {mode: body.local_workspace_mode || 'copy', path: `/fixture/workspaces/${id}`, original_path: '/fixture/闭源 Mod', ...(body.local_branch_name ? {branch: body.local_branch_name} : {})};
                 runRecords.set(id, {body, workspace});
@@ -48,7 +53,7 @@ test('desktop renderer: repository → config → run, task visibility, chat, ca
                 if (offline) {res.statusCode = 503; return send({error: '测试连接中断'});}
                 const id = decodeURIComponent(runMatch[1]); const record = runRecords.get(id);
                 if (!record) {res.statusCode = 404; return send({error: 'unknown test run'});}
-                return send({id, project_name: id === 'browser-test' ? '已有实例恢复测试' : '浏览器测试实例', status: cancelled ? 'cancelled' : 'running', workspace: showWorkspace ? record.workspace : null, elapsed_seconds: 61 + ++runFetchSequence, budget: {max_seconds: 7200, max_tokens: 10000, used_tokens: null, token_usage_complete: false}, stages: {preparation: {state: 'failed', items: [{id: 'codemod', label: '应用迁移规则', state: 'failed', detail: '', error_code: 'codemod_rules_unavailable', active_agents: 0, active_subagents: null}, {id: 'source', label: '读取源码', state: 'completed', active_agents: 0, active_subagents: 0}]}, implementation: {state: 'running', items: stageItems}, testing: {state: 'pending', items: []}}, messages, supervisor: {busy: false}, notice: runNotice});
+                return send({id, project_name: id === 'browser-test' ? '已有实例恢复测试' : '浏览器测试实例', status: cancelled ? 'cancelled' : 'running', workspace: showWorkspace ? record.workspace : null, elapsed_seconds: 61 + ++runFetchSequence, budget: record?.body?.unlimited_budget ? {max_seconds: null, max_tokens: null, used_tokens: 42, token_usage_complete: true} : {max_seconds: 7200, max_tokens: 10000, used_tokens: null, token_usage_complete: false}, stages: {preparation: {state: 'failed', items: [{id: 'codemod', label: '应用迁移规则', state: 'failed', detail: '', error_code: 'codemod_rules_unavailable', active_agents: 0, active_subagents: null}, {id: 'source', label: '读取源码', state: 'completed', active_agents: 0, active_subagents: 0}]}, implementation: {state: 'running', items: stageItems}, testing: {state: 'pending', items: []}}, messages, supervisor: {busy: false}, notice: runNotice});
             }
             res.statusCode = 404; return send({error: 'test route not found'});
         }
@@ -310,6 +315,7 @@ test('desktop renderer: repository → config → run, task visibility, chat, ca
         assert.equal(await evaluate("!document.getElementById('workspace-git-reason').hidden && document.querySelector('input[name=\"local_workspace_mode\"][value=\"git_worktree\"]').disabled && document.querySelector('input[name=\"local_workspace_mode\"][value=\"copy\"]').checked"), true);
         await evaluate("document.getElementById('settings-form').requestSubmit()");
         await waitFor("document.getElementById('run-id').textContent === 'browser-test-2'");
+        assert.match(launchedGit.operation_id, /^[0-9a-f]{32}$/);
         const launchedCopy = requests.filter(req => req.method === 'POST' && req.path === '/api/runs')[1].body;
         assert.equal(launchedCopy.local_source_token, 'local-copy-token');
         assert.equal(launchedCopy.local_workspace_mode, 'copy');
@@ -327,9 +333,22 @@ test('desktop renderer: repository → config → run, task visibility, chat, ca
         await evaluate("document.getElementById('settings-form').requestSubmit()");
         assert.equal(await evaluate("!document.getElementById('workspace-direct-error').hidden && document.getElementById('workspace-direct-error').textContent.includes('需要先确认')"), true);
         assert.equal(requests.filter(req => req.method === 'POST' && req.path === '/api/runs').length, 2);
+        lostCreateReplies = 2;
         await evaluate("document.getElementById('direct-workspace-confirmed').click(); document.getElementById('settings-form').requestSubmit()");
-        await waitFor("document.getElementById('run-id').textContent === 'browser-test-3'");
-        const launchedDirect = requests.filter(req => req.method === 'POST' && req.path === '/api/runs')[2].body;
+        await waitFor("!document.getElementById('launch-button').disabled");
+        await evaluate("document.getElementById('contribution-body').dispatchEvent(new Event('input', {bubbles:true}))");
+        await evaluate("document.getElementById('settings-form').requestSubmit()");
+        await waitFor("!document.getElementById('launch-button').disabled");
+        const createRequests = () => requests.filter(req => req.method === 'POST' && req.path === '/api/runs');
+        assert.deepEqual(createRequests()[2].body, createRequests()[3].body);
+        await evaluate("const hours = document.getElementById('max-hours'); const old = hours.value; hours.value = '3'; hours.dispatchEvent(new Event('input', {bubbles:true})); hours.value = old; hours.dispatchEvent(new Event('input', {bubbles:true})); document.getElementById('settings-form').requestSubmit()");
+        await waitFor("document.getElementById('run-id').textContent === 'browser-test-3'").catch(async error => {
+            throw new Error(error.message + ' ' + JSON.stringify(createRequests().map(req => req.body.operation_id)) + ' ' +
+                await evaluate("document.getElementById('feedback').textContent"));
+        });
+        const launchedDirect = createRequests()[4].body;
+        assert.notEqual(launchedDirect.operation_id, createRequests()[2].body.operation_id);
+        assert.notEqual(launchedDirect.operation_id, launchedCopy.operation_id);
         assert.equal(launchedDirect.local_source_token, 'local-direct-token');
         assert.equal(launchedDirect.local_workspace_mode, 'direct');
         assert.equal(launchedDirect.local_branch_name, undefined);
@@ -606,6 +625,24 @@ test('desktop renderer: repository → config → run, task visibility, chat, ca
         await waitFor("!document.getElementById('model-settings-dialog').open");
         assert.equal(modelSettings.model_config.roles.planner.model, primaryBeforeFallbackOnly);
         assert.deepEqual(modelSettings.model_config.default.fallback, {model:`${backup.id}/backup-model`, reasoning_effort:'none'});
+        // Unlimited budget global switch toggles budget inputs, persists via /api/budget-settings, and displays unlimited run caps.
+        await evaluate("document.querySelector('.steps [data-screen=\"settings\"]').click()");
+        await waitFor("!document.getElementById('settings-screen').hidden");
+        await evaluate("const cb = document.getElementById('unlimited-budget'); cb.checked = true; cb.dispatchEvent(new Event('change'))");
+        await waitFor("document.getElementById('max-hours').disabled && document.getElementById('max-tokens').disabled");
+        for (let i = 0; i < 50 && !modelSettings.unlimited_budget; i++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(modelSettings.unlimited_budget, true);
+        await command('Emulation.setDeviceMetricsOverride', {width:375,height:812,deviceScaleFactor:1,mobile:false});
+        assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
+        await command('Emulation.setDeviceMetricsOverride', {width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+        await evaluate("document.getElementById('settings-form').requestSubmit()");
+        await waitFor("document.getElementById('run-id').textContent === 'browser-test-4'");
+        const launchedUnlimited = requests.filter(req => req.method === 'POST' && req.path === '/api/runs').at(-1).body;
+        assert.equal(launchedUnlimited.unlimited_budget, true);
+        assert.equal(launchedUnlimited.max_seconds, null);
+        assert.equal(launchedUnlimited.max_tokens, null);
+        assert.equal(await evaluate("document.getElementById('time-limit').textContent"), ' / 不限');
+        assert.equal(await evaluate("document.getElementById('token-limit').textContent"), ' / 不限');
         assert.deepEqual(pageErrors, []);
     } finally {
         socket?.close(); browser.kill('SIGTERM');

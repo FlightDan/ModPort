@@ -26,7 +26,7 @@ from modport.continuation import continue_from_planner
 from modport.desktop_driver import DesktopWatchdog, PersistentSupervisor, run_instance
 from modport.desktop_service import DesktopApplication, DesktopServer
 from modport.desktop_state import DesktopState, publish_snapshot
-from modport.development import step_development_integrate
+from modport.development import integrate_coder_units
 from modport.evidence import atomic_json
 from modport.graph_rag import sync_run_graph
 from modport.lifecycle import read_driver_observation_readonly
@@ -242,7 +242,6 @@ class DesktopWatchdogConcurrencyAuditTests(unittest.TestCase):
 
             publish_snapshot(header, {"run_id": inst_id, "state": "cancelled", "generation": 1, "revision": 6, "tasks": {}, "waits": {}}, force=True)
             store.reserve_workspace(other_inst, ws)
-            store.release_workspace(other_inst)
 
             inst_id2 = "desktop-" + "3" * 32
             r2 = store.run_dir(inst_id2)
@@ -260,7 +259,7 @@ class DesktopWatchdogConcurrencyAuditTests(unittest.TestCase):
             hdr2 = json.loads((r2 / "run.json").read_text(encoding="utf-8"))
             publish_snapshot(hdr2, {"run_id": inst_id2, "state": "failed", "generation": 1, "revision": 3, "tasks": {}, "waits": {}}, force=True)
             with self.assertRaisesRegex(ValueError, "重叠"):
-                store.reserve_workspace(other_inst, ws2)
+                store.reserve_workspace("desktop-" + "4" * 32, ws2)
 
     def test_finding7_and_finding3_watchdog_breaker_trips_across_reopens_and_checks_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -397,7 +396,7 @@ class DesktopWatchdogConcurrencyAuditTests(unittest.TestCase):
             ctrl = json.loads((root / "desktop-watchdog-control.json").read_text(encoding="utf-8"))
             self.assertTrue(ctrl["suppressed"])
 
-    def test_finding21_4d_create_run_releases_workspace_on_register_failure(self) -> None:
+    def test_register_failure_retains_preparing_owner_for_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_root = Path(tmp) / "data"
             ws = Path(tmp) / "mod-src"
@@ -422,7 +421,7 @@ class DesktopWatchdogConcurrencyAuditTests(unittest.TestCase):
                 svc._local_sources["tok1"] = {"path": str(ws)}
                 with self.assertRaisesRegex(RuntimeError, "db error"):
                     svc.create_run({
-                        "project_name": "Demo",
+                        "operation_id": "a" * 32, "project_name": "Demo",
                         "source_mode": "local",
                         "local_source_token": "tok1",
                         "local_workspace_mode": "direct",
@@ -435,7 +434,8 @@ class DesktopWatchdogConcurrencyAuditTests(unittest.TestCase):
                         "max_tokens": 50000,
                         "model_config": load_model_config(),
                     })
-            svc.state.reserve_workspace("desktop-" + "9" * 32, ws)
+            with self.assertRaisesRegex(ValueError, "重叠"):
+                svc.state.reserve_workspace("desktop-" + "9" * 32, ws)
 
 
 class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
@@ -489,7 +489,7 @@ class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
                 allowed = list((ctx.decision_context or {}).get("allowed_rework_targets") or ())
                 return Decision.rework(allowed[0]["ticket_id"], instructions="stagnant")
 
-            ops = MigrationOperations(handlers=_handlers_map(overrides={"platform_skill_review": always_rework}), isolation_mode="thread")
+            ops = MigrationOperations(handlers=_handlers_map(overrides={"skill_review": always_rework}), isolation_mode="thread")
             run = ops.submit(_skill_request(), run_dir=root, run_id="run-stagnant")
             parked = ops.execute(run)
             self.assertEqual("waiting", parked.status)
@@ -497,7 +497,7 @@ class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
             self.assertFalse((root / "artifacts/final-gate-breaker.json").exists())
 
             ops_ok = MigrationOperations(handlers=_handlers_map(), isolation_mode="thread")
-            reopened = ops_ok.reopen(root, "run-stagnant", stage="platform_diff", reason="operator reset")
+            reopened = ops_ok.reopen(root, "run-stagnant", stage="skill_diff", reason="operator reset")
             done = ops_ok.execute(reopened)
             self.assertEqual("succeeded", done.status)
 
@@ -536,12 +536,12 @@ class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
             ctx = make_step_context(
                 root,
                 ticket_id="integrate",
-                role="development_integrate",
+                role="target_integrate_build",
                 base_sha=base_sha,
                 input_artifacts={
-                    "implementation_manifest": (
+                    "normalized_dev_plan": (
                         json.dumps({"tasks": plan_tasks}),
-                        ".modport/in/implementation-manifest.json",
+                        ".modport/in/development-plan.json",
                     )
                 },
             )
@@ -549,7 +549,7 @@ class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
             c2 = ctx.git.commit_synthetic(base_sha=base_sha, files={"src/B.java": "class B { int y = 2; }\n"}, ticket_id="u2", rev=1)
             s1 = SimpleNamespace(data={"unit": "u1", "touched_files": ["src/A.java"]}, git_commit=c1)
             s2 = SimpleNamespace(data={"unit": "u2", "touched_files": ["src/B.java"]}, git_commit=c2)
-            out = step_development_integrate.fn(ctx, impl={"tasks": plan_tasks}, coders=[s1, s2], units=["u1", "u2"], base=base_sha)
+            out = integrate_coder_units(ctx, impl={"tasks": plan_tasks}, coders=[s1, s2], units=["u1", "u2"], base=base_sha)
             self.assertEqual(["u1", "u2"], out["integrated_units"])
             self.assertIn("int x = 1;", (ctx.workspace / "src/A.java").read_text(encoding="utf-8"))
             self.assertIn("int y = 2;", (ctx.workspace / "src/B.java").read_text(encoding="utf-8"))
@@ -558,7 +558,7 @@ class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
             c_bad = ctx.git.commit_synthetic(base_sha=base_sha, files={"src/B.java": "class B { int hijack = 1; }\n"}, ticket_id="u1_bad", rev=1)
             s_bad = SimpleNamespace(data={"unit": "u1", "touched_files": ["src/B.java"]}, git_commit=c_bad)
             with self.assertRaisesRegex(ValueError, "owned_paths"):
-                step_development_integrate.fn(ctx, impl={"tasks": plan_tasks}, coders=[s_bad, s2], units=["u1", "u2"], base=base_sha)
+                integrate_coder_units(ctx, impl={"tasks": plan_tasks}, coders=[s_bad, s2], units=["u1", "u2"], base=base_sha)
 
     def test_finding21_4e_working_goal_workspace_confined_atomic_update(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

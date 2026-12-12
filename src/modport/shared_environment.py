@@ -224,10 +224,13 @@ def shared_environment_layout(
         if wrapper.is_file():
             gradle = parse_wrapper_gradle_version(wrapper)
     gradle_home = cache / "gradle" / _version(gradle) if gradle else None
-    minecraft, loader = manifest.get("minecraft_version"), manifest.get("neoforge_version")
+    minecraft = manifest.get("minecraft_version")
+    loader = manifest.get("loader_version") or manifest.get("neoforge_version")
+    target_loader = str(manifest.get("target_loader") or request.get("target_loader") or "neoforge").strip().lower()
     environment = artifacts = project = None
     if minecraft and loader:
-        stack = Path(_version(minecraft)) / ("neoforge-" + _version(loader))
+        stack_prefix = "neoforge-" if target_loader == "neoforge" else f"{_version(target_loader)}-"
+        stack = Path(_version(minecraft)) / (stack_prefix + _version(loader))
         environment = root / "test-environments" / stack
         selection = options.get("target_runtime_selection")
         if selection is None and (run_root_p / ".modport" / "sdk" / "state.sqlite3").is_file():
@@ -268,16 +271,27 @@ def static_source_contexts(
     request = manifest.get("request", payload.get("request", payload))
     if not isinstance(request, Mapping):
         raise ValueError("source request provenance must be an object")
+    tgt_loader = str(manifest.get("target_loader") or request.get("target_loader") or "neoforge").strip().lower()
+    tgt_version = manifest.get("loader_version") or manifest.get("neoforge_version")
+    tgt_dir = "moddev-artifacts" if tgt_loader == "neoforge" else f"{tgt_loader}-artifacts"
     result: dict[str, dict[str, str]] = {}
     for context, minecraft, loader, version, directory in (
         ("original", request.get("source_minecraft"), request.get("source_loader"), request.get("source_loader_version"), "static-sources"),
-        ("target", manifest.get("minecraft_version"), "neoforge", manifest.get("neoforge_version"), "moddev-artifacts"),
+        ("target", manifest.get("minecraft_version"), tgt_loader, tgt_version, tgt_dir),
     ):
         if not all(isinstance(v, str) and v for v in (minecraft, loader, version)):
             continue
         storage = _safe_path(source_storage_root) if source_storage_root is not None else storage_root()
         path = storage / "cache/minecraft" / _version(minecraft) / (_version(loader) + "-" + _version(version)) / directory
         result[context] = {"root": str(_safe_path(path)), "minecraft": minecraft, "loader": loader, "loader_version": version}
+        if context == "target" and isinstance(request.get("source_repository"), str) and request["source_repository"]:
+            proj_path = _provenance_path(storage / "cache" / "projects", request["source_repository"])
+            subdir = request.get("source_subdirectory", request.get("project_subdirectory"))
+            if isinstance(subdir, str) and subdir:
+                proj_path = _provenance_path(proj_path / "subdirectory", subdir)
+            stack_prefix = "neoforge-" if loader == "neoforge" else f"{_version(loader)}-"
+            proj_mc_art = proj_path / _version(minecraft) / (stack_prefix + _version(version)) / "build" / "minecraft-artifacts"
+            result[context]["project_artifacts_root"] = str(_safe_path(proj_mc_art))
         java = request.get("source_java") if context == "original" else manifest.get("java_version")
         if java is not None:
             result[context]["java"] = str(java)
@@ -293,6 +307,12 @@ def static_source_contexts(
             coord = version if version.startswith(minecraft + "-") else minecraft + "-" + version
             for cache in caches:
                 sources = cache / "caches/modules-2/files-2.1/net.minecraftforge/forge" / _version(coord)
+                if gradle or sources.is_dir():
+                    result[context]["loader_sources_root"] = str(_safe_path(sources))
+                    break
+        elif loader == "fabric":
+            for cache in caches:
+                sources = cache / "caches/modules-2/files-2.1/net.fabricmc/fabric-loader" / _version(version)
                 if gradle or sources.is_dir():
                     result[context]["loader_sources_root"] = str(_safe_path(sources))
                     break

@@ -1,4 +1,4 @@
-"""Small authenticated, read-only LAN monitor. Never opens a migration session."""
+"""Authenticated LAN monitor with explicit operator rework/unblock control. Never creates new migration Runs."""
 from collections import deque
 import hashlib
 import hmac
@@ -178,18 +178,67 @@ class WebHandler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "请求来源或格式不正确"})
             return
         path = urlsplit(self.path).path
-        if path not in {"/api/login", "/api/logout"}:
+        parts = path.strip("/").split("/")
+        is_rework = len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "rework"
+        if path not in {"/api/login", "/api/logout"} and not is_rework:
             self.reply(405, {"error": "此页面仅支持查看"})
             return
+        if is_rework and not self.authenticated():
+            self.reply(401, {"error": "请先登录"})
+            return
+        max_len = 32768 if is_rework else 8192
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 8192 or self.headers.get("Transfer-Encoding"):
+            if not 0 < length <= max_len or self.headers.get("Transfer-Encoding"):
                 raise ValueError()
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError()
         except (ValueError, OSError):
             self.reply(400, {"error": "请求格式不正确"})
+            return
+        if is_rework:
+            allowed = {"target_ticket_ids", "instructions", "resume_only", "operation_id"}
+            if set(body) - allowed:
+                self.reply(400, {"error": "请求包含不支持的参数"})
+                return
+            targets = body.get("target_ticket_ids")
+            instructions = body.get("instructions")
+            resume_only = body.get("resume_only", False)
+            operation_id = body.get("operation_id")
+            if targets is not None and (
+                not isinstance(targets, list)
+                or not 1 <= len(targets) <= 16
+                or any(not isinstance(t, str) or not t.strip() or len(t) > 256 for t in targets)
+            ):
+                self.reply(400, {"error": "返工目标参数格式不正确"})
+                return
+            if instructions is not None and (not isinstance(instructions, str) or len(instructions) > 8000):
+                self.reply(400, {"error": "返工指令须为不超过 8000 字符的文本"})
+                return
+            if type(resume_only) is not bool:
+                self.reply(400, {"error": "resume_only 必须为布尔值"})
+                return
+            if operation_id is not None and (not isinstance(operation_id, str) or not operation_id.strip() or len(operation_id) > 160):
+                self.reply(400, {"error": "operation_id 格式不正确"})
+                return
+            try:
+                data = self.server.store.submit_rework(
+                    unquote(parts[2]),
+                    target_ticket_ids=targets,
+                    instructions=instructions,
+                    resume_only=resume_only,
+                    operation_id=operation_id,
+                )
+                self.reply(200, data)
+            except (KeyError, FileNotFoundError):
+                self.reply(404, {"error": "未找到该运行或步骤"})
+            except ValueError as error:
+                from .web_data import _safe
+                cleaned = re.sub(r"(?:[A-Za-z]:\\\\|/)[^\s\"'，。；]+", "[路径已隐藏]", _safe(str(error), 300))
+                self.reply(400, {"error": cleaned or "当前状态不允许提交返工"})
+            except Exception:
+                self.reply(503, {"error": "暂时无法提交返工或恢复，请稍后重试"})
             return
         with self.server.auth_lock:
             status, response, headers = self.auth_response(path, body)

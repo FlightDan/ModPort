@@ -41,11 +41,18 @@ class RuntimeTransaction:
     baseline: dict[str, Any] = field(default_factory=dict)
 
 
+def _sanitize_scope_segment(value: str) -> str:
+    cleaned = _SAFE.sub("_", value.strip())
+    if not cleaned or cleaned in {".", ".."} or all(ch == "." for ch in cleaned):
+        raise ValueError(f"invalid runtime scope identifier: {value!r}")
+    return cleaned
+
+
 def runtime_scope(*, isolated_environment: str | None = None, regression_scope: str | None = None) -> str:
     if isolated_environment:
-        return "isolated/" + _SAFE.sub("_", isolated_environment)
+        return "isolated/" + _sanitize_scope_segment(isolated_environment)
     if regression_scope:
-        return "scopes/" + _SAFE.sub("_", regression_scope)
+        return "scopes/" + _sanitize_scope_segment(regression_scope)
     return "default"
 
 
@@ -225,11 +232,17 @@ def journal_problems(tx: RuntimeTransaction) -> list[str]:
                 problems.append("restart mutation journal lacks its persisted readback: " + relative)
         elif path.suffix == ".jsonl":
             try:
-                status = json.loads(path.read_text(encoding="utf-8").splitlines()[0]).get("status")
-            except (OSError, ValueError, IndexError):
+                nonempty_lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if not nonempty_lines:
+                    raise ValueError("empty jsonl journal")
+                parsed_rows = [json.loads(ln) for ln in nonempty_lines]
+            except (OSError, ValueError):
                 problems.append("unreadable journal: " + relative)
                 continue
-            if status == "prepared":
+            if any(not isinstance(row, dict) for row in parsed_rows):
+                problems.append("unreadable journal: " + relative)
+                continue
+            if any(row.get("status") == "prepared" for row in parsed_rows):
                 problems.append("journal was prepared but never retired: " + relative)
     return problems
 

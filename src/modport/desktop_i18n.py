@@ -74,6 +74,9 @@ MESSAGES = {
     '准备工作目录': 'Prepare workspace',
     '默认任务': 'Default tasks', '规划': 'Planning', '代码编写': 'Coding', '监督': 'Supervision', '需求审查': 'Requirement review', '上下文整理': 'Context summarization',
     '不支持的项目参数：{fields}': 'Unsupported project parameters: {fields}',
+    '必须提供有效的 operation_id（小写 UUID 或 32 位十六进制标识）。': 'A valid operation_id is required (lowercase UUID or 32 hexadecimal characters).',
+    '该 operation_id 已绑定不同的创建参数。': 'This operation_id is already bound to different creation parameters.',
+    '工作区准备已中断；请使用新的创建操作。': 'Workspace preparation was interrupted. Start a new creation operation.',
     '项目名称须包含 1–120 个字符。': 'The project name must contain 1–120 characters.',
     '请选择远程仓库或本地代码库。': 'Select a remote repository or local source folder.',
     '本地模式使用所选目录的当前文件，不接受远程地址或分支。': 'Local mode uses the selected folder’s current files and does not accept a remote URL or revision.',
@@ -97,6 +100,7 @@ MESSAGES = {
     '请求大小不正确。': 'The request size is invalid.', '实例或接口不存在。': 'The instance or endpoint does not exist.',
     '本机服务无法完成此请求，请查看实例诊断。': 'The local service could not complete this request. Check the instance diagnostics.',
     'Application authentication required': 'Application authentication required',
+    '无限预算开关必须是布尔值。': 'The unlimited budget switch must be a boolean.',
 }
 
 # Translations for fixed English service and supervisor validation messages.
@@ -144,7 +148,10 @@ STAGE_LABELS = {
     'target_contract_design': '目标契约设计', 'target_contract_review': '目标契约审查', 'target_contract_freeze': '冻结目标契约',
     'artifact_verification': '产物行为验证', 'summary': '上下文整理',
     'artifact_test_design': '产物测试设计', 'artifact_test_execute': '执行产物测试',
-    'artifact_test_report': '产物测试报告', 'build_prepare': '构建准备', 'final_cleanup': '最终整理',
+    'artifact_test_report': '产物测试报告', 'build_prepare': '构建准备', 'env_prepare': '构建环境适配', 'final_cleanup': '最终整理',
+    'codemod_prepare': '规则迁移与构建预备', 'compile_inventory': '预编译与迁移清单', 'architect': '架构适配与拆包规划',
+    'plan_lock': '冻结拆包拓扑', 'target_integrate_build': '集成与目标构建', 'target_verify': '目标预检与运行探针',
+    'skill_diff': '提取版本差异规则', 'skill_review': '迁移规则审查',
 }
 for _scope, _name in [('contract', '契约'), ('target', '目标')]:
     for _suffix, _label in [('diagnose', '诊断'), ('repair_plan', '修复规划'), ('repair_tasks', '修复任务'), ('repair_review', '修复审查')]:
@@ -264,6 +271,7 @@ CHINESE_MESSAGES.update({
     'Provider URL must be HTTP(S) without credentials, query or fragment': '提供方地址须使用 HTTP(S)，且不含凭据、查询参数或片段',
     'Configure between 1 and 64 models per provider': '每个提供方请配置 1–64 个模型',
     'Invalid model settings fields': '模型设置字段无效',
+    'Invalid budget settings fields': '预算设置字段无效',
     'Model IDs must be unique literal identifiers within a provider': '同一提供方的模型标识须唯一且为字面值',
     'Model token limits must be positive integers with output at most context': '模型 Token 上限须为正整数，且输出上限不能超过上下文上限',
     'Invalid model reasoning efforts': '模型推理强度配置无效', 'Invalid provider API key': '提供方 API 密钥无效',
@@ -368,6 +376,7 @@ MESSAGES.update({
     '未识别到源码中的 mod_id 字面量。本次暂用规范化仓库名称 {mod_id}；项目显示名称独立保存，实际源码身份仍由迁移源码读取确认。': 'No literal mod_id was detected in the source. The normalized repository name {mod_id} is used temporarily; the project display name is stored separately and migration source reading will confirm the actual source identity.',
     '本地源码快照包含 {count} 个文件，已排除 {excluded} 项。': 'The local source snapshot contains {count} files; {excluded} entries were excluded.',
     '持久监督器启动失败：{detail}': 'The persistent supervisor could not start: {detail}',
+    '实例尚未准备好执行返工或恢复操作。': 'The instance is not ready for rework or unblock operations.',
 })
 _TEMPLATES += (
     ('未识别到源码中的 mod_id 字面量。本次暂用规范化仓库名称 {mod_id}；项目显示名称独立保存，实际源码身份仍由迁移源码读取确认。', r'未识别到源码中的 mod_id 字面量。本次暂用规范化仓库名称 (?P<mod_id>[a-z0-9_]+)；项目显示名称独立保存，实际源码身份仍由迁移源码读取确认。'),

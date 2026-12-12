@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from typing import Any
 from uuid import uuid4
@@ -38,6 +39,15 @@ from .evidence import current_lock_fds, ensure_run_directory, file_digest
 from .manifest import canonical_json, select_neoforge_candidate
 from .models import LockedManifest, MigrationRequest, NeoForgeVersionCandidate
 from .platform_files import assert_no_reparse, atomic_write, file_os as os, metadata_is_host_owned
+from .platform_matrix import (
+    extract_declared_java_version,
+    gradle_supports_bootstrap_java,
+    infer_gradle_for_target,
+    infer_java_for_minecraft,
+    normalize_java_major,
+    normalize_loader,
+    synthesize_target_mdk_skeleton,
+)
 from .sdk_compat import sdk_release
 from .telemetry import extract_public_last_message, probe_process, redact, run_process
 from .triad_contracts import run_dir_from_ctx, triad_step
@@ -323,11 +333,25 @@ def _sandboxed_build_command(
     from .target_runtime import clear_pending_runtime_tx, cow_runtime_writable, prepare_target_runtime, reject_runtime_override
     from .target_session import harness_support_directory, nested_gradle_environment, reject_nested_gradle_override
 
-    del runtime_selection
+    from .runtime_selection import validate_runtime_selection
+
+    validated_sel = validate_runtime_selection(runtime_selection) if runtime_selection is not None else None
+    eff_operation = operation
+    if validated_sel is not None and operation is not None:
+        if isinstance(operation, Mapping):
+            merged_opts = dict(operation.get("options") or {})
+            merged_opts.setdefault("target_runtime_selection", dict(validated_sel))
+            eff_operation = {**operation, "options": merged_opts}
+        else:
+            from dataclasses import replace as _dc_replace, is_dataclass as _is_dc
+            cur_opts = dict(getattr(operation, "options", None) or {})
+            cur_opts.setdefault("target_runtime_selection", dict(validated_sel))
+            if _is_dc(operation):
+                eff_operation = _dc_replace(operation, options=cur_opts)
     reject_runtime_override(environment)
     reject_nested_gradle_override(environment)
-    if operation is not None or environment is not None:
-        environment = normalize_sandbox_environment(operation, environment)
+    if eff_operation is not None or environment is not None:
+        environment = normalize_sandbox_environment(eff_operation, environment)
         args = wrap_headless_display(args, environment=environment)
     external = prepare_external_build(
         root,
@@ -338,15 +362,18 @@ def _sandboxed_build_command(
         environment=environment,
         readonly_workspace=readonly_workspace,
         gradle_ro_cache=gradle_ro_cache,
-        operation=operation,
+        operation=eff_operation,
         timeout_seconds=timeout_seconds,
         writable_workspace_paths=writable_workspace_paths,
     )
     if external is not None:
-        return leased_build(root, workspace, external, operation) if not _defer_shared_lease else external
-    shared = shared_layout(root, workspace, operation)
+        if _defer_shared_lease:
+            return external
+        ext_layout = shared_layout(root, workspace, eff_operation, runtime_selection=validated_sel)
+        return leased_build(root, workspace, external, eff_operation, layout=ext_layout)
+    shared = shared_layout(root, workspace, eff_operation, runtime_selection=validated_sel)
     storage_support = shared_support(root, shared) if shared is not None else None
-    target_runtime, effective_environment = prepare_target_runtime(root, operation, environment=environment)
+    target_runtime, effective_environment = prepare_target_runtime(root, eff_operation, environment=environment)
     try:
         if shutil.which("bwrap") is None:
             raise RuntimeError("bubblewrap is required for untrusted Gradle execution")
@@ -385,15 +412,43 @@ def _sandboxed_build_command(
             "--setenv", "HOME", "/tmp/home", "--setenv", "GRADLE_USER_HOME", "/gradle-cache",
             "--setenv", "LANG", "C.UTF-8",
         ])
-        for cache_mount_rel in (".modport/caches/gradle-build-cache", ".modport/caches/minecraft-artifacts"):
+        from .shared_environment import storage_root as _active_storage_root
+
+        auth_storage = (
+            Path(shared.storage_root).resolve()
+            if (shared is not None and getattr(shared, "storage_root", None) is not None)
+            else Path(_active_storage_root()).resolve()
+        )
+        allowed_cache_mounts = {
+            ".modport/caches/gradle-build-cache": auth_storage / "toolchains" / "gradle-cache" / "build-cache-v1",
+            ".modport/caches/minecraft-artifacts": auth_storage / "toolchains" / "gradle-cache" / "minecraft-artifacts",
+        }
+        cache_mounts_to_bind: list[tuple[Path, str]] = []
+        for cache_mount_rel, expected_host_dir in allowed_cache_mounts.items():
             link_p = workspace / cache_mount_rel
             if link_p.is_symlink():
+                if expected_host_dir.is_symlink():
+                    raise PermissionError(f"host cache mount target must not be a symlink: {cache_mount_rel}")
                 target_cache = link_p.resolve()
+                if target_cache != expected_host_dir.resolve():
+                    raise PermissionError(f"unauthorized workspace cache symlink target for {cache_mount_rel}")
                 if target_cache.is_dir():
-                    command.extend(["--ro-bind", str(target_cache), f"/workspace/{cache_mount_rel}"])
+                    cache_mounts_to_bind.append((target_cache, f"/workspace/{cache_mount_rel}"))
+        caches_parent = workspace / ".modport/caches"
+        if (
+            cache_mounts_to_bind
+            and caches_parent.is_dir()
+            and not caches_parent.is_symlink()
+            and not caches_parent.parent.is_symlink()
+        ):
+            # Overlay the real .modport/caches dir with tmpfs so Linux mount(2) does not
+            # dereference dangling host symlinks inside bwrap's minimal rootfs.
+            command.extend(["--tmpfs", "/workspace/.modport/caches"])
+            for target_cache, sandbox_dest in cache_mounts_to_bind:
+                command.extend(["--ro-bind", str(target_cache), sandbox_dest])
         op_stage = operation.get("stage_id") if isinstance(operation, Mapping) else getattr(operation, "stage_id", None)
         if target_runtime is not None:
-            rt_mode = "--ro-bind" if (operation is not None and (op_stage == "test_recover" or not cow_runtime_writable(operation))) else "--bind"
+            rt_mode = "--ro-bind" if (operation is not None and not cow_runtime_writable(operation)) else "--bind"
             command.extend([rt_mode, str(target_runtime), "/modport-runtime"])
         if gradle_ro_cache is not None:
             dep_seed = Path(gradle_ro_cache)
@@ -439,6 +494,10 @@ def _sandboxed_build_command(
                 command.extend(["--setenv", k, v])
             if tuple(args[:2]) == ("bash", "/workspace/gradlew"):
                 args = ["python3", "/modport-storage-support/gradle-launch.py", "--", *args[1:]]
+            elif "--" in args:
+                sep = args.index("--")
+                if tuple(args[sep + 1 : sep + 3]) == ("bash", "/workspace/gradlew"):
+                    args = [*args[: sep + 1], "python3", "/modport-storage-support/gradle-launch.py", "--", *args[sep + 2 :]]
         wiring_support = root / "artifacts" / "harness-wiring"
         if wiring_support.exists():
             if not wiring_support.is_dir() or wiring_support.is_symlink() or wiring_support.resolve() != wiring_support.absolute() or any(p.is_symlink() for p in wiring_support.rglob("*")):
@@ -476,17 +535,27 @@ def _sandboxed_build_command(
         if shared is None:
             clear_pending_runtime_tx()
             return command
-        return leased_build(root, workspace, command, operation, layout=shared)
+        return leased_build(root, workspace, command, eff_operation, layout=shared)
     except BaseException:
         clear_pending_runtime_tx()
         raise
 
 
-def _forge_baseline_init(root: Path, *, cache_name: str) -> str:
-    init_path = root / "toolchains" / cache_name / "modport-forge-baseline.init.gradle"
+def _forge_baseline_init(root: Path, *, cache_name: str = "gradle-cache") -> str:
+    del cache_name
+    init_path = root / "artifacts" / "harness-wiring" / "modport-forge-baseline.init.gradle"
     init_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(init_path, FORGE_BASELINE_INIT.encode("utf-8"))
-    return "/gradle-cache/modport-forge-baseline.init.gradle"
+    return str(init_path.resolve()) if os.name == "nt" else "/modport-wiring/modport-forge-baseline.init.gradle"
+
+
+def _java_version_output_matches(version_output: str, required_java: str) -> bool:
+    req = str(required_java).strip()
+    if not req:
+        return False
+    if req == "8":
+        return bool(re.search(r'\bversion "(?:1\.8\.|8(?:[."]|$))', version_output))
+    return bool(re.search(rf'\bversion "{re.escape(req)}(?:[."]|$|\b)', version_output))
 
 
 def resolve_neoforge_versions(xml: bytes, minecraft_version: str) -> list[NeoForgeVersionCandidate]:
@@ -653,9 +722,551 @@ def discover_package_jars(worktree: Path) -> list[Path]:
     return sorted(jars, key=lambda p: (p.name.lower().endswith("-all.jar"), p))
 
 
+_MDK_ALL_CANDIDATES: tuple[str, ...] = (
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.properties",
+    "gradle/libs.versions.toml",
+    "gradle/wrapper/gradle-wrapper.properties",
+    "gradle/wrapper/gradle-wrapper.jar",
+    "gradlew",
+    "gradlew.bat",
+    "src/main/templates/META-INF/neoforge.mods.toml",
+    "src/main/resources/META-INF/neoforge.mods.toml",
+    "src/main/templates/META-INF/mods.toml",
+    "src/main/resources/META-INF/mods.toml",
+    "src/main/resources/fabric.mod.json",
+)
+
+
+def _read_java_release_major(home: Path) -> int | None:
+    release = home / "release"
+    if not release.is_file() or release.is_symlink():
+        return None
+    text = release.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r'^JAVA_VERSION="([^"]+)"', text, re.MULTILINE)
+    if not m:
+        return None
+    norm = normalize_java_major(m.group(1))
+    return int(norm) if norm is not None else None
+
+
+def _discover_bootstrap_java_home(root: Path, gradle_version: str) -> Path | None:
+    """Return a compatible JDK home only when the default system java cannot bootstrap Gradle."""
+    default_java = shutil.which("java")
+    if default_java:
+        resolved = Path(default_java).resolve()
+        home_cand = resolved.parent.parent
+        default_major = _read_java_release_major(home_cand)
+        if default_major is not None and gradle_supports_bootstrap_java(gradle_version, default_major):
+            return None
+
+    from .shared_environment import shared_environment_layout
+
+    candidates: list[Path] = []
+    if env_jh := os.environ.get("JAVA_HOME"):
+        candidates.append(Path(env_jh))
+    jvm_dir = Path("/usr/lib/jvm")
+    if jvm_dir.is_dir():
+        candidates.extend(sorted(p for p in jvm_dir.iterdir() if p.is_dir() and not p.is_symlink()))
+    try:
+        cache_gradle = shared_environment_layout(root).cache_root / "gradle"
+        if cache_gradle.is_dir():
+            for exe in sorted(cache_gradle.glob("*/jdks/**/bin/java")):
+                candidates.append(exe.parent.parent)
+    except Exception:
+        pass
+    for cand in candidates:
+        exe = cand / "bin" / ("java.exe" if os.name == "nt" else "java")
+        if not exe.is_file():
+            continue
+        major = _read_java_release_major(cand)
+        if major is not None and gradle_supports_bootstrap_java(gradle_version, major):
+            return cand.resolve()
+    return None
+
+
+def _collect_mdk_files_and_templates(mdk: Path) -> tuple[list[str], dict[str, str]]:
+    files: list[str] = []
+    templates: dict[str, str] = {}
+    if not mdk.is_dir():
+        return files, templates
+    for rel in _MDK_ALL_CANDIDATES:
+        target = mdk / rel
+        if not target.is_file() or target.is_symlink():
+            continue
+        files.append(rel)
+        if rel != "gradle/wrapper/gradle-wrapper.jar":
+            try:
+                templates[rel] = target.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                pass
+    return files, templates
+
+
+def ensure_locked_mdk_materialized(
+    root: Path,
+    manifest: LockedManifest | Mapping[str, Any],
+    *,
+    request: Mapping[str, Any] | None = None,
+    allow_synthesize_fallback: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
+    """Ensure ``root/toolchains/mdk`` exists for a locked manifest (including handoff runs)."""
+    mdk = root / "toolchains" / "mdk"
+    if mdk.is_dir() and not mdk.is_symlink():
+        return mdk
+    if mdk.is_symlink():
+        raise FileNotFoundError("locked MDK directory is missing")
+
+    req_obj = getattr(manifest, "request", None)
+    if request is not None:
+        eff_req: dict[str, Any] = dict(request)
+    elif hasattr(req_obj, "to_dict"):
+        eff_req = dict(req_obj.to_dict())
+    elif isinstance(req_obj, Mapping):
+        eff_req = dict(req_obj)
+    elif isinstance(manifest, Mapping) and isinstance(manifest.get("request"), Mapping):
+        eff_req = dict(manifest["request"])
+    else:
+        eff_req = {}
+
+    target_loader = normalize_loader(
+        getattr(manifest, "effective_target_loader", None)
+        or (manifest.get("target_loader") if isinstance(manifest, Mapping) else None)
+        or eff_req.get("target_loader"),
+        default="neoforge",
+    )
+    minecraft = str(
+        getattr(manifest, "minecraft_version", None)
+        or (manifest.get("minecraft_version") if isinstance(manifest, Mapping) else None)
+        or eff_req.get("target_minecraft")
+        or ""
+    ).strip()
+    loader_version = str(
+        getattr(manifest, "effective_loader_version", None)
+        or getattr(manifest, "neoforge_version", None)
+        or (manifest.get("loader_version") if isinstance(manifest, Mapping) else None)
+        or (manifest.get("neoforge_version") if isinstance(manifest, Mapping) else None)
+        or eff_req.get("target_loader_version")
+        or ""
+    ).strip()
+    mdk_repo = str(
+        getattr(manifest, "mdk_repository", None)
+        or (manifest.get("mdk_repository") if isinstance(manifest, Mapping) else None)
+        or ""
+    ).strip()
+    mdk_rev = str(
+        getattr(manifest, "mdk_commit", None)
+        or (manifest.get("mdk_commit") if isinstance(manifest, Mapping) else None)
+        or eff_req.get("mdk_revision")
+        or ""
+    ).strip()
+    if not mdk_repo and target_loader == "neoforge" and minecraft and re.fullmatch(r"[0-9a-f]{40}", mdk_rev):
+        mdk_repo = MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft)
+
+    required_java = (
+        normalize_java_major(
+            getattr(manifest, "java_version", None)
+            or (manifest.get("java_version") if isinstance(manifest, Mapping) else None)
+            or eff_req.get("target_java")
+        )
+        or infer_java_for_minecraft(minecraft or "1.21")
+    )
+    gradle_version = str(
+        getattr(manifest, "gradle_version", None)
+        or (manifest.get("gradle_version") if isinstance(manifest, Mapping) else None)
+        or infer_gradle_for_target(required_java, target_loader)
+    ).strip()
+
+    mdk.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = mdk.parent / ".mdk-materialize.lock"
+    with hold_flock(lock_path, timeout=300.0):
+        if mdk.is_dir() and not mdk.is_symlink():
+            return mdk
+
+        build_cache = _host_environment_build_cache(eff_req)
+        if (
+            build_cache is not None
+            and mdk_repo
+            and re.fullmatch(r"[0-9a-f]{40}", mdk_rev)
+            and not mdk_repo.startswith("synthesized://")
+        ):
+            seeded = build_cache.try_materialize_mdk(mdk_repo, mdk_rev, mdk)
+            if seeded is not None and mdk.is_dir() and not mdk.is_symlink():
+                return mdk
+
+        git_home = root / "toolchains" / "git-home"
+        git_home.mkdir(parents=True, exist_ok=True)
+        git_env = {
+            "HOME": str(git_home),
+            "XDG_CONFIG_HOME": str(git_home),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/bin/false",
+        }
+        logs_dir = root / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+
+        if mdk_repo.startswith(("https://", "http://")) and ".invalid" not in mdk_repo:
+            staging_root = Path(tempfile.mkdtemp(prefix=".mdk-materialize-", dir=mdk.parent))
+            staging = staging_root / "mdk"
+            try:
+                cloned = _exec(
+                    ["git", "clone", "--depth", "1", mdk_repo, str(staging)],
+                    cwd=root,
+                    log=logs_dir / "mdk-materialize-clone.log",
+                    timeout=300,
+                    env=git_env,
+                    cancel_check=cancel_check,
+                )
+                if cloned.returncode == 0:
+                    commit_ok = True
+                    if re.fullmatch(r"[0-9a-f]{40}", mdk_rev):
+                        head_res = _exec(
+                            ["git", "rev-parse", "HEAD"],
+                            cwd=staging,
+                            log=logs_dir / "mdk-materialize-resolve.log",
+                            timeout=60,
+                            env=git_env,
+                            cancel_check=cancel_check,
+                        )
+                        cur_head = (
+                            head_res.stdout.strip().splitlines()[-1].lower()
+                            if head_res.returncode == 0 and head_res.stdout.strip()
+                            else ""
+                        )
+                        if cur_head != mdk_rev.lower():
+                            fetched = _exec(
+                                ["git", "fetch", "--depth", "1", "origin", mdk_rev],
+                                cwd=staging,
+                                log=logs_dir / "mdk-materialize-fetch.log",
+                                timeout=300,
+                                env=git_env,
+                                cancel_check=cancel_check,
+                            )
+                            checked = (
+                                _exec(
+                                    ["git", "checkout", "--detach", mdk_rev],
+                                    cwd=staging,
+                                    log=logs_dir / "mdk-materialize-checkout.log",
+                                    timeout=60,
+                                    env=git_env,
+                                    cancel_check=cancel_check,
+                                )
+                                if fetched.returncode == 0
+                                else None
+                            )
+                            commit_ok = bool(checked is not None and checked.returncode == 0)
+                    if commit_ok:
+                        if build_cache is not None and re.fullmatch(r"[0-9a-f]{40}", mdk_rev):
+                            try:
+                                build_cache.publish_mdk_bundle(staging, mdk_repo, mdk_rev)
+                            except Exception:
+                                pass
+                        os.replace(staging, mdk)
+                        return mdk
+            finally:
+                if staging_root.exists():
+                    shutil.rmtree(staging_root, ignore_errors=True)
+
+        can_synthesize = bool(minecraft and loader_version) and (
+            mdk_repo.startswith("synthesized://") or allow_synthesize_fallback
+        )
+        if can_synthesize:
+            staging_root = Path(tempfile.mkdtemp(prefix=".mdk-materialize-", dir=mdk.parent))
+            staging = staging_root / "mdk"
+            try:
+                staging.mkdir(parents=True, exist_ok=True)
+                skeleton = synthesize_target_mdk_skeleton(
+                    target_loader=target_loader,
+                    minecraft_version=minecraft,
+                    loader_version=loader_version,
+                    java_version=required_java,
+                    gradle_version=gradle_version,
+                )
+                for rel, text in skeleton.items():
+                    dest = staging / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(text, encoding="utf-8")
+                _provision_gradle_wrapper_files(staging)
+                os.replace(staging, mdk)
+                return mdk
+            finally:
+                if staging_root.exists():
+                    shutil.rmtree(staging_root, ignore_errors=True)
+
+    raise FileNotFoundError("locked MDK directory is missing")
+
+
+def _ensure_cached_target_jars_for_locked_manifest(
+    ctx: StepContext,
+    *,
+    root: Path,
+    ws: Path,
+    manifest: LockedManifest,
+    request: Mapping[str, Any],
+) -> str | None:
+    """Warm up shared MC/loader target JAR caches when a locked-manifest handoff starts on a cold storage root."""
+    from .mixin_target_check import extract_workspace_mixins, resolve_target_platform_jars
+    from .shared_gradle import shared_layout
+
+    try:
+        extracted = extract_workspace_mixins(ws)
+        if not extracted["mixin_classes"]:
+            return None
+        existing_jars = resolve_target_platform_jars(root, ws, manifest, request)
+        if existing_jars["mc_jars"]:
+            return None
+
+        target_loader = manifest.effective_target_loader
+        selected_version = str(manifest.effective_loader_version or "").strip()
+        minecraft = str(manifest.minecraft_version or request.get("target_minecraft") or "").strip()
+        required_java = normalize_java_major(manifest.java_version) or infer_java_for_minecraft(minecraft or "1.21")
+        gradle_version = str(manifest.gradle_version or infer_gradle_for_target(required_java, target_loader))
+        if not minecraft or not selected_version:
+            return "cold_cache_warmup_unavailable: missing_target_versions"
+
+        mdk = ensure_locked_mdk_materialized(
+            root,
+            manifest,
+            request=request,
+            allow_synthesize_fallback=True,
+            cancel_check=ctx._cancel_check,
+        )
+
+        if not (mdk / "gradle" / "wrapper" / "gradle-wrapper.jar").is_file() or not (mdk / "gradlew").is_file():
+            return "cold_cache_warmup_unavailable: missing_gradle_wrapper"
+
+        prep_layout = shared_layout(
+            root,
+            mdk,
+            payload={"request": {**dict(request), "target_loader": target_loader, "target_loader_version": selected_version}},
+        )
+        if prep_layout is None:
+            return "cold_cache_warmup_unavailable: layout_unavailable"
+
+        boot_jh = _discover_bootstrap_java_home(root, gradle_version)
+        if boot_jh is None and shutil.which("java") is None:
+            return "cold_cache_warmup_unavailable: java_unavailable"
+
+        if target_loader == "neoforge":
+            boot_props = [f"-Pneo_version={selected_version}"]
+        elif target_loader == "fabric":
+            boot_props = [f"-Ploader_version={selected_version}"]
+        elif target_loader == "forge":
+            boot_props = [f"-Pforge_version={selected_version}"]
+        else:
+            return f"cold_cache_warmup_unavailable: unsupported_loader_{target_loader}"
+
+        boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", *boot_props, "compileJava"]
+        if target_loader == "forge":
+            init_ref = _forge_baseline_init(root, cache_name="gradle-cache")
+            boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", "--init-script", init_ref, *boot_props, "compileJava"]
+        boot_args = _sandboxed_build_command(root, mdk, boot_gradle_cmd, java_home=boot_jh)
+        boot = _exec(
+            boot_args,
+            cwd=root,
+            log=root / "logs" / "mdk-mixin-preflight-warmup.log",
+            timeout=_remaining_timeout(ctx, 1800.0),
+            cancel_check=ctx._cancel_check,
+        )
+        return None if boot.returncode == 0 else "cold_cache_warmup_build_failed"
+    except Exception as exc:
+        return f"cold_cache_warmup_unavailable: {type(exc).__name__}"
+
+
+def run_environment_deterministic_preflight(
+    ctx: StepContext,
+    *,
+    root: Path,
+    ws: Path,
+    src_map: Mapping[str, Any],
+    request: Mapping[str, Any],
+    manifest: LockedManifest,
+    from_existing_locked: bool,
+) -> dict[str, Any]:
+    """Run read-only rule scan and @Mixin target bytecode verification during @step environment."""
+    from .deterministic_stages import build_deterministic_hints_doc, collect_mod_scan_doc
+    from .mixin_target_check import verify_mixin_targets
+    from .skill_runtime import resolve_skills_doc
+
+    mode = str(request.get("workflow_mode") or src_map.get("workflow_mode") or "migration")
+    if mode != "migration":
+        skipped_doc = {
+            "schema_version": 1,
+            "workflow_mode": mode,
+            "skipped": True,
+            "scan_complete": True,
+            "missing_skill_kinds": [],
+            "scan_finding_count": 0,
+            "scan_findings": [],
+            "scan_findings_truncated": False,
+            "manual_checks": [],
+            "known_gaps": [],
+            "mixin_target_check": {
+                "schema_version": 1,
+                "mixin_check_complete": True,
+                "reason": f"skipped_for_{mode}",
+                "checked_mixins": 0,
+                "config_count": 0,
+                "mismatch_count": 0,
+                "mismatches": [],
+                "mismatches_truncated": False,
+                "unindexed_external_targets": [],
+                "indexed_jars": [],
+                "acceptance_evidence": False,
+            },
+            "acceptance_evidence": False,
+        }
+        atomic_publish_file(
+            ws / ".modport/out/deterministic-hints.json",
+            json.dumps(skipped_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
+        return {}
+
+    env_summary = {
+        "minecraft_version": str(manifest.minecraft_version or request.get("target_minecraft") or "1.21.1"),
+        "neoforge_version": str(manifest.neoforge_version),
+        "target_loader": manifest.effective_target_loader,
+        "loader_version": manifest.effective_loader_version,
+        "java_version": int(manifest.java_version),
+        "gradle_version": str(manifest.gradle_version or "8.8"),
+    }
+    resolved_doc, _ = resolve_skills_doc(
+        ctx,
+        source=src_map,
+        env=env_summary,
+        env_manifest=manifest.to_dict(),
+        write_output=False,
+    )
+    scan_doc, _ = collect_mod_scan_doc(ctx, source=src_map, resolved_doc=resolved_doc)
+    warmup_diag = (
+        _ensure_cached_target_jars_for_locked_manifest(
+            ctx, root=root, ws=ws, manifest=manifest, request=request,
+        )
+        if from_existing_locked
+        else None
+    )
+    mixin_doc = verify_mixin_targets(ws, run_root=root, manifest=manifest, request=request)
+    if warmup_diag and mixin_doc.get("reason") == "target_jars_unavailable":
+        mixin_doc["warmup_diagnostic"] = warmup_diag
+    candidate_sha = ctx.base_sha or str(src_map.get("source_commit") or manifest.source_commit or ("0" * 40))
+    hints_doc = build_deterministic_hints_doc(
+        workflow_mode=mode,
+        candidate_sha=candidate_sha,
+        resolved_doc=resolved_doc,
+        scan_doc=scan_doc,
+        mixin_doc=mixin_doc,
+    )
+    rendered = json.dumps(hints_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    atomic_publish_file(ws / ".modport/out/deterministic-hints.json", rendered)
+    if root.is_dir():
+        atomic_publish_file(root / "artifacts" / "deterministic-hints.json", rendered)
+    return {
+        "scan_complete": bool(hints_doc["scan_complete"]),
+        "missing_skill_kinds": list(hints_doc["missing_skill_kinds"]),
+        "scan_finding_count": int(hints_doc["scan_finding_count"]),
+        "mixin_check_complete": bool(mixin_doc.get("mixin_check_complete", False)),
+        "mixin_checked_count": int(mixin_doc.get("checked_mixins") or 0),
+        "mixin_mismatch_count": int(mixin_doc.get("mismatch_count") or 0),
+    }
+
+
+def _provision_gradle_wrapper_files(mdk: Path) -> None:
+    """Ensure synthesized Fabric/Forge/fallback MDK trees have a real Gradle wrapper script and jar."""
+    from .shared_environment import storage_root
+
+    search_roots: list[Path] = []
+    env_storage = storage_root()
+    for base in (env_storage, mdk.parent.parent.parent):
+        if base.is_dir():
+            for cand in sorted(base.glob("**/gradle/wrapper/gradle-wrapper.jar")):
+                if cand.is_file() and not cand.is_symlink():
+                    search_roots.append(cand.parents[2])
+                    break
+    seed_root = search_roots[0] if search_roots else None
+
+    jar_dest = mdk / "gradle/wrapper/gradle-wrapper.jar"
+    if not jar_dest.is_file() and seed_root is not None:
+        jar_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(seed_root / "gradle/wrapper/gradle-wrapper.jar", jar_dest)
+    for script_name, mode in (("gradlew", 0o755), ("gradlew.bat", 0o644)):
+        dest = mdk / script_name
+        if dest.is_file():
+            continue
+        if seed_root is not None and (seed_root / script_name).is_file():
+            shutil.copyfile(seed_root / script_name, dest)
+            dest.chmod(mode)
+        elif script_name == "gradlew":
+            dest.write_text(
+                "#!/bin/sh\n"
+                "APP_HOME=$(cd \"$(dirname \"$0\")\" && pwd -P)\n"
+                "exec \"${JAVACMD:-java}\" -classpath \"$APP_HOME/gradle/wrapper/gradle-wrapper.jar\" "
+                "org.gradle.wrapper.GradleWrapperMain \"$@\"\n",
+                encoding="utf-8",
+            )
+            dest.chmod(0o755)
+        else:
+            dest.write_text(
+                "@echo off\r\n"
+                "java -classpath \"%~dp0\\gradle\\wrapper\\gradle-wrapper.jar\" "
+                "org.gradle.wrapper.GradleWrapperMain %*\r\n",
+                encoding="utf-8",
+            )
+
+
+def _resolve_fabric_loader_version(request: Mapping[str, Any], minecraft: str) -> str:
+    pinned = request.get("target_loader_version")
+    if isinstance(pinned, str) and pinned.strip():
+        return pinned.strip()
+    meta_url = f"https://meta.fabricmc.net/v2/versions/loader/{minecraft}"
+    try:
+        raw, status, _, _ = fetch_bounded_bytes(meta_url, max_bytes=2 * 1024 * 1024, timeout=30)
+        if status == 200:
+            rows = json.loads(raw.decode("utf-8"))
+            if isinstance(rows, list) and rows:
+                stable = [r["loader"]["version"] for r in rows if isinstance(r, Mapping) and isinstance(r.get("loader"), Mapping) and r["loader"].get("stable")]
+                chosen = stable[0] if stable else rows[0]["loader"]["version"]
+                return str(chosen).strip()
+    except Exception:
+        pass
+    maven_url = "https://maven.fabricmc.net/net/fabricmc/fabric-loader/maven-metadata.xml"
+    raw, _, _, _ = fetch_bounded_bytes(maven_url, max_bytes=2 * 1024 * 1024, timeout=30)
+    root_el = ElementTree.fromstring(raw)
+    release_el = root_el.find("./versioning/release")
+    if release_el is not None and (release_el.text or "").strip():
+        return (release_el.text or "").strip()
+    versions = [((n.text or "").strip()) for n in root_el.findall("./versioning/versions/version") if (n.text or "").strip()]
+    if not versions:
+        raise ValueError("no Fabric Loader version found in Fabric metadata")
+    return versions[-1]
+
+
+def _resolve_forge_version(request: Mapping[str, Any], minecraft: str) -> str:
+    pinned = request.get("target_loader_version")
+    if isinstance(pinned, str) and pinned.strip():
+        text = pinned.strip()
+        return text.removeprefix(f"{minecraft}-")
+    url = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml"
+    raw, _, _, _ = fetch_bounded_bytes(url, max_bytes=4 * 1024 * 1024, timeout=30)
+    root_el = ElementTree.fromstring(raw)
+    prefix = f"{minecraft}-"
+    matches = [
+        (node.text or "").strip()[len(prefix):]
+        for node in root_el.findall("./versioning/versions/version")
+        if (node.text or "").strip().startswith(prefix)
+    ]
+    if not matches:
+        raise ValueError(f"no Forge version found for Minecraft {minecraft}")
+    return matches[-1]
+
+
 @triad_step("environment")
-def step_environment(ctx: StepContext, *, source: Any, prep: Any = None) -> dict[str, Any]:
-    del prep
+def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map = _unwrap_map(source)
@@ -663,6 +1274,7 @@ def step_environment(ctx: StepContext, *, source: Any, prep: Any = None) -> dict
     req_raw = src_meta.get("request") if isinstance(src_meta, Mapping) and isinstance(src_meta.get("request"), Mapping) else src_meta
     request = dict(req_raw) if isinstance(req_raw, Mapping) else {}
     minecraft = str(request.get("target_minecraft") or src_map.get("target_minecraft") or "1.21.1")
+    target_loader = normalize_loader(request.get("target_loader") or src_map.get("target_loader"), default="neoforge")
     source_commit = str(src_meta.get("source_commit") or src_map.get("source_commit") or ("0" * 40))
 
     existing_locked = root / "artifacts" / "locked-manifest.json"
@@ -674,64 +1286,165 @@ def step_environment(ctx: StepContext, *, source: Any, prep: Any = None) -> dict
         locked_doc = json.loads(existing_locked.read_text(encoding="utf-8"))
         manifest = LockedManifest.from_mapping(locked_doc)
         atomic_publish_file(ws / ".modport/out/locked-manifest.json", json.dumps(locked_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-        atomic_publish_file(ws / ".modport/out/mdk-files.json", json.dumps({"files": list(manifest.files)}, indent=2) + "\n")
+        if not (root / "toolchains" / "mdk").is_dir() and (manifest.mdk_repository or manifest.mdk_commit or request.get("mdk_revision")):
+            try:
+                ensure_locked_mdk_materialized(
+                    root,
+                    manifest,
+                    request=request,
+                    allow_synthesize_fallback=False,
+                    cancel_check=ctx._cancel_check,
+                )
+            except FileNotFoundError:
+                pass
+        _files, existing_templates = _collect_mdk_files_and_templates(root / "toolchains" / "mdk")
+        bundle_out = {
+            "files": list(manifest.files),
+            "target_loader": manifest.effective_target_loader,
+            **({"templates": existing_templates} if existing_templates else {}),
+        }
+        atomic_publish_file(ws / ".modport/out/mdk-files.json", json.dumps(bundle_out, indent=2) + "\n")
+        preflight_stats = run_environment_deterministic_preflight(
+            ctx,
+            root=root,
+            ws=ws,
+            src_map=src_map,
+            request=request,
+            manifest=manifest,
+            from_existing_locked=True,
+        )
         return {
             "minecraft_version": str(manifest.minecraft_version or minecraft),
             "neoforge_version": str(manifest.neoforge_version),
+            "target_loader": manifest.effective_target_loader,
+            "loader_version": manifest.effective_loader_version,
             "java_version": int(manifest.java_version),
             "gradle_version": str(manifest.gradle_version or "8.8"),
+            **preflight_stats,
         }
 
-    metadata, _ = _resolve_neoforge_metadata(root, None, request)
-    candidates = resolve_neoforge_versions(metadata, minecraft)
-    if request.get("target_loader_version"):
-        candidates = [c for c in candidates if c.version == request["target_loader_version"]]
-    selected = select_neoforge_candidate(candidates, minecraft_version=minecraft)
-    metadata_path = root / "toolchains" / "neoforge-maven-metadata.xml"
-    metadata_path.parent.mkdir(parents=True, exist_ok=True)
-    metadata_path.write_bytes(metadata)
-
-    mdk_repository = MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft)
     mdk = root / "toolchains" / "mdk"
-    build_cache = _host_environment_build_cache(request)
-    mdk_seed = build_cache.try_materialize_mdk(mdk_repository, request["mdk_revision"], mdk) if (build_cache is not None and request.get("mdk_revision")) else None
     git_home = root / "toolchains" / "git-home"
     git_home.mkdir(parents=True, exist_ok=True)
     git_env = {"HOME": str(git_home), "XDG_CONFIG_HOME": str(git_home), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false"}
-    if not mdk.exists():
-        mdk.parent.mkdir(parents=True, exist_ok=True)
-        if _exec(["git", "clone", "--depth", "1", mdk_repository, str(mdk)], cwd=root, log=root / "logs" / "mdk-clone.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode:
-            raise RuntimeError("mdk_clone_failed: official ModDevGradle MDK clone failed")
-    if request.get("mdk_revision") and mdk_seed is None:
-        rev = str(request["mdk_revision"])
-        if _exec(["git", "fetch", "--depth", "1", "origin", rev], cwd=mdk, log=root / "logs" / "mdk-fetch.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode:
-            raise RuntimeError("mdk_ref_invalid: fixed MDK commit fetch failed")
-        if _exec(["git", "checkout", "--detach", rev], cwd=mdk, log=root / "logs" / "mdk-checkout.log", timeout=60, env=git_env, cancel_check=ctx._cancel_check).returncode:
-            raise RuntimeError("mdk_ref_invalid: fixed MDK commit checkout failed")
-    resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
-    if resolved_mdk.returncode:
-        raise RuntimeError("mdk_ref_invalid: official MDK commit resolution failed")
-    mdk_commit = resolved_mdk.stdout.strip().splitlines()[-1]
-    if build_cache is not None and request.get("mdk_revision") and mdk_seed is None:
-        build_cache.publish_mdk_bundle(mdk, mdk_repository, mdk_commit)
 
-    wrapper_props = mdk / "gradle" / "wrapper" / "gradle-wrapper.properties"
-    g_match = re.search(r"gradle-([0-9.]+)-(?:bin|all)\.zip", wrapper_props.read_text(encoding="utf-8")) if wrapper_props.exists() else None
-    gradle_version = g_match.group(1) if g_match else "8.8"
-    j_match = re.search(r"JavaLanguageVersion\.of\((\d+)\)", (mdk / "build.gradle").read_text(encoding="utf-8"))
-    if j_match is None:
-        raise RuntimeError("java_toolchain_unlocked: official MDK does not declare a Java toolchain")
-    required_java = j_match.group(1)
-    if request.get("target_java") and str(request["target_java"]) != required_java:
-        raise ValueError("java_toolchain_mismatch: requested Java conflicts with fixed MDK")
+    if target_loader == "neoforge":
+        metadata, _ = _resolve_neoforge_metadata(root, None, request)
+        candidates = resolve_neoforge_versions(metadata, minecraft)
+        if request.get("target_loader_version"):
+            candidates = [c for c in candidates if c.version == request["target_loader_version"]]
+        selected = select_neoforge_candidate(candidates, minecraft_version=minecraft)
+        metadata_path = root / "toolchains" / "neoforge-maven-metadata.xml"
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata_path.write_bytes(metadata)
+
+        mdk_repository = MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft)
+        build_cache = _host_environment_build_cache(request)
+        mdk_seed = build_cache.try_materialize_mdk(mdk_repository, request["mdk_revision"], mdk) if (build_cache is not None and request.get("mdk_revision")) else None
+        if not mdk.exists():
+            mdk.parent.mkdir(parents=True, exist_ok=True)
+            clone_candidates = [mdk_repository]
+            if not request.get("mdk_revision") and minecraft.count(".") == 2:
+                clone_candidates.append(MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft.rsplit(".", 1)[0]))
+            cloned = False
+            for repo_url in clone_candidates:
+                if _exec(["git", "clone", "--depth", "1", repo_url, str(mdk)], cwd=root, log=root / "logs" / "mdk-clone.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode == 0:
+                    mdk_repository = repo_url
+                    cloned = True
+                    break
+                if mdk.exists():
+                    shutil.rmtree(mdk, ignore_errors=True)
+            if not cloned:
+                if request.get("mdk_revision"):
+                    raise RuntimeError("mdk_clone_failed: official ModDevGradle MDK clone failed")
+                java_hint = normalize_java_major(request.get("target_java")) or infer_java_for_minecraft(minecraft)
+                gradle_hint = infer_gradle_for_target(java_hint, "neoforge")
+                skeleton = synthesize_target_mdk_skeleton(
+                    target_loader="neoforge", minecraft_version=minecraft,
+                    loader_version=selected.version, java_version=java_hint, gradle_version=gradle_hint,
+                )
+                mdk.mkdir(parents=True, exist_ok=True)
+                for rel, text in skeleton.items():
+                    dest = mdk / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(text, encoding="utf-8")
+                _provision_gradle_wrapper_files(mdk)
+                _exec(["git", "init"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                _exec(["git", "add", "."], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", "synthesized MDK"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                mdk_repository = "synthesized://neoforge-mdk"
+        if request.get("mdk_revision") and mdk_seed is None:
+            rev = str(request["mdk_revision"])
+            if _exec(["git", "fetch", "--depth", "1", "origin", rev], cwd=mdk, log=root / "logs" / "mdk-fetch.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode:
+                raise RuntimeError("mdk_ref_invalid: fixed MDK commit fetch failed")
+            if _exec(["git", "checkout", "--detach", rev], cwd=mdk, log=root / "logs" / "mdk-checkout.log", timeout=60, env=git_env, cancel_check=ctx._cancel_check).returncode:
+                raise RuntimeError("mdk_ref_invalid: fixed MDK commit checkout failed")
+        resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
+        if resolved_mdk.returncode:
+            raise RuntimeError("mdk_ref_invalid: official MDK commit resolution failed")
+        mdk_commit = resolved_mdk.stdout.strip().splitlines()[-1]
+        if build_cache is not None and request.get("mdk_revision") and mdk_seed is None:
+            build_cache.publish_mdk_bundle(mdk, mdk_repository, mdk_commit)
+
+        wrapper_props = mdk / "gradle" / "wrapper" / "gradle-wrapper.properties"
+        g_match = re.search(r"gradle-([0-9.]+)-(?:bin|all)\.zip", wrapper_props.read_text(encoding="utf-8")) if wrapper_props.exists() else None
+        gradle_version = g_match.group(1) if g_match else "8.8"
+        required_java = extract_declared_java_version(mdk)
+        if required_java is None:
+            raise RuntimeError("java_toolchain_unlocked: official MDK does not declare a Java toolchain")
+        req_java_norm = normalize_java_major(request.get("target_java")) if request.get("target_java") else None
+        if req_java_norm and req_java_norm != required_java:
+            raise ValueError("java_toolchain_mismatch: requested Java conflicts with fixed MDK")
+        selected_version, selected_channel = selected.version, selected.channel
+        boot_props = [f"-Pneo_version={selected_version}"]
+        build_system = None
+        locked_target_loader = None
+        locked_loader_ver = None
+    else:
+        if target_loader == "fabric":
+            selected_version = _resolve_fabric_loader_version(request, minecraft)
+            build_system = "fabric-loom"
+        elif target_loader == "forge":
+            selected_version = _resolve_forge_version(request, minecraft)
+            build_system = "forgegradle"
+        else:
+            raise ValueError(f"unsupported target_loader: {target_loader!r}")
+        selected_channel = "stable"
+        required_java = normalize_java_major(request.get("target_java")) or infer_java_for_minecraft(minecraft)
+        gradle_version = infer_gradle_for_target(required_java, target_loader)
+        mdk_repository = f"synthesized://{target_loader}-{minecraft}"
+        if not mdk.exists():
+            mdk.mkdir(parents=True, exist_ok=True)
+            skeleton = synthesize_target_mdk_skeleton(
+                target_loader=target_loader, minecraft_version=minecraft,
+                loader_version=selected_version, java_version=required_java, gradle_version=gradle_version,
+            )
+            for rel, text in skeleton.items():
+                dest = mdk / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text, encoding="utf-8")
+            _provision_gradle_wrapper_files(mdk)
+            _exec(["git", "init"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+            _exec(["git", "add", "."], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+            _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", f"synthesized {target_loader} MDK"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+        resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
+        mdk_commit = resolved_mdk.stdout.strip().splitlines()[-1] if resolved_mdk.returncode == 0 else ("0" * 40)
+        boot_props = [f"-P{'loader_version' if target_loader == 'fabric' else 'forge_version'}={selected_version}"]
+        locked_target_loader = target_loader
+        locked_loader_ver = selected_version
 
     from .shared_gradle import shared_layout
 
-    prep_layout = shared_layout(root, mdk)
+    prep_layout = shared_layout(root, mdk, payload={"request": {**request, "target_loader": target_loader, "target_loader_version": selected_version}})
     if prep_layout is None:
         raise RuntimeError("gradle_toolchain_unlocked: official MDK does not resolve a shared Gradle cache")
     gradle_home = prep_layout.gradle_user_home
-    boot_args = _sandboxed_build_command(root, mdk, ["bash", "/workspace/gradlew", "--no-daemon", f"-Pneo_version={selected.version}", "compileJava"])
+    boot_jh = _discover_bootstrap_java_home(root, gradle_version)
+    boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", *boot_props, "compileJava"]
+    if target_loader == "forge":
+        init_ref = _forge_baseline_init(root, cache_name="gradle-cache")
+        boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", "--init-script", init_ref, *boot_props, "compileJava"]
+    boot_args = _sandboxed_build_command(root, mdk, boot_gradle_cmd, java_home=boot_jh)
     boot = _exec(boot_args, cwd=root, log=root / "logs" / "mdk-java-toolchain.log", timeout=3600, cancel_check=ctx._cancel_check)
     if boot.returncode:
         raise RuntimeError(f"java_toolchain_failed: official MDK did not build with Java {required_java}")
@@ -748,26 +1461,22 @@ def step_environment(ctx: StepContext, *, source: Any, prep: Any = None) -> dict
         p_log = root / "logs" / f"mdk-java-version-{idx}.log"
         p_args = _sandboxed_build_command(root, mdk, [f"/gradle-cache/{rel.as_posix()}", "-version"])
         probe = _exec(p_args, cwd=root, log=p_log, timeout=30, cancel_check=ctx._cancel_check)
-        if probe.returncode == 0 and re.search(rf'\bversion "{re.escape(required_java)}(?:[.\"]|\b)', probe.stdout):
+        if probe.returncode == 0 and _java_version_output_matches(probe.stdout, str(required_java)):
             verified_java, ver_out, ver_log = exe, probe.stdout.strip(), project_relative(root, p_log).as_posix()
             break
     if verified_java is None:
         raise RuntimeError(f"java_toolchain_unverified: Java {required_java} executable was not verified")
     java_digest = _hash_sandbox_java(gradle_home, verified_java.relative_to(gradle_home))
 
-    mdk_rel_files = [
-        rel for rel in (
-            "build.gradle", "settings.gradle", "gradle.properties",
-            "gradle/wrapper/gradle-wrapper.properties", "gradlew", "gradlew.bat",
-            "src/main/templates/META-INF/neoforge.mods.toml", "src/main/resources/META-INF/neoforge.mods.toml",
-        )
-        if (mdk / rel).is_file()
-    ]
+    mdk_rel_files, mdk_templates = _collect_mdk_files_and_templates(mdk)
     manifest = LockedManifest(
         request=MigrationRequest.from_mapping(request),
-        neoforge_version=selected.version,
-        neoforge_channel=selected.channel,
+        neoforge_version=selected_version,
+        neoforge_channel=selected_channel,
         minecraft_version=minecraft,
+        target_loader=locked_target_loader,
+        loader_version=locked_loader_ver,
+        build_system=build_system,
         source_commit=source_commit,
         java_version=required_java,
         java_toolchain={
@@ -786,10 +1495,28 @@ def step_environment(ctx: StepContext, *, source: Any, prep: Any = None) -> dict
     payload = manifest.to_dict()
     _write_json(root / "artifacts" / "locked-manifest.json", payload)
     atomic_publish_file(ws / ".modport/out/locked-manifest.json", json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-    atomic_publish_file(ws / ".modport/out/mdk-files.json", json.dumps({"mdk_commit": mdk_commit, "files": mdk_rel_files}, indent=2) + "\n")
+    bundle_out = {
+        "mdk_commit": mdk_commit,
+        "target_loader": target_loader,
+        "files": mdk_rel_files,
+        "templates": mdk_templates,
+    }
+    atomic_publish_file(ws / ".modport/out/mdk-files.json", json.dumps(bundle_out, indent=2) + "\n")
+    preflight_stats = run_environment_deterministic_preflight(
+        ctx,
+        root=root,
+        ws=ws,
+        src_map=src_map,
+        request=request,
+        manifest=manifest,
+        from_existing_locked=False,
+    )
     return {
         "minecraft_version": minecraft,
-        "neoforge_version": selected.version,
+        "neoforge_version": selected_version,
+        "target_loader": target_loader,
+        "loader_version": selected_version,
         "java_version": int(required_java),
         "gradle_version": str(gradle_version),
+        **preflight_stats,
     }

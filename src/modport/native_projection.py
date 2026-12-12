@@ -25,8 +25,10 @@ def _unpack_blob_or_json(blobs: BlobStore | None, raw: str | None) -> Any:
     if raw is None:
         return None
     doc = json.loads(raw)
-    if isinstance(doc, Mapping) and "_modport_blob" in doc and blobs is not None:
-        return ArtifactHandle.from_dict(doc["_modport_blob"], blob_store=blobs).read_json()
+    if isinstance(doc, Mapping) and blobs is not None:
+        ref = doc.get("_sdk_blob") or doc.get("_modport_blob")
+        if ref is not None:
+            return ArtifactHandle.from_dict(ref, blob_store=blobs).read_json()
     return doc
 
 
@@ -57,7 +59,7 @@ def _map_ticket_state_to_attempt(ticket_state: str) -> str:
         return "succeeded"
     if ticket_state == "cancelled":
         return "cancelled"
-    if ticket_state == "failed":
+    if ticket_state in {"failed", "faulted"}:
         return "failed"
     return "queued"
 
@@ -124,7 +126,8 @@ def _reconstruct_native_snapshot(
     if header_path.is_file() and not header_path.is_symlink():
         try:
             loaded_hdr = read_json(header_path)
-            if isinstance(loaded_hdr, dict) and loaded_hdr.get("run_id") == run_id:
+            if (isinstance(loaded_hdr, dict) and loaded_hdr.get("run_id") == run_id
+                    and int(loaded_hdr.get("generation", 1)) == int(run_row["reopen_epoch"] or 0) + 1):
                 header_doc = loaded_hdr
         except Exception:
             header_doc = None

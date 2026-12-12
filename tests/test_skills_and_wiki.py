@@ -255,6 +255,17 @@ class SubmissionTests(unittest.TestCase):
         self.assertTrue(all(path.startswith('repos/' + wiki.UPSTREAM) or path == 'user'
                             for path, _, _ in host.calls))
 
+    def test_f16_submitted_receipt_survives_remote_outage_on_replay(self):
+        result = self.host.submit(self.draft, expected_login='reader')
+        original = self.host._api
+        def offline_repositories(path, *args, **kwargs):
+            if path.startswith('repos/'):
+                self.fail('submitted replay contacted repository')
+            return original(path, *args, **kwargs)
+        with patch.object(self.host, '_api', side_effect=offline_repositories):
+            self.assertEqual(self.host.submit(self.draft, expected_login='reader'), result)
+        self.assertEqual(self.host.store.read(self.draft['id'])['status'], 'submitted')
+
     def test_lost_pr_response_resumes_without_duplicate_commit_or_pr(self):
         self.host.lost = ('POST', 'pulls')
         with self.assertRaisesRegex(wiki.GitHubContributionError, 'outcome unknown'):
@@ -594,24 +605,71 @@ class SkillRuntimeBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_skill_inputs({"workflow_mode": "skill_generation", "skill_kind": "unknown_kind"})
 
-            prompt_txt = build_role_prompt("platform_diff")
+            prompt_txt = build_role_prompt("skill_diff")
             self.assertIn("_sdk_rework_feedback", prompt_txt)
-            self.assertIn(".modport/out/platform-manifest.json", prompt_txt)
+            self.assertIn(".modport/out/skill-manifest.json", prompt_txt)
 
             ws = root / ".modport/sdk/workspaces/pdiff/workspace"
-            (ws / ".modport/out/platform-skill").mkdir(parents=True, exist_ok=True)
-            (ws / ".modport/out/platform-skill/rules.json").write_text('{"rules": []}\n', encoding="utf-8")
-            (ws / ".modport/out/platform-manifest.json").write_text('{"skill_id": "neoforge-21.1", "rules": [{"id": "r1"}]}\n', encoding="utf-8")
+            (ws / ".modport/out/skill").mkdir(parents=True, exist_ok=True)
+            (ws / ".modport/out/skill/rules.json").write_text('{"rules": []}\n', encoding="utf-8")
+            (ws / ".modport/out/skill-manifest.json").write_text('{"skill_id": "neoforge-21.1", "rules": [{"id": "r1"}]}\n', encoding="utf-8")
             adapter = StructuredRoleAdapter()
             req = RuntimeRequest(
-                invocation_id="inv-pdiff", agent="platform_diff", config={}, prompt=prompt_txt,
-                input={"_sdk_rework_feedback": {"instructions": "Update NeoForge event bus notes"}},
+                invocation_id="inv-pdiff", agent="skill_diff", config={}, prompt=prompt_txt,
+                input={"kind": "platform", "_sdk_rework_feedback": {"instructions": "Update NeoForge event bus notes"}},
                 workspace=str(ws), state_dir=str(root / ".modport/sdk"), session_id="s1",
                 deadline=None, metadata={},
             )
             out = adapter._finalize_output(req, "{}")
             self.assertEqual({"kind": "platform", "skill_id": "neoforge-21.1", "rule_count": 1}, out)
-            self.assertTrue((ws / ".modport/out/platform-skill.zip").is_file())
+            self.assertTrue((ws / ".modport/out/skill.zip").is_file())
+
+    def test_fabric_source_loader_skill_resolution_and_version_evidence(self):
+        import tempfile
+        from modport.analysis_stages import _scan_version_evidence
+        from modport.skill_runtime import resolve_skill_inputs
+
+        with tempfile.TemporaryDirectory() as raw:
+            ws = Path(raw)
+            fabric_json = ws / "src/main/resources/fabric.mod.json"
+            fabric_json.parent.mkdir(parents=True, exist_ok=True)
+            fabric_json.write_text(
+                json.dumps({
+                    "schemaVersion": 1,
+                    "id": "examplemod",
+                    "depends": {
+                        "fabricloader": ">=0.15.11",
+                        "minecraft": "1.21",
+                        "java": ">=21",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            loader_val, java_val, evidence, has_both = _scan_version_evidence(ws, {"source_loader": "fabric"})
+            self.assertTrue(has_both)
+            self.assertEqual("0.15.11", loader_val)
+            self.assertEqual("21", java_val)
+            self.assertTrue(any(ev["path"] == "src/main/resources/fabric.mod.json" for ev in evidence))
+
+            resolved = resolve_skill_inputs({
+                "source_minecraft": "1.21",
+                "source_loader": "fabric",
+                "source_loader_version": "0.15.11",
+                "source_java": "21",
+                "target_minecraft": "26.3",
+                "target_loader": "neoforge",
+                "target_loader_version": "26.3.0.119",
+                "target_java": "25",
+                "skill_store": str(ws / "skills"),
+            })
+            self.assertEqual(
+                {"minecraft": "1.21", "loader": "fabric", "loader_version": "0.15.11"},
+                resolved["identities"]["platform"]["source"],
+            )
+            self.assertEqual(
+                {"minecraft": "26.3", "loader": "neoforge", "loader_version": "26.3.0.119"},
+                resolved["identities"]["platform"]["target"],
+            )
 
 
 class WikiKnowledgeHttpTransportTests(unittest.TestCase):

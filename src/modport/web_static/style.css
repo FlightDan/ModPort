@@ -498,3 +498,14 @@ h3 {
 .switch-btn { min-height: 36px; padding: 6px 14px; font-size: 13px; }
 .switch-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
 .groups-container { padding: 14px; }
+.unblock-hint { color: var(--amber); font-weight: 600; margin-top: 4px; }
+.unblock-banner { margin-top: 16px; padding: 16px; border: 1px solid #dfc779; border-left: 4px solid var(--amber); border-radius: 10px; background: #fffaf0; }
+.unblock-banner-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.unblock-rec { margin: 8px 0 4px; font-weight: 600; color: var(--ink); }
+.unblock-inst { white-space: pre-wrap; max-height: 120px; overflow: auto; background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+.unblock-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.unblock-custom { margin-top: 12px; }
+.unblock-custom summary { cursor: pointer; font-size: 13px; color: var(--muted); font-weight: 600; }
+.unblock-custom-body { display: grid; gap: 8px; margin-top: 10px; }
+.unblock-custom-body select,
+.unblock-custom-body textarea { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); }

@@ -18,10 +18,10 @@ DEFAULT_CONTEXT_POLICY = {
     "compaction": {"mode": "native", "reserved_tokens": 20000},
 }
 ROLE_STAGES = {
-    "planner": frozenset({"migration_plan", "contract_repair_plan", "target_repair_plan", "coder_revival_plan", "goal_prepare", "rework_plan", "behavior_extract"}),
-    "coder": frozenset({"coder", "agent_rework", "contract_draft", "artifact_test_design", "test_design", "test_recover", "code_cleanup", "final_cleanup"}),
+    "planner": frozenset({"architect", "skill_diff"}),
+    "coder": frozenset({"coder", "probe_adapter"}),
     "supervisor": frozenset({"supervisor"}),
-    "contract_review": frozenset({"contract_review", "behavior_review"}),
+    "contract_review": frozenset({"code_review", "skill_review"}),
     "summary": frozenset({"prompt_summary"}),
     "subagent": frozenset(),
 }

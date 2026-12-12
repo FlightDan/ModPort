@@ -118,7 +118,7 @@ class SingleLifecycleAuthorityTests(unittest.TestCase):
             self._seed_run(root, "run-rec")
             eng = open_modport_workflow_engine(root, enable_dbos=False)
             try:
-                for role in ("background", "coder"):
+                for role in ("architect", "coder"):
                     tid = f"root/{role}"
                     eng.store.register_or_invalidate_ticket(
                         run_id="run-rec", ticket_id=tid, scope_path="root", role=role,
@@ -130,27 +130,31 @@ class SingleLifecycleAuthorityTests(unittest.TestCase):
                 eng.close()
 
             out = recover_run(root, "run-rec", cancel_interrupted_research=True)
-            self.assertEqual(["root/background"], out["cancelled_research_tickets"])
+            self.assertEqual(["root/architect"], out["cancelled_research_tickets"])
             self.assertEqual(["root/coder"], out["requeued_tickets"])
 
             obs = read_driver_observation_readonly(root, "run-rec")
-            self.assertIn("research_cancelled:root/background", obs["open_waits"])
+            self.assertIn("research_cancelled:root/architect", obs["open_waits"])
 
             with self.assertRaisesRegex(ValueError, "missing required declared artifacts"):
                 import_research(
                     root,
                     "run-rec",
-                    ticket_id="root/background",
-                    data={"summary": "imported background", "uncertainties": []},
+                    ticket_id="root/architect",
+                    data={"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []},
                     artifacts={},
                 )
 
             import_research(
                 root,
                 "run-rec",
-                ticket_id="root/background",
-                data={"summary": "imported background", "uncertainties": []},
-                artifacts={"background_doc": ("# Imported\n", ".modport/background.md")},
+                ticket_id="root/architect",
+                data={"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []},
+                artifacts={
+                    "background_doc": ("# Imported\n", ".modport/background.md"),
+                    "env_prepare_doc": ("# Env\n", ".modport/env-prepare.md"),
+                    "build_preparation_result": ('{"product_state":"empty_valid"}', ".modport/out/build-preparation-result.json"),
+                },
             )
             obs_after = read_driver_observation_readonly(root, "run-rec")
             self.assertEqual([], obs_after["open_waits"])

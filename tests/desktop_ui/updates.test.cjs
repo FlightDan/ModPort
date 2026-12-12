@@ -148,7 +148,7 @@ async function loadNativeMain(t) {
   const desktop = path.resolve(__dirname, '../../desktop');
   const pageUrl = pathToFileURL(path.resolve(desktop, '../src/modport/desktop_static/index.html')).href;
   const handles = new Map(), opened = [], notifications = [], errors = [];
-  const native = transport({body: released('v1.0.1')});
+  const native = transport({body: released('v' + (Number(require('../../desktop/package.json').version.split('.')[0]) + 1) + '.0.0')});
   let checker, window;
   const app = new EventEmitter();
   Object.assign(app, {getPath: () => '/tmp/modport-update-ipc-test', getPreferredSystemLanguages: () => ['en'],
@@ -203,7 +203,7 @@ test('real native startup, trusted IPC and preload keep release opening under ho
   const open = handles.get('modport:open-update-download');
   await assert.rejects(open({...event, sender: {}}), /untrustedFrame/);
   await open(event, 'https://evil.example');
-  assert.deepEqual(opened, [released('v1.0.1').html_url]);
+  assert.deepEqual(opened, [released('v' + (Number(require('../../desktop/package.json').version.split('.')[0]) + 1) + '.0.0').html_url]);
   app.emit('before-quit', {preventDefault() {}});
   assert.equal(checker.disposed, true);
 

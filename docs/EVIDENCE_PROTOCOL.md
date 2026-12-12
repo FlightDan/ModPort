@@ -5,6 +5,7 @@
 | 字段 / 报告 | 可以据此判断什么 |
 | --- | --- |
 | `target_build` 与 `manifest-alignment-report.json` 通过 | 源码编译打包成功，工作区干净，且打包 JAR 的 mod 描述符、静态注册项、数据包目录（含 1.21+/26.1 单数化）、客户端物品定义与语言键均与源模组静态清单对齐 |
+| `probe_prepare_pipeline` 与 `probe-lock.json` 通过 | 目标版本探针已与主线并行完成编译、基线双端运行与宿主反例检测（不兼容版本的反例项如实列为未验证），并锁定到只读目录供 `target_verify` 复用 |
 | `acceptance_build` 与 `neoforge-server-probe-report.json` 通过 | 通用 NeoForge 服务端探针在无头隔离服务端启动成功，目标 mod 正常加载，实时 `BuiltInRegistries` 与静态清单一致，所有方块、方块实体 NBT 保存、物品与创造模式标签页完成基础实例化与存档探测 |
 | `client_smoke` 与 `neoforge-client-probe-report.json` 通过 | 通用 NeoForge 客户端探针在 `Xvfb` 虚拟显示下完成资源加载、正常到达主界面且客户端物品/标签页无初始化异常 |
 | `hard_gates_status: passed` 且 `acceptance_status: unverified` | 所有确定性编译、静态对齐与引擎探针硬门禁均已通过；`pending_verification` 所列定制游戏语义仍待人工玩法验收 |

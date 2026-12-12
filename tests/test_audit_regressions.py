@@ -16,9 +16,10 @@ from zipfile import ZipFile
 from dispatcher_sdk import BudgetError
 from dispatcher_sdk.workflows import Decision
 
+from modport.artifact_verification import execute_artifact_verification
 from modport.build_environment import discover_package_jars
 from modport.continuation import continue_from_planner
-from modport.handlers import step_acceptance_build, step_client_smoke, step_delivery, step_target_build
+from modport.handlers import execute_client_smoke, execute_server_probe, execute_target_build, step_delivery
 from modport.manifest_alignment import align_manifests, extract_jar_manifest
 from modport.models import Budget, MigrationRequest
 from modport.native_projection import inspect_work_availability_readonly
@@ -82,16 +83,15 @@ class PackageEvidenceTests(unittest.TestCase):
         self.jar.with_name("link.jar").symlink_to(self.jar)
         self.assertEqual([self.jar], discover_package_jars(self.ws))
 
-        build_ctx = make_step_context(self.root, ticket_id="build", role="target_build", workspace=self.ws, base_sha=self.base_sha)
+        build_ctx = make_step_context(self.root, ticket_id="build", role="target_integrate_build", workspace=self.ws, base_sha=self.base_sha)
         fake_proc = subprocess.CompletedProcess(args=["gradlew"], returncode=0, stdout="BUILD SUCCESSFUL", stderr="")
         with (
             patch("modport.handlers._locked_java_home", return_value=Path("/usr/lib/jvm/java-21")),
             patch("modport.handlers._sandboxed_build_command", return_value=["true"]),
             patch("modport.handlers._exec", return_value=fake_proc),
         ):
-            built = step_target_build.fn(
+            built = execute_target_build(
                 build_ctx,
-                candidate={},
                 env={"minecraft_version": "1.21.1"},
                 source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
             )
@@ -111,38 +111,93 @@ class PackageEvidenceTests(unittest.TestCase):
                     "manifest_alignment": (align_bytes, ".modport/in/manifest-alignment-report.json"),
                 },
             )
-            srv = {"status": "passed"} if scope == "full" else None
-            cli = {"status": "passed", "reached_title": True} if scope == "full" else None
+            verify_payload = {
+                "preflight_status": "passed",
+                "alignment_status": "passed",
+                "server_probe_status": "passed" if scope == "full" else "unverified",
+                "client_probe_status": "passed" if scope == "full" else "unverified",
+                "reached_title": True,
+            }
             delivered = step_delivery.fn(
                 deliv_ctx,
                 source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
                 env={"minecraft_version": "1.21.1"},
                 build=built,
-                preflight={"status": "passed"},
-                server_probe=srv,
-                client_probe=cli,
+                verify=verify_payload,
             )
             self.assertEqual("succeeded" if scope == "full" else "unverified", delivered["status"])
             self.assertEqual(1, len(delivered["jars"]))
 
+    def test_delivery_rechecks_malformed_sealed_descriptor_after_passing_report(self) -> None:
+        self.descriptor = '[[mods]]\nmodId="examplemod"\ndisplayName="Demo"\ndisplayName="Demo 2"\n'
+        self.write_jar(None)
+        ctx = make_step_context(
+            self.root, ticket_id="delivery", role="delivery", base_sha=self.base_sha,
+            input_artifacts={
+                "primary_jar": (self.jar.read_bytes(), ".modport/in/primary-mod.jar"),
+                "manifest_alignment": ('{"status":"passed"}', ".modport/in/manifest-alignment-report.json"),
+            },
+        )
+        with self.assertRaisesRegex(RuntimeError, "malformed_mods_toml"):
+            step_delivery.fn(
+                ctx, source={"mod_id": "examplemod"}, env={"minecraft_version": "1.21.1"},
+                build={}, verify={"preflight_status": "passed"},
+            )
+        self.assertFalse((self.root / "artifacts/delivery-report.json").exists())
+        self.assertFalse((self.root / "artifacts/packages").exists())
+
+    def test_build_and_verification_gates_reject_malformed_descriptor(self) -> None:
+        self.descriptor = '[mods]\nmodId="examplemod"\n'
+        self.write_jar(None)
+        source = {"mod_id": "examplemod"}
+        env = {"minecraft_version": "1.21.1"}
+        build = make_step_context(self.root, ticket_id="build", role="target_integrate_build", workspace=self.ws)
+        with (
+            patch("modport.handlers._locked_java_home", return_value=Path("/java")),
+            patch("modport.handlers._sandboxed_build_command", return_value=["true"]),
+            self.assertRaisesRegex(RuntimeError, "malformed_mods_toml"),
+        ):
+            execute_target_build(build, source=source, env=env)
+
+        outputs = self.ws / ".modport/out"
+        self.assertEqual("failed", json.loads((outputs / "manifest-alignment-report.json").read_text())["status"])
+        acceptance = make_step_context(
+            self.root, ticket_id="acceptance", role="target_verify", base_sha=self.base_sha,
+            input_artifacts={"packages": ((outputs / "packaged-jars.json").read_bytes(), ".modport/in/packaged-jars.json")},
+        )
+        verify = make_step_context(
+            self.root, ticket_id="verify", role="target_verify", base_sha=self.base_sha,
+            input_artifacts={"handoff_jar": ((outputs / "primary-mod.jar").read_bytes(), ".modport/in/handoff.jar")},
+        )
+        probe = {"status": "passed", "process_executed": True, "reached_title": True}
+        with patch("modport.neoforge_probe.run_server_probe", return_value=probe):
+            with self.assertRaisesRegex(RuntimeError, "malformed_mods_toml"):
+                execute_server_probe(acceptance, source=source, env=env)
+            with (
+                patch("modport.neoforge_probe.run_client_probe", return_value=probe),
+                self.assertRaisesRegex(RuntimeError, "alignment=failed, server=passed, client=passed"),
+            ):
+                execute_artifact_verification(verify, source=source, env=env)
+        alignment = json.loads((verify.workspace / ".modport/out/manifest-alignment-report.json").read_text())
+        self.assertIn("malformed_mods_toml", {v["code"] for v in alignment["violations"]})
+
     def test_scoped_build_and_both_binary_probe_reports_follow_sealed_jar(self) -> None:
-        build_ctx = make_step_context(self.root, ticket_id="build", role="target_build", workspace=self.ws, base_sha=self.base_sha)
+        build_ctx = make_step_context(self.root, ticket_id="build", role="target_integrate_build", workspace=self.ws, base_sha=self.base_sha)
         fake_proc = subprocess.CompletedProcess(args=["gradlew"], returncode=0, stdout="BUILD SUCCESSFUL", stderr="")
         with (
             patch("modport.handlers._locked_java_home", return_value=Path("/usr/lib/jvm/java-21")),
             patch("modport.handlers._sandboxed_build_command", return_value=["true"]),
             patch("modport.handlers._exec", return_value=fake_proc),
         ):
-            built = step_target_build.fn(
+            built = execute_target_build(
                 build_ctx,
-                candidate={},
                 env={"minecraft_version": "1.21.1"},
                 source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
             )
         pkg_text = (self.ws / ".modport/out/packaged-jars.json").read_text(encoding="utf-8")
         align_text = (self.ws / ".modport/out/manifest-alignment-report.json").read_text(encoding="utf-8")
 
-        # Mutate the unsealed workspace JAR after target_build sealed into BlobStore:
+        # Mutate the unsealed workspace JAR after target_integrate_build sealed into BlobStore:
         self.write_jar(None)
 
         def observe(*_args, binary_classes_dir, **_kwargs):
@@ -151,16 +206,14 @@ class PackageEvidenceTests(unittest.TestCase):
 
         srv_ctx = make_step_context(
             self.root,
-            ticket_id="acceptance_build",
-            role="acceptance_build",
+            ticket_id="target_verify_srv",
+            role="target_verify",
             base_sha=self.base_sha,
             input_artifacts={"packaged_jars": (pkg_text, ".modport/in/packaged-jars.json")},
         )
         with patch("modport.neoforge_probe.run_server_probe", side_effect=observe):
-            srv_out = step_acceptance_build.fn(
+            srv_out = execute_server_probe(
                 srv_ctx,
-                preflight={"status": "passed"},
-                build=built,
                 env={"minecraft_version": "1.21.1"},
                 source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
             )
@@ -168,17 +221,14 @@ class PackageEvidenceTests(unittest.TestCase):
 
         cli_ctx = make_step_context(
             self.root,
-            ticket_id="client_smoke",
-            role="client_smoke",
+            ticket_id="target_verify_cli",
+            role="target_verify",
             base_sha=self.base_sha,
             input_artifacts={"packaged_jars": (pkg_text, ".modport/in/packaged-jars.json")},
         )
         with patch("modport.neoforge_probe.run_client_probe", side_effect=observe):
-            cli_out = step_client_smoke.fn(
+            cli_out = execute_client_smoke(
                 cli_ctx,
-                server_probe=srv_out,
-                build=built,
-                env={"minecraft_version": "1.21.1"},
                 source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
             )
         self.assertEqual("passed", cli_out["status"])
@@ -202,9 +252,13 @@ class PackageEvidenceTests(unittest.TestCase):
             source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
             env={"minecraft_version": "1.21.1"},
             build=built,
-            preflight={"status": "passed"},
-            server_probe=srv_out,
-            client_probe=cli_out,
+            verify={
+                "preflight_status": "passed",
+                "alignment_status": "passed",
+                "server_probe_status": srv_out["status"],
+                "client_probe_status": cli_out["status"],
+                "reached_title": True,
+            },
         )
         self.assertEqual("passed", delivered["hard_gates_status"])
         self.assertEqual("artifacts/packages/nested/neoforge/build/libs/examplemod.jar", delivered["jars"][0]["relative_path"])
@@ -226,7 +280,134 @@ class PackageEvidenceTests(unittest.TestCase):
                 source={"mod_id": "examplemod", "target_minecraft": "1.21.1"},
                 env={"minecraft_version": "1.21.1"},
                 build=built,
-                preflight={"status": "passed"},
+                verify={"preflight_status": "passed"},
+            )
+
+    def test_multi_module_companion_jar_alignment_and_primary_probe_selection(self) -> None:
+        self.jar.unlink()
+        root_jar = self.ws / "build/libs/examplemod.jar"
+        sub_jar = self.ws / "sublib/build/libs/sublib.jar"
+        (self.ws / "src/main/resources/META-INF").mkdir(parents=True, exist_ok=True)
+        (self.ws / "src/main/resources/META-INF/neoforge.mods.toml").write_text('[[mods]]\nmodId="examplemod"\n', encoding="utf-8")
+        (self.ws / "sublib/src/main/resources/META-INF").mkdir(parents=True, exist_ok=True)
+        (self.ws / "sublib/src/main/resources/META-INF/neoforge.mods.toml").write_text('[[mods]]\nmodId="sublib"\n', encoding="utf-8")
+        self.write_jar("{}", path=root_jar)
+        sub_jar.parent.mkdir(parents=True, exist_ok=True)
+        with ZipFile(sub_jar, "w") as jar:
+            jar.writestr("META-INF/neoforge.mods.toml", '[[mods]]\nmodId="sublib"\n')
+            jar.writestr("Sublib.class", self.bytecode)
+        source_manifest = {
+            "declared_mod_ids": ["examplemod"],
+            "datapack_entries": {"recipe": ["examplemod:demo"]},
+            "asset_entries": {"item_definitions": ["examplemod:demo"]},
+        }
+        # Re-write root_jar with the source mod's datapack + item definition so primary alignment passes, while sublib has none.
+        with ZipFile(root_jar, "w") as jar:
+            jar.writestr("mixins.example.json", "{}")
+            jar.writestr("META-INF/neoforge.mods.toml", self.descriptor)
+            jar.writestr("Example.class", self.bytecode)
+            jar.writestr("data/examplemod/recipe/demo.json", "{}")
+            jar.writestr("assets/examplemod/items/demo.json", "{}")
+
+        build_ctx = make_step_context(
+            self.root, ticket_id="multi-build", role="target_integrate_build", workspace=self.ws, base_sha=self.base_sha,
+            input_artifacts={"source_manifest": (json.dumps(source_manifest), ".modport/in/source-manifest.json")},
+        )
+        fake_proc = subprocess.CompletedProcess(args=["gradlew"], returncode=0, stdout="BUILD SUCCESSFUL", stderr="")
+        with (
+            patch("modport.handlers._locked_java_home", return_value=Path("/usr/lib/jvm/java-21")),
+            patch("modport.handlers._sandboxed_build_command", return_value=["true"]),
+            patch("modport.handlers._exec", return_value=fake_proc),
+        ):
+            built = execute_target_build(
+                build_ctx, env={"minecraft_version": "26.1"},
+                source={"mod_id": "examplemod", "target_minecraft": "26.1"},
+            )
+        self.assertEqual(2, built["jar_count"])
+        self.assertEqual("build/libs/examplemod.jar", built["primary_jar_rel"])
+        pkg_text = (self.ws / ".modport/out/packaged-jars.json").read_text(encoding="utf-8")
+        align_text = (self.ws / ".modport/out/manifest-alignment-report.json").read_text(encoding="utf-8")
+
+        srv_calls: list[dict] = []
+        cli_calls: list[dict] = []
+
+        def srv_probe(*_args, mod_ids, binary_classes_dir, **_kwargs):
+            srv_calls.append({"mod_ids": list(mod_ids), "has_primary": (binary_classes_dir / "Example.class").is_file()})
+            return {"status": "passed", "process_executed": True, "loaded_mods": list(mod_ids), "runtime_registries": {}}
+
+        def cli_probe(*_args, mod_ids, binary_classes_dir, **_kwargs):
+            cli_calls.append({"mod_ids": list(mod_ids), "has_primary": (binary_classes_dir / "Example.class").is_file()})
+            return {"status": "passed", "process_executed": True, "reached_title": True, "loaded_mods": list(mod_ids)}
+
+        srv_ctx = make_step_context(
+            self.root, ticket_id="multi-srv", role="target_verify", workspace=self.ws, base_sha=self.base_sha,
+            input_artifacts={
+                "packaged_jars": (pkg_text, ".modport/in/packaged-jars.json"),
+                "source_manifest": (json.dumps(source_manifest), ".modport/in/source-manifest.json"),
+            },
+        )
+        with patch("modport.neoforge_probe.run_server_probe", side_effect=srv_probe):
+            srv_out = execute_server_probe(
+                srv_ctx, env={"minecraft_version": "26.1"},
+                source={"mod_id": "examplemod", "target_minecraft": "26.1"},
+            )
+        self.assertEqual(1, len(srv_calls))
+        self.assertTrue(srv_calls[0]["has_primary"])
+        self.assertEqual({"examplemod", "sublib"}, set(srv_calls[0]["mod_ids"]))
+
+        cli_ctx = make_step_context(
+            self.root, ticket_id="multi-cli", role="target_verify", workspace=self.ws, base_sha=self.base_sha,
+            input_artifacts={"packaged_jars": (pkg_text, ".modport/in/packaged-jars.json")},
+        )
+        with patch("modport.neoforge_probe.run_client_probe", side_effect=cli_probe):
+            cli_out = execute_client_smoke(
+                cli_ctx, source={"mod_id": "examplemod", "target_minecraft": "26.1"},
+            )
+        self.assertEqual(1, len(cli_calls))
+        self.assertTrue(cli_calls[0]["has_primary"])
+
+        deliv_ctx = make_step_context(
+            self.root, ticket_id="multi-deliv", role="delivery", workspace=self.ws, base_sha=self.base_sha,
+            input_artifacts={
+                "packaged_jars": (pkg_text, ".modport/in/packaged-jars.json"),
+                "manifest_alignment": (align_text, ".modport/in/manifest-alignment-report.json"),
+                "source_manifest": (json.dumps(source_manifest), ".modport/in/source-manifest.json"),
+            },
+        )
+        delivered = step_delivery.fn(
+            deliv_ctx, source={"mod_id": "examplemod", "target_minecraft": "26.1"},
+            env={"minecraft_version": "26.1"}, build=built,
+            verify={
+                "preflight_status": "passed",
+                "alignment_status": "passed",
+                "server_probe_status": srv_out["status"],
+                "client_probe_status": cli_out["status"],
+                "reached_title": True,
+            },
+        )
+        self.assertEqual(2, len(delivered["jars"]))
+        self.assertEqual(
+            ["artifacts/packages/build/libs/examplemod.jar", "artifacts/packages/sublib/build/libs/sublib.jar"],
+            [j["relative_path"] for j in delivered["jars"]],
+        )
+
+        # Malformed companion descriptor must still fail target_build gate.
+        with ZipFile(sub_jar, "w") as jar:
+            jar.writestr("META-INF/neoforge.mods.toml", '[mods]\nmodId="sublib"\n')
+            jar.writestr("Sublib.class", self.bytecode)
+        bad_ctx = make_step_context(
+            self.root, ticket_id="multi-bad", role="target_integrate_build", workspace=self.ws, base_sha=self.base_sha,
+            input_artifacts={"source_manifest": (json.dumps(source_manifest), ".modport/in/source-manifest.json")},
+        )
+        with (
+            patch("modport.handlers._locked_java_home", return_value=Path("/usr/lib/jvm/java-21")),
+            patch("modport.handlers._sandboxed_build_command", return_value=["true"]),
+            patch("modport.handlers._exec", return_value=fake_proc),
+            self.assertRaisesRegex(RuntimeError, "malformed_mods_toml"),
+        ):
+            execute_target_build(
+                bad_ctx, env={"minecraft_version": "26.1"},
+                source={"mod_id": "examplemod", "target_minecraft": "26.1"},
             )
 
 
@@ -319,9 +500,18 @@ class WorkflowControlTests(unittest.TestCase):
             with storage_root_context(self.area):
                 env = shared_environment_layout(run.run_dir)
                 seen.append(env.environment_root)
-            return {"status": "passed", "process_executed": True, "loaded_mods": ["example"], "errors": []}
+            return {
+                "preflight_status": "passed",
+                "alignment_status": "passed",
+                "server_probe_status": "passed",
+                "client_probe_status": "passed",
+                "java_version": 21,
+                "forbidden_imports": [],
+                "loaded_mods": ["example"],
+                "reached_title": True,
+            }
 
-        ops, run = self.submit(scope="full", overrides={"acceptance_build": observe})
+        ops, run = self.submit(scope="full", overrides={"target_verify": observe})
         (run.run_dir / "artifacts/locked-manifest.json").write_text(
             '{"minecraft_version":"1.21.1","neoforge_version":"21.1.1"}', encoding="utf-8"
         )
@@ -358,15 +548,15 @@ class WorkflowControlTests(unittest.TestCase):
             uid = run.run_id
             engine = open_modport_workflow_engine(run.run_dir, enable_dbos=False)
             try:
-                for role in ("background", "skill_lookup", "coder", "mod_scan"):
+                for role in ("architect", "skill_lookup", "coder", "codemod_prepare"):
                     tid = self.register(engine.store, uid, role)
-                    if role != "mod_scan":
+                    if role != "codemod_prepare":
                         engine.store.claim_ticket_for_execution(uid, tid, 1)
                     if role == "skill_lookup":
                         engine.store.set_ticket_state(uid, tid, "supervising")
                 ops.recover(run.run_dir, uid, cancel_interrupted_research=cancel)
                 for row in engine.store.list_tickets(uid):
-                    cancelled = cancel and row["role"] in {"background", "skill_lookup"}
+                    cancelled = cancel and row["role"] in {"architect", "skill_lookup"}
                     self.assertEqual("cancelled" if cancelled else "pending", row["state"])
                     self.assertEqual(not cancelled, engine.store.claim_ticket_for_execution(uid, row["ticket_id"], 1))
                 events = [e for e in engine.store.trace_events(uid) if e["event_type"] == "interrupted_research_cancelled"]
@@ -429,17 +619,17 @@ class WorkflowControlTests(unittest.TestCase):
         with ZipFile(jar_f, "w") as z:
             z.writestr("META-INF/neoforge.mods.toml", '[[mods]]\nmodId="demo"\n')
             z.writestr("DemoMod.class", cls_bytes)
-        c0 = make_step_context(r_f, ticket_id="a0", role="acceptance_build", base_sha=b_sha)
+        c0 = make_step_context(r_f, ticket_id="a0", role="target_verify", base_sha=b_sha)
         jh = c0.blobs.put_file(jar_f, name="j0", source_path="build/libs/demo.jar")
         pkg = json.dumps({"jars": [{"name": "demo.jar", "relative_path": "build/libs/demo.jar", "size_bytes": 10, "blob_handle": jh.to_dict()}]})
-        srv_ctx = make_step_context(r_f, ticket_id="a1", role="acceptance_build", base_sha=b_sha, input_artifacts={"packaged_jars": (pkg, ".modport/in/packaged-jars.json")})
+        srv_ctx = make_step_context(r_f, ticket_id="a1", role="target_verify", base_sha=b_sha, input_artifacts={"packaged_jars": (pkg, ".modport/in/packaged-jars.json")})
         with patch("modport.neoforge_probe.run_server_probe", return_value={"status": "passed", "process_executed": False, "runtime_registries": {}}):
             with self.assertRaisesRegex(RuntimeError, "server_probe_not_executed"):
-                step_acceptance_build.fn(srv_ctx, preflight={"status": "passed"}, build={}, env={"minecraft_version": "1.21.1"}, source={"mod_id": "demo", "target_minecraft": "1.21.1"})
-        cli_ctx = make_step_context(r_f, ticket_id="c1", role="client_smoke", base_sha=b_sha, input_artifacts={"packaged_jars": (pkg, ".modport/in/packaged-jars.json")})
+                execute_server_probe(srv_ctx, env={"minecraft_version": "1.21.1"}, source={"mod_id": "demo", "target_minecraft": "1.21.1"})
+        cli_ctx = make_step_context(r_f, ticket_id="c1", role="target_verify", base_sha=b_sha, input_artifacts={"packaged_jars": (pkg, ".modport/in/packaged-jars.json")})
         with patch("modport.neoforge_probe.run_client_probe", return_value={"status": "passed", "process_executed": False, "reached_title": True}):
             with self.assertRaisesRegex(RuntimeError, "client_probe_not_executed"):
-                step_client_smoke.fn(cli_ctx, server_probe={"status": "passed"}, build={}, env={"minecraft_version": "1.21.1"}, source={"mod_id": "demo", "target_minecraft": "1.21.1"})
+                execute_client_smoke(cli_ctx, source={"mod_id": "demo", "target_minecraft": "1.21.1"})
 
         # 3. Real step_source -> compile_package delivery -> prepare_handoff -> artifact_verification roundtrip
         src_repo = self.area / "upstream-repo"
@@ -466,11 +656,19 @@ class WorkflowControlTests(unittest.TestCase):
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "primary-mod.jar").write_bytes(jp.read_bytes())
             (out_dir / "packaged-jars.json").write_text(json.dumps({"schema_version": 1, "primary_jar_rel": "build/libs/demo-1.0.jar", "jars": [{"name": "demo-1.0.jar", "relative_path": "build/libs/demo-1.0.jar", "size_bytes": jp.stat().st_size, "blob_handle": bh.to_dict()}]}), encoding="utf-8")
+            (out_dir / "integration-report.json").write_text('{"schema_version":1,"merged_head_sha":"' + ("a" * 40) + '","integrated_units":["unit_core"],"changed_paths":[]}', encoding="utf-8")
             (out_dir / "manifest-alignment-report.json").write_text('{"status":"passed","errors":[]}', encoding="utf-8")
             (out_dir / "target-build.log").write_text("BUILD SUCCESSFUL\n", encoding="utf-8")
-            return {"status": "passed", "primary_jar_rel": "build/libs/demo-1.0.jar", "jar_count": 1, "alignment_status": "passed"}
+            return {
+                "status": "passed",
+                "needs_integration_fix": False,
+                "merged_head_sha": "a" * 40,
+                "primary_jar_rel": "build/libs/demo-1.0.jar",
+                "jar_count": 1,
+                "alignment_status": "passed",
+            }
 
-        h = registry(overrides={"target_build": build_jar})
+        h = registry(overrides={"target_integrate_build": build_jar})
         h.pop("source", None)
         h.pop("delivery", None)
         src_ops = MigrationOperations(handlers=h, isolation_mode="thread")
@@ -486,7 +684,7 @@ class WorkflowControlTests(unittest.TestCase):
         self.assertEqual(rev, manifest["source"]["source_commit"])
 
         av_h = registry()
-        for real_av in ("source", "artifact_test_execute", "artifact_test_report"):
+        for real_av in ("source", "target_verify", "artifact_test_report"):
             av_h.pop(real_av, None)
         av_ops = MigrationOperations(handlers=av_h, isolation_mode="thread")
         av_sub = av_ops.submit(

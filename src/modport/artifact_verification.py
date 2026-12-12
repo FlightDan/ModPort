@@ -127,8 +127,7 @@ def _protected_tree(workspace: Path) -> dict[str, tuple[int, int]]:
     return result
 
 
-@triad_step("artifact_test_execute")
-def step_artifact_test_execute(ctx: StepContext, *, source: Any, env: Any) -> dict[str, Any]:
+def execute_artifact_verification(ctx: StepContext, *, source: Any, env: Any) -> dict[str, Any]:
     from .lifecycle import read_run_config_readonly
     from .manifest_alignment import align_manifests, extract_jar_manifest, extract_tree_manifest
     from .models import LockedManifest
@@ -140,11 +139,16 @@ def step_artifact_test_execute(ctx: StepContext, *, source: Any, env: Any) -> di
     env_map = _unwrap_map(env)
     jar_path = ws / ".modport/in/handoff.jar"
     if not jar_path.is_file():
-        input_desc_path = root / "artifacts" / "artifact-input.json"
-        if not input_desc_path.is_file():
-            raise ValueError("artifact_test_execute requires sealed handoff_jar or artifacts/artifact-input.json")
-        desc = json.loads(input_desc_path.read_text(encoding="utf-8"))
-        jar_path = verified_path(root, desc["jar_ref"])
+        handoff_h = (getattr(source, "artifacts", None) or {}).get("handoff_jar")
+        if handoff_h is not None and callable(getattr(handoff_h, "read_bytes", None)):
+            jar_path.parent.mkdir(parents=True, exist_ok=True)
+            jar_path.write_bytes(handoff_h.read_bytes())
+        else:
+            input_desc_path = root / "artifacts" / "artifact-input.json"
+            if not input_desc_path.is_file():
+                raise ValueError("target_verify requires sealed handoff_jar or artifacts/artifact-input.json")
+            desc = json.loads(input_desc_path.read_text(encoding="utf-8"))
+            jar_path = verified_path(root, desc["jar_ref"])
 
     before = _protected_tree(ws)
     classes_dir = ws / ".modport" / "artifact-classes"
@@ -152,6 +156,13 @@ def step_artifact_test_execute(ctx: StepContext, *, source: Any, env: Any) -> di
 
     mod_id = str(src_map.get("mod_id") or "").strip() or None
     target_mc = str(env_map.get("minecraft_version") or src_map.get("target_minecraft") or "").strip() or None
+    locked_path = ws / ".modport/in/locked-manifest.json"
+    locked_doc = json.loads(locked_path.read_text(encoding="utf-8")) if locked_path.is_file() else {}
+    manifest_obj = LockedManifest.from_mapping(locked_doc) if (isinstance(locked_doc, Mapping) and "sdk_version" in locked_doc) else None
+    target_loader = (
+        manifest_obj.effective_target_loader if manifest_obj is not None
+        else str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge").strip().lower()
+    )
     src_manifest_path = ws / ".modport/in/source-manifest.json"
     source_manifest = (
         json.loads(src_manifest_path.read_text(encoding="utf-8"))
@@ -159,12 +170,8 @@ def step_artifact_test_execute(ctx: StepContext, *, source: Any, env: Any) -> di
         else extract_tree_manifest(ws, fallback_mod_id=mod_id)
     )
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
-    jar_manifest = extract_jar_manifest(jar_path, fallback_mod_id=mod_id)
+    jar_manifest = extract_jar_manifest(jar_path, fallback_mod_id=mod_id, target_loader=target_loader)
     expected_mods = list(jar_manifest.get("declared_mod_ids") or target_manifest.get("declared_mod_ids") or ([mod_id] if mod_id else []))
-
-    locked_path = ws / ".modport/in/locked-manifest.json"
-    locked_doc = json.loads(locked_path.read_text(encoding="utf-8")) if locked_path.is_file() else {}
-    manifest_obj = LockedManifest.from_mapping(locked_doc) if (isinstance(locked_doc, Mapping) and "sdk_version" in locked_doc) else None
     rt_sel = read_run_config_readonly(root).get("target_runtime_selection")
 
     server_probe = run_server_probe(
@@ -187,14 +194,15 @@ def step_artifact_test_execute(ctx: StepContext, *, source: Any, env: Any) -> di
         runtime_selection=rt_sel,
         cancel_check=ctx._cancel_check,
     )
-    runtime_regs = server_probe.get("runtime_registries") if isinstance(server_probe.get("runtime_registries"), Mapping) else None
+    runtime_regs = dict(server_probe["runtime_registries"]) if isinstance(server_probe.get("runtime_registries"), Mapping) else {}
     alignment = align_manifests(
         source_manifest,
         target_manifest,
         jar_manifest,
         mod_id=mod_id,
-        runtime_registries=runtime_regs or None,
+        runtime_registries=runtime_regs,
         target_minecraft=target_mc,
+        target_loader=target_loader,
     )
     if _protected_tree(ws) != before:
         raise RuntimeError("artifact_binary_shadowed: verification mutated workspace sources")
@@ -215,7 +223,12 @@ def step_artifact_test_execute(ctx: StepContext, *, source: Any, env: Any) -> di
     )
     if a_st != "passed" or s_st != "passed" or c_st != "passed":
         raise RuntimeError(f"delivered JAR hard gates failed (alignment={a_st}, server={s_st}, client={c_st})")
-    return {"alignment_status": a_st, "server_probe_status": s_st, "client_probe_status": c_st}
+    return {
+        "preflight_status": "skipped",
+        "alignment_status": a_st,
+        "server_probe_status": s_st,
+        "client_probe_status": c_st,
+    }
 
 
 @triad_step("artifact_test_report")

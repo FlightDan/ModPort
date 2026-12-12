@@ -38,7 +38,7 @@ from tests.support.stage_fakes import registry, write_fixture_declared_artifacts
 class SDK09WorkflowIntegrationTests(unittest.TestCase):
     def test_testrun_workflow_covers_migration_compile_package_and_artifact_verification(self):
         seeds = {
-            "implementation": {
+            "plan_lock": {
                 "development_base": "a" * 40,
                 "tasks": [
                     {"id": "blocks", "dependencies": [], "owned_paths": ["src/blocks/**"]},
@@ -58,22 +58,21 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual("succeeded", full_res.to_dict()["status"])
         self.assertGreaterEqual(full_res.rework_count, 1)
         full_roles = {node.role for node in full_res.nodes}
-        for expected_role in ("coder", "development_integrate", "code_cleanup", "acceptance_build", "client_smoke", "delivery"):
+        for expected_role in ("architect", "coder", "target_integrate_build", "target_verify", "code_review", "delivery"):
             self.assertIn(expected_role, full_roles)
 
         cp_res = testrun_workflow(
             modport_migration_workflow,
             {"mod_id": "demo", "validation_scope": "compile_package"},
-            seed_fixtures={"implementation": {"development_base": "a" * 40, "tasks": [{"id": "blocks", "dependencies": [], "owned_paths": ["src/**"]}], "unit_ids": ["blocks"]}},
+            seed_fixtures={"plan_lock": {"development_base": "a" * 40, "tasks": [{"id": "blocks", "dependencies": [], "owned_paths": ["src/**"]}], "unit_ids": ["blocks"]}},
             mock_steps=True,
             exercise_rework=True,
         )
         self.assertTrue(cp_res.ok, cp_res.errors)
         cp_roles = {node.role for node in cp_res.nodes}
-        self.assertIn("acceptance_preflight", cp_roles)
+        self.assertIn("target_verify", cp_roles)
         self.assertIn("delivery", cp_roles)
-        self.assertNotIn("acceptance_build", cp_roles)
-        self.assertNotIn("client_smoke", cp_roles)
+        self.assertNotIn("final_cleanup", cp_roles)
 
         art_direct = testrun_workflow(
             modport_migration_workflow,
@@ -83,7 +82,7 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(art_direct.ok, art_direct.errors)
         art_roles = {node.role for node in art_direct.nodes}
-        self.assertIn("artifact_test_execute", art_roles)
+        self.assertIn("target_verify", art_roles)
         self.assertIn("artifact_test_report", art_roles)
 
         skill_direct = testrun_workflow(
@@ -94,7 +93,7 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(skill_direct.ok, skill_direct.errors)
         skill_roles = {node.role for node in skill_direct.nodes}
-        self.assertIn("platform_diff", skill_roles)
+        self.assertIn("skill_diff", skill_roles)
         self.assertIn("skill_publish", skill_roles)
 
     def test_live_workflow_engine_converge_selective_rework(self):
@@ -137,7 +136,7 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             run_dir = (Path(tmp) / "run").resolve()
-            handlers = registry(overrides={"implementation": handle_impl, "coder": handle_coder, "code_review": handle_review})
+            handlers = registry(overrides={"plan_lock": handle_impl, "coder": handle_coder, "code_review": handle_review})
             ops = MigrationOperations(handlers=handlers, isolation_mode="thread")
             req = MigrationRequest(
                 "demo", "https://example.invalid/demo.git", "1.21", "26.1",
@@ -182,7 +181,14 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
             if build_calls["count"] == 1:
                 raise RuntimeError("transient compile failure")
             write_fixture_declared_artifacts(ctx)
-            return {"status": "passed", "jar_count": 1, "primary_jar_rel": "build/libs/demo.jar", "alignment_status": "passed"}
+            return {
+                "status": "passed",
+                "needs_integration_fix": False,
+                "merged_head_sha": ctx.base_sha or ("a" * 40),
+                "jar_count": 1,
+                "primary_jar_rel": "build/libs/demo.jar",
+                "alignment_status": "passed",
+            }
 
         def handle_sup(incident_ctx: Any, *_a: Any, **_kw: Any):
             if isinstance(incident_ctx, dict) and incident_ctx.get("kind") == "periodic":
@@ -198,9 +204,9 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
 
         handlers = registry(
             overrides={
-                "implementation": handle_impl,
+                "plan_lock": handle_impl,
                 "coder": handle_coder,
-                "target_build": handle_build,
+                "target_integrate_build": handle_build,
                 "supervisor": handle_sup,
                 "code_review": handle_review,
             }
@@ -404,12 +410,131 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
             self.assertEqual(2, len(requests_seen))
             turn1_tool_names = [t["function"]["name"] for t in requests_seen[0].get("tools") or []]
             self.assertIn("file_write", turn1_tool_names)
-            self.assertIn("read_run_artifact", turn1_tool_names)
+            self.assertIn("modport_sandbox_read_run_artifact", turn1_tool_names)
+            self.assertNotIn("read_run_artifact", turn1_tool_names)
+            self.assertNotIn("agent_call", turn1_tool_names)
             turn2_tools = [m["content"] for m in requests_seen[1].get("messages") or [] if m.get("role") == "tool"]
             self.assertTrue(any("MODPORT_SPEC_V1" in msg for msg in turn2_tools))
             budget = read_sdk_token_budget_readonly(root, "sdk09-sse-run")
             self.assertEqual(68, budget["used_tokens"])
             self.assertTrue(budget["usage_complete"])
+
+    def test_openai_sse_cache_and_reasoning_breakdown_projected_to_budget_and_web(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from modport.desktop_state import read_sdk_token_breakdown_by_role_readonly
+        from modport.web_data import ProgressStore
+
+        class _DetailedUsageSSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "All set."}, "finish_reason": "stop"}]},
+                    {
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 1000,
+                            "completion_tokens": 200,
+                            "total_tokens": 1200,
+                            "prompt_tokens_details": {
+                                "cached_tokens": 750,
+                                "cache_write_tokens": 50,
+                                "cached_creation_tokens": 0,
+                            },
+                            "completion_tokens_details": {"reasoning_tokens": 150},
+                        },
+                    },
+                ]
+                for ch in chunks:
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _DetailedUsageSSEHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = (Path(tmp) / "run").resolve()
+            ops = MigrationOperations(handlers=registry(), isolation_mode="thread")
+            ops.submit(
+                MigrationRequest(
+                    "demo", "https://example.invalid/demo.git", "1.20.1", "26.1",
+                    source_revision="a" * 40, budget=Budget(max_seconds=600, max_tokens=10_000),
+                ),
+                run_dir=root,
+                run_id="sdk09-usage-breakdown",
+            )
+            ws = root / "workspaces/usage-1"
+            (ws / ".modport/goal-reports").mkdir(parents=True, exist_ok=True)
+            (ws / ".modport/goal-reports/report.json").write_text(
+                json.dumps({"unit": "core", "status": "completed", "touched_files": []}),
+                encoding="utf-8",
+            )
+            providers = {
+                "openai": {
+                    "name": "MockOpenAI",
+                    "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "mock-key"},
+                    "models": {"mock-model": {"name": "mock-model", "limit": {"context": 272000, "output": 32000}}},
+                }
+            }
+            policy = {"default": {"model": "openai/mock-model", "reasoning_effort": "high"}, "roles": {}, "stages": {}}
+            with patch("modport.opencode_provider.managed_provider_config", return_value=providers):
+                app = build_agent_app(root, model_policy=policy)
+                try:
+                    call = app.invoke(
+                        "coder",
+                        {"instruction": "Verify usage breakdown", "unit": "core"},
+                        request_id="wf:sdk09-usage-breakdown:root/coder[core]:e0:v1:a1",
+                        session_key="coder-usage-1",
+                        workspace=ws,
+                        root_run_id="sdk09-usage-breakdown",
+                        timeout=25.0,
+                    )
+                    call.wait(timeout=25.0)
+                finally:
+                    app.close()
+
+            budget = read_sdk_token_budget_readonly(root, "sdk09-usage-breakdown")
+            self.assertEqual(1200, budget["used_tokens"])
+            self.assertTrue(budget["usage_complete"])
+            bd = budget["token_breakdown"]
+            self.assertTrue(bd["breakdown_complete"])
+            self.assertEqual(200, bd["input_tokens"])
+            self.assertEqual(50, bd["cache_creation_input_tokens"])
+            self.assertEqual(750, bd["cache_read_input_tokens"])
+            self.assertEqual(1000, bd["total_input_tokens"])
+            self.assertEqual(200, bd["output_tokens"])
+            self.assertEqual(150, bd["reasoning_tokens"])
+            self.assertEqual(50, bd["visible_output_tokens"])
+            self.assertAlmostEqual(0.75, bd["cache_hit_ratio"], places=6)
+            self.assertAlmostEqual(0.75, bd["reasoning_ratio"], places=6)
+
+            by_role = read_sdk_token_breakdown_by_role_readonly(root, "sdk09-usage-breakdown")
+            self.assertEqual(1, len(by_role))
+            self.assertEqual("coder[core]", by_role[0]["role"])
+            self.assertEqual(750, by_role[0]["cache_read_input_tokens"])
+            self.assertEqual(150, by_role[0]["reasoning_tokens"])
+
+            store = ProgressStore(Path(tmp))
+            runs = store.list_runs()
+            self.assertEqual(1, len(runs))
+            tu = runs[0]["token_usage"]
+            self.assertEqual(1200, tu["used_tokens"])
+            self.assertEqual(750, tu["token_breakdown"]["cache_read_input_tokens"])
+            self.assertEqual(150, tu["token_breakdown"]["reasoning_tokens"])
+            self.assertEqual("coder[core]", tu["by_role"][0]["role"])
 
     def test_prefixed_modport_sandbox_tool_and_code_review_over_sse(self):
         requests_seen: list[dict[str, object]] = []

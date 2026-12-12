@@ -18,12 +18,25 @@ from zipfile import BadZipFile, ZipFile
 
 MAX_JAR_EXPANDED_BYTES = 256 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 4 * 1024 * 1024
+_NEOFORGE_DESCRIPTOR = "META-INF/neoforge.mods.toml"
+_LEGACY_DESCRIPTOR = "META-INF/mods.toml"
+_FABRIC_DESCRIPTOR = "fabric.mod.json"
 
 _IGNORED_TREE_DIRS = frozenset({
     ".git", ".gradle", ".modport", "build", "run", "runs", "logs",
     "toolchains", "node_modules", "target", "out",
 })
+_RESOURCE_NS_RE = re.compile(r"^[a-z0-9_.-]+$")
 _RESOURCE_ID_RE = re.compile(r"^[a-z0-9_./-]+$")
+
+
+def _is_valid_runtime_resource_stem(namespace: str, stem: str) -> bool:
+    return bool(
+        _RESOURCE_NS_RE.fullmatch(namespace)
+        and _RESOURCE_ID_RE.fullmatch(stem)
+        and not stem.endswith(".template")
+        and "/.template" not in stem
+    )
 _MOD_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _PROP_LINE_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*?)\s*$")
 _PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z0-9_.-]+)\}")
@@ -66,34 +79,98 @@ _DATAPACK_CATEGORY_EXTS: dict[str, tuple[str, ...]] = {
 }
 
 _REGISTRY_TOKEN_MAP: dict[str, str] = {
+    "BLOCK_ENTITY_TYPES": "block_entity_type",
+    "BLOCK_ENTITY_TYPE": "block_entity_type",
+    "BLOCK_ENTITIES": "block_entity_type",
     "BLOCKS": "block",
     "BLOCK": "block",
     "ITEMS": "item",
     "ITEM": "item",
-    "BLOCK_ENTITY_TYPES": "block_entity_type",
-    "BLOCK_ENTITY_TYPE": "block_entity_type",
-    "BLOCK_ENTITIES": "block_entity_type",
     "ENTITY_TYPES": "entity_type",
     "ENTITY_TYPE": "entity_type",
     "ENTITIES": "entity_type",
+    "MENU_TYPES": "menu",
     "MENUS": "menu",
     "MENU": "menu",
-    "MENU_TYPES": "menu",
     "CONTAINERS": "menu",
     "CREATIVE_MODE_TABS": "creative_mode_tab",
     "CREATIVE_MODE_TAB": "creative_mode_tab",
-    "RECIPE_TYPES": "recipe_type",
-    "RECIPE_TYPE": "recipe_type",
     "RECIPE_SERIALIZERS": "recipe_serializer",
     "RECIPE_SERIALIZER": "recipe_serializer",
+    "RECIPE_TYPES": "recipe_type",
+    "RECIPE_TYPE": "recipe_type",
     "DATA_COMPONENT_TYPES": "data_component_type",
     "DATA_COMPONENT_TYPE": "data_component_type",
     "DATA_COMPONENTS": "data_component_type",
     "SOUND_EVENTS": "sound_event",
     "SOUND_EVENT": "sound_event",
+    "FLUID_TYPES": "fluid_type",
     "FLUIDS": "fluid",
     "FLUID": "fluid",
-    "FLUID_TYPES": "fluid_type",
+    "PARTICLE_TYPES": "particle_type",
+    "PARTICLE_TYPE": "particle_type",
+    "PARTICLES": "particle_type",
+    "MOB_EFFECTS": "mob_effect",
+    "MOB_EFFECT": "mob_effect",
+    "ATTRIBUTES": "attribute",
+    "ATTRIBUTE": "attribute",
+    "POTIONS": "potion",
+    "POTION": "potion",
+    "COMMAND_ARGUMENT_TYPES": "command_argument_type",
+    "COMMAND_ARGUMENT_TYPE": "command_argument_type",
+    "TRIGGER_TYPES": "trigger_type",
+    "TRIGGER_TYPE": "trigger_type",
+    "TRIGGERS": "trigger_type",
+    "ATTACHMENT_TYPES": "attachment_type",
+    "ATTACHMENT_TYPE": "attachment_type",
+    "VILLAGER_PROFESSIONS": "villager_profession",
+    "VILLAGER_PROFESSION": "villager_profession",
+    "POINT_OF_INTEREST_TYPES": "point_of_interest_type",
+    "POINT_OF_INTEREST_TYPE": "point_of_interest_type",
+    "POI_TYPES": "point_of_interest_type",
+    "MEMORY_MODULE_TYPES": "memory_module_type",
+    "MEMORY_MODULE_TYPE": "memory_module_type",
+    "SENSOR_TYPES": "sensor_type",
+    "SENSOR_TYPE": "sensor_type",
+    "ACTIVITIES": "activity",
+    "ACTIVITY": "activity",
+    "LOOT_CONDITION_TYPES": "loot_condition_type",
+    "LOOT_CONDITION_TYPE": "loot_condition_type",
+    "LOOT_FUNCTION_TYPES": "loot_function_type",
+    "LOOT_FUNCTION_TYPE": "loot_function_type",
+    "GLOBAL_LOOT_MODIFIER_SERIALIZERS": "loot_modifier_serializer",
+    "ARMOR_MATERIALS": "armor_material",
+    "ARMOR_MATERIAL": "armor_material",
+    "ENCHANTMENTS": "enchantment",
+    "ENCHANTMENT": "enchantment",
+    "PAINTING_VARIANTS": "painting_variant",
+    "PAINTING_VARIANT": "painting_variant",
+    "BANNER_PATTERNS": "banner_pattern",
+    "BANNER_PATTERN": "banner_pattern",
+    "JUKEBOX_SONGS": "jukebox_song",
+    "JUKEBOX_SONG": "jukebox_song",
+    "INSTRUMENTS": "instrument",
+    "INSTRUMENT": "instrument",
+    "TRIM_MATERIALS": "trim_material",
+    "TRIM_MATERIAL": "trim_material",
+    "TRIM_PATTERNS": "trim_pattern",
+    "TRIM_PATTERN": "trim_pattern",
+    "DAMAGE_TYPES": "damage_type",
+    "DAMAGE_TYPE": "damage_type",
+    "WOLF_VARIANTS": "wolf_variant",
+    "WOLF_VARIANT": "wolf_variant",
+    "CAT_VARIANTS": "cat_variant",
+    "CAT_VARIANT": "cat_variant",
+    "FROG_VARIANTS": "frog_variant",
+    "FROG_VARIANT": "frog_variant",
+    "BIOMES": "biome",
+    "BIOME": "biome",
+    "CONFIGURED_FEATURES": "configured_feature",
+    "CONFIGURED_FEATURE": "configured_feature",
+    "PLACED_FEATURES": "placed_feature",
+    "PLACED_FEATURE": "placed_feature",
+    "STRUCTURES": "structure",
+    "STRUCTURE": "structure",
 }
 
 _TYPE_ARG_KIND_MAP: dict[str, str] = {
@@ -107,13 +184,79 @@ _TYPE_ARG_KIND_MAP: dict[str, str] = {
     "DataComponentType": "data_component_type",
     "Fluid": "fluid",
     "FluidType": "fluid_type",
+    "RecipeType": "recipe_type",
+    "RecipeSerializer": "recipe_serializer",
+    "ParticleType": "particle_type",
+    "MobEffect": "mob_effect",
+    "Attribute": "attribute",
+    "Potion": "potion",
+    "ArgumentTypeInfo": "command_argument_type",
+    "CriterionTrigger": "trigger_type",
+    "AttachmentType": "attachment_type",
+    "VillagerProfession": "villager_profession",
+    "PoiType": "point_of_interest_type",
+    "MemoryModuleType": "memory_module_type",
+    "SensorType": "sensor_type",
+    "Activity": "activity",
+    "LootItemConditionType": "loot_condition_type",
+    "LootItemFunctionType": "loot_function_type",
+    "ArmorMaterial": "armor_material",
+    "Enchantment": "enchantment",
+    "PaintingVariant": "painting_variant",
+    "BannerPattern": "banner_pattern",
+    "JukeboxSong": "jukebox_song",
+    "Instrument": "instrument",
+    "TrimMaterial": "trim_material",
+    "TrimPattern": "trim_pattern",
+    "DamageType": "damage_type",
+    "WolfVariant": "wolf_variant",
+    "CatVariant": "cat_variant",
+    "FrogVariant": "frog_variant",
+    "Biome": "biome",
+    "ConfiguredFeature": "configured_feature",
+    "PlacedFeature": "placed_feature",
+    "Structure": "structure",
 }
 
+_MANDATORY_BUILTIN_REGISTRY_CATEGORIES: frozenset[str] = frozenset({
+    "block",
+    "item",
+    "block_entity_type",
+    "entity_type",
+    "menu",
+    "creative_mode_tab",
+    "recipe_type",
+    "recipe_serializer",
+    "data_component_type",
+    "sound_event",
+    "fluid",
+    "fluid_type",
+    "particle_type",
+    "mob_effect",
+    "attribute",
+    "potion",
+    "command_argument_type",
+    "trigger_type",
+    "attachment_type",
+    "villager_profession",
+    "point_of_interest_type",
+    "memory_module_type",
+    "sensor_type",
+    "activity",
+    "loot_condition_type",
+    "loot_function_type",
+    "loot_modifier_serializer",
+})
+
 _FORBIDDEN_FORGE_RE = re.compile(r"net\.minecraftforge", re.IGNORECASE)
+_FORBIDDEN_FABRIC_RE = re.compile(r"net\.fabricmc", re.IGNORECASE)
+_FORBIDDEN_NEOFORGE_RE = re.compile(r"net\.neoforged", re.IGNORECASE)
 _CLIENT_CLASS_PREFIXES = (
     "net/minecraft/client/",
     "com/mojang/blaze3d/",
     "net/neoforged/neoforge/client/",
+    "net/fabricmc/fabric/api/client/",
+    "net/minecraftforge/client/",
 )
 _COMMON_GAME_SUPER_PREFIXES = (
     "net/minecraft/world/",
@@ -131,6 +274,10 @@ _CUSTOM_PAYLOAD_IFACE = "net/minecraft/network/protocol/common/custom/CustomPack
 _DIST_GUARD_CLASSES = frozenset({
     "net/neoforged/api/distmarker/Dist",
     "net/neoforged/fml/loading/FMLEnvironment",
+    "net/fabricmc/api/EnvType",
+    "net/fabricmc/loader/api/FabricLoader",
+    "net/minecraftforge/api/distmarker/Dist",
+    "net/minecraftforge/fml/loading/FMLEnvironment",
 })
 _EXPLICIT_MOD_TEXTURE_RE = re.compile(r"^([a-z0-9_.-]+):textures/([a-z0-9_./-]+\.png)$")
 _DESCRIPTOR_OBJ_RE = re.compile(r"L([A-Za-z0-9_/$]+);")
@@ -345,6 +492,7 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
     ebs_present = False
     ebs_client_only = False
     onlyin_client = False
+    fabric_env_client = False
     if off + 2 <= len(data):
         class_attr_count, = struct.unpack_from(">H", data, off)
         off += 2
@@ -364,14 +512,16 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
                     if parsed is None:
                         break
                     ann_desc, pairs, pos = parsed
-                    if ann_desc == "Lnet/neoforged/fml/common/Mod;":
+                    if ann_desc in {"Lnet/neoforged/fml/common/Mod;", "Lnet/minecraftforge/fml/common/Mod;"}:
                         mod_present = True
                         mod_client_only = _extract_enum_consts(pairs.get("dist")) == ["CLIENT"]
-                    elif ann_desc == "Lnet/neoforged/fml/common/EventBusSubscriber;":
+                    elif ann_desc in {"Lnet/neoforged/fml/common/EventBusSubscriber;", "Lnet/minecraftforge/fml/common/Mod$EventBusSubscriber;"}:
                         ebs_present = True
                         ebs_client_only = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
-                    elif ann_desc == "Lnet/neoforged/api/distmarker/OnlyIn;":
+                    elif ann_desc in {"Lnet/neoforged/api/distmarker/OnlyIn;", "Lnet/minecraftforge/api/distmarker/OnlyIn;"}:
                         onlyin_client = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
+                    elif ann_desc == "Lnet/fabricmc/api/Environment;":
+                        fabric_env_client = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
             off = attr_end
 
     cp_classes: list[str] = []
@@ -401,6 +551,7 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
         "ebs_present": ebs_present,
         "ebs_client_only": ebs_client_only,
         "onlyin_client": onlyin_client,
+        "fabric_env_client": fabric_env_client,
         "cp_classes": cp_classes,
         "cp_strings": cp_strings,
     }
@@ -432,6 +583,8 @@ def _analyze_jar_client_leaks(
     parsed_classes: Sequence[Mapping[str, Any]],
     server_mixin_classes: set[str],
     client_mixin_classes: set[str],
+    *,
+    client_entrypoint_classes: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     """Identify client-only Minecraft/NeoForge class leaks in server-loaded or common mod classes."""
     class_map = {str(info["this_class"]): info for info in parsed_classes}
@@ -484,6 +637,8 @@ def _analyze_jar_client_leaks(
             info["mod_client_only"]
             or info["ebs_client_only"]
             or info["onlyin_client"]
+            or info.get("fabric_env_client")
+            or (cls in client_entrypoint_classes)
             or (cls in client_mixin_classes and cls not in server_mixin_classes)
         )
         if is_explicit_client:
@@ -572,6 +727,9 @@ def normalize_asset_path(rel_under_ns: str) -> tuple[str, str] | None:
     if norm.startswith("models/block/") and norm.endswith(".json"):
         stem = norm[len("models/block/"): -len(".json")]
         return ("block_models", stem) if stem else None
+    if norm.startswith("equipment/") and norm.endswith(".json"):
+        stem = norm[len("equipment/"): -len(".json")]
+        return ("equipment_assets", stem) if stem else None
     if norm.startswith("textures/") and len(norm) > len("textures/"):
         return ("textures", norm[len("textures/"):])
     return None
@@ -599,7 +757,7 @@ def _infer_registry_kind(
     if type_arg and type_arg in _TYPE_ARG_KIND_MAP:
         return _TYPE_ARG_KIND_MAP[type_arg]
     upper_var = var_name.upper()
-    for token, kind in _REGISTRY_TOKEN_MAP.items():
+    for token, kind in sorted(_REGISTRY_TOKEN_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
         if token in upper_var:
             return kind
     return "other"
@@ -637,8 +795,10 @@ def _has_unexpanded_value_placeholders(value: Any) -> bool:
     return False
 
 
-def _parse_mods_toml(raw_text: str, props: Mapping[str, str], fallback_mod_id: str | None) -> tuple[list[str], list[str], bool]:
-    expanded = _PLACEHOLDER_RE.sub(
+def _parse_mods_toml(
+    raw_text: str, props: Mapping[str, str], fallback_mod_id: str | None, *, packaged: bool = False,
+) -> tuple[list[str], list[str], bool]:
+    expanded = raw_text if packaged else _PLACEHOLDER_RE.sub(
         lambda m: props.get(m.group(1), fallback_mod_id if m.group(1) in {"mod_id", "modid"} and fallback_mod_id else m.group(0)),
         raw_text,
     )
@@ -647,18 +807,26 @@ def _parse_mods_toml(raw_text: str, props: Mapping[str, str], fallback_mod_id: s
     try:
         doc = tomllib.loads(expanded)
     except tomllib.TOMLDecodeError:
+        if packaged:
+            raise
         doc = None
     has_unexpanded = False
     if isinstance(doc, Mapping):
         has_unexpanded = _has_unexpanded_value_placeholders(doc)
-        for entry in doc.get("mods") or ():
+        mods = doc.get("mods", [])
+        mixins = doc.get("mixins", [])
+        if packaged:
+            for key, entries in (("mods", mods), ("mixins", mixins)):
+                if not isinstance(entries, list) or not all(isinstance(entry, Mapping) for entry in entries):
+                    raise ValueError(f"{key} must be an array of tables")
+        for entry in mods if isinstance(mods, list) else ():
             if isinstance(entry, Mapping) and isinstance(entry.get("modId"), str):
                 val = entry["modId"].strip()
                 if "${" in val:
                     has_unexpanded = True
                 elif val and val not in mod_ids:
                     mod_ids.append(val)
-        for entry in doc.get("mixins") or ():
+        for entry in mixins if isinstance(mixins, list) else ():
             if isinstance(entry, Mapping) and isinstance(entry.get("config"), str):
                 cfg = entry["config"].strip()
                 if cfg and cfg not in mixin_configs:
@@ -681,6 +849,59 @@ def _parse_mods_toml(raw_text: str, props: Mapping[str, str], fallback_mod_id: s
     if has_unexpanded and fallback_mod_id and "${mod_id}" in raw_text and fallback_mod_id not in mod_ids:
         mod_ids.append(fallback_mod_id)
     return mod_ids, mixin_configs, has_unexpanded
+
+
+def _parse_fabric_mod_json_full(
+    raw_text: str, props: Mapping[str, str], fallback_mod_id: str | None,
+) -> tuple[list[str], list[str], set[str]]:
+    expanded = _PLACEHOLDER_RE.sub(
+        lambda m: props.get(m.group(1), fallback_mod_id if m.group(1) in {"mod_id", "modid"} and fallback_mod_id else m.group(0)),
+        raw_text,
+    )
+    doc = json.loads(expanded)
+    mod_ids: list[str] = []
+    mixin_configs: list[str] = []
+    client_entrypoints: set[str] = set()
+    if not isinstance(doc, Mapping):
+        return mod_ids, mixin_configs, client_entrypoints
+    raw_id = doc.get("id")
+    if isinstance(raw_id, str):
+        val = raw_id.strip()
+        if "${" in val:
+            if fallback_mod_id and ("${mod_id}" in raw_text or "${modid}" in raw_text):
+                mod_ids.append(fallback_mod_id)
+        elif val:
+            mod_ids.append(val)
+    raw_mixins = doc.get("mixins")
+    if isinstance(raw_mixins, list):
+        for item in raw_mixins:
+            cfg: str | None = None
+            if isinstance(item, str):
+                cfg = item.strip()
+            elif isinstance(item, Mapping) and isinstance(item.get("config"), str):
+                cfg = item["config"].strip()
+            if cfg and "${" not in cfg and cfg not in mixin_configs:
+                mixin_configs.append(cfg)
+    raw_eps = doc.get("entrypoints")
+    if isinstance(raw_eps, Mapping):
+        for item in raw_eps.get("client") or ():
+            val_ep: str | None = None
+            if isinstance(item, str):
+                val_ep = item.strip()
+            elif isinstance(item, Mapping) and isinstance(item.get("value"), str):
+                val_ep = item["value"].strip()
+            if val_ep:
+                cls_internal = val_ep.split("::", 1)[0].strip().replace(".", "/")
+                if cls_internal:
+                    client_entrypoints.add(cls_internal)
+    return mod_ids, mixin_configs, client_entrypoints
+
+
+def _parse_fabric_mod_json(
+    raw_text: str, props: Mapping[str, str], fallback_mod_id: str | None,
+) -> tuple[list[str], list[str]]:
+    mod_ids, mixin_configs, _ = _parse_fabric_mod_json_full(raw_text, props, fallback_mod_id)
+    return mod_ids, mixin_configs
 
 
 def _is_main_source_file(rel_parts: tuple[str, ...]) -> bool:
@@ -730,9 +951,10 @@ def _record_resource_file(
         norm_dp = normalize_datapack_path(sub_rel)
         if norm_dp is not None:
             category, stem, is_legacy_plural = norm_dp
-            datapack_entries.setdefault(category, set()).add(f"{namespace}:{stem}")
-            if is_legacy_plural:
-                legacy_plural_datapack_paths.append(full_label)
+            if _is_valid_runtime_resource_stem(namespace, stem):
+                datapack_entries.setdefault(category, set()).add(f"{namespace}:{stem}")
+                if is_legacy_plural:
+                    legacy_plural_datapack_paths.append(full_label)
     elif len(parts) >= 3 and parts[0] == "assets":
         namespace = parts[1]
         sub_rel = "/".join(parts[2:])
@@ -743,7 +965,8 @@ def _record_resource_file(
         norm_asset = normalize_asset_path(sub_rel)
         if norm_asset is not None:
             category, stem = norm_asset
-            asset_entries.setdefault(category, set()).add(f"{namespace}:{stem}")
+            if _is_valid_runtime_resource_stem(namespace, stem):
+                asset_entries.setdefault(category, set()).add(f"{namespace}:{stem}")
 
 
 def extract_tree_manifest(
@@ -762,6 +985,9 @@ def extract_tree_manifest(
     mixin_configs: list[str] = []
     has_neoforge_mods_toml = False
     has_legacy_mods_toml = False
+    has_fabric_mod_json = False
+    fabric_mod_ids: list[str] = []
+    fabric_mixin_configs: list[str] = []
     forbidden_forge_descriptors: list[str] = []
     invalid_json_paths: list[str] = []
     invalid_png_paths: list[str] = []
@@ -848,6 +1074,20 @@ def extract_tree_manifest(
                         for mc in mixins:
                             if mc not in mixin_configs:
                                 mixin_configs.append(mc)
+                    elif inside_res == _FABRIC_DESCRIPTOR:
+                        has_fabric_mod_json = True
+                        try:
+                            text = raw.decode("utf-8")
+                            ids, mixins = _parse_fabric_mod_json(text, props, fallback_mod_id)
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            invalid_json_paths.append(rel_posix)
+                        else:
+                            for mid in ids:
+                                if mid not in fabric_mod_ids:
+                                    fabric_mod_ids.append(mid)
+                            for mc in mixins:
+                                if mc not in fabric_mixin_configs:
+                                    fabric_mixin_configs.append(mc)
                     elif inside_res.startswith(("data/", "assets/")):
                         _record_resource_file(
                             inside_res,
@@ -871,38 +1111,94 @@ def extract_tree_manifest(
                             invalid_json_paths.append(rel_posix)
                     break
 
+    def _resolve_id(file_stem: str, lit: str | None, cref: tuple[str | None, str] | None) -> str | None:
+        if lit is not None:
+            return lit
+        if cref is not None:
+            qual, cname = cref
+            lookup_stem = qual if (qual and qual != "this") else file_stem
+            resolved = qualified_consts.get((lookup_stem, cname))
+            if resolved is None:
+                resolved = unambiguous_consts.get(cname)
+            return resolved
+        return None
+
+    qualified_receivers: dict[tuple[str, str], str] = {}
+    unambiguous_receivers: dict[str, str | None] = {}
+    per_file_receivers: dict[str, dict[str, str]] = {}
     for rel_posix, facts in main_sources:
         file_stem = PurePosixPath(rel_posix).stem
-        receivers: dict[str, str] = {}
+        local_recv: dict[str, str] = {}
         for decl in facts.deferred_decls:
-            receivers[decl.var_name] = _infer_registry_kind(
+            inferred = _infer_registry_kind(
                 decl.subhelper,
                 decl.factory,
                 decl.arg_identifiers,
                 decl.var_name,
                 type_arg=decl.type_arg,
             )
-        if not receivers:
-            continue
+            local_recv[decl.var_name] = inferred
+            qkey = (file_stem, decl.var_name)
+            qualified_receivers.setdefault(qkey, inferred)
+            if decl.var_name not in unambiguous_receivers:
+                unambiguous_receivers[decl.var_name] = inferred
+            elif unambiguous_receivers[decl.var_name] != inferred:
+                unambiguous_receivers[decl.var_name] = None
+        per_file_receivers[rel_posix] = local_recv
+
+    holder_entry_names: set[str] = set()
+    domain_entry_names: set[str] = set()
+
+    for rel_posix, facts in main_sources:
+        file_stem = PurePosixPath(rel_posix).stem
+        receivers = per_file_receivers.get(rel_posix, {})
         for call in facts.register_calls:
-            if call.var_name not in receivers:
+            recv_qual = getattr(call, "recv_qualifier", None)
+            base_kind: str | None = None
+            if recv_qual and recv_qual != "this":
+                base_kind = qualified_receivers.get((recv_qual, call.var_name))
+            if base_kind is None and call.var_name in receivers:
+                base_kind = receivers[call.var_name]
+            if base_kind is None and (not recv_qual or recv_qual == "this"):
+                base_kind = unambiguous_receivers.get(call.var_name)
+            if base_kind is None:
                 continue
             if call.method == "register" and call.arg_count <= 1:
                 # 1-arg DeferredRegister.register(IEventBus) binds the register to the mod bus, not a game entry.
                 continue
-            kind = _infer_call_kind(receivers[call.var_name], call.method)
-            entry_name: str | None = call.literal_arg
-            if entry_name is None and call.const_ref is not None:
-                qual, cname = call.const_ref
-                lookup_stem = qual if (qual and qual != "this") else file_stem
-                entry_name = qualified_consts.get((lookup_stem, cname))
-                if entry_name is None:
-                    entry_name = unambiguous_consts.get(cname)
+            kind = _infer_call_kind(base_kind, call.method)
+            entry_name = _resolve_id(file_stem, call.literal_arg, call.const_ref)
             if entry_name:
                 by_category.setdefault(kind, set()).add(entry_name)
                 all_entry_names.add(entry_name)
             else:
                 dynamic_registrations.append(f"{call.var_name}.{call.method}@{rel_posix}")
+        for dreg in getattr(facts, "direct_registrations", ()):
+            kind = _REGISTRY_TOKEN_MAP.get(dreg.registry_token.upper(), "other")
+            entry_name = _resolve_id(file_stem, dreg.literal_id, dreg.const_ref)
+            if entry_name:
+                by_category.setdefault(kind, set()).add(entry_name)
+                all_entry_names.add(entry_name)
+            else:
+                dynamic_registrations.append(f"Registry.register({dreg.registry_token})@{rel_posix}")
+        for hreg in getattr(facts, "holder_registrations", ()):
+            entry_name = _resolve_id(file_stem, hreg.literal_id, hreg.const_ref)
+            if entry_name:
+                holder_entry_names.add(entry_name)
+        for ddecl in getattr(facts, "domain_declarations", ()):
+            if ddecl.field_id:
+                domain_entry_names.add(ddecl.field_id)
+            entry_name = _resolve_id(file_stem, ddecl.literal_id, ddecl.const_ref)
+            if entry_name:
+                domain_entry_names.add(entry_name)
+
+    if not has_neoforge_mods_toml and not has_legacy_mods_toml:
+        for mid in fabric_mod_ids:
+            if mid not in declared_mod_ids:
+                declared_mod_ids.append(mid)
+        for mc in fabric_mixin_configs:
+            if mc not in mixin_configs:
+                mixin_configs.append(mc)
 
     return {
         "schema_version": 1,
@@ -911,6 +1207,7 @@ def extract_tree_manifest(
         "mixin_configs": mixin_configs,
         "has_neoforge_mods_toml": has_neoforge_mods_toml,
         "has_legacy_mods_toml": has_legacy_mods_toml,
+        "has_fabric_mod_json": has_fabric_mod_json,
         "forbidden_forge_descriptors": sorted(set(forbidden_forge_descriptors)),
         "invalid_json_paths": sorted(invalid_json_paths),
         "invalid_png_paths": sorted(invalid_png_paths),
@@ -920,6 +1217,8 @@ def extract_tree_manifest(
         "static_registrations": {
             "by_category": {k: sorted(v) for k, v in sorted(by_category.items())},
             "all_entry_names": sorted(all_entry_names),
+            "holder_registrations": sorted(holder_entry_names),
+            "domain_declarations": sorted(domain_entry_names),
             "dynamic_registrations": sorted(dict.fromkeys(dynamic_registrations)),
         },
         "datapack_entries": {k: sorted(v) for k, v in sorted(datapack_entries.items())},
@@ -933,17 +1232,23 @@ def extract_jar_manifest(
     jar_path: str | Path,
     *,
     fallback_mod_id: str | None = None,
+    target_loader: str = "neoforge",
 ) -> dict[str, Any]:
     """Extract structural mod descriptor, class count, and resource inventory from a built JAR."""
+    loader = str(target_loader or "neoforge").strip().lower()
     path = Path(jar_path)
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"packaged JAR is missing or unsafe: {jar_path}")
 
     declared_mod_ids: list[str] = []
     mixin_configs: list[str] = []
-    has_neoforge_mods_toml = False
-    has_legacy_mods_toml = False
     forbidden_forge_descriptors: list[str] = []
+    forbidden_forge_references: list[str] = []
+    forbidden_fabric_descriptors: list[str] = []
+    forbidden_fabric_references: list[str] = []
+    forbidden_neoforge_descriptors: list[str] = []
+    forbidden_neoforge_references: list[str] = []
+    invalid_toml_entries: list[str] = []
     invalid_json_entries: list[str] = []
     invalid_png_entries: list[str] = []
     unexpanded_toml_placeholders: list[str] = []
@@ -956,10 +1261,17 @@ def extract_jar_manifest(
     parsed_classes: list[dict[str, Any]] = []
     server_mixin_classes: set[str] = set()
     client_mixin_classes: set[str] = set()
+    client_entrypoint_classes: set[str] = set()
     referenced_textures: set[str] = set()
 
     try:
         with ZipFile(path) as archive:
+            if loader == "fabric":
+                primary_descriptor = _FABRIC_DESCRIPTOR
+            elif loader == "forge":
+                primary_descriptor = _LEGACY_DESCRIPTOR
+            else:
+                primary_descriptor = _NEOFORGE_DESCRIPTOR if _NEOFORGE_DESCRIPTOR in archive.namelist() else _LEGACY_DESCRIPTOR
             seen: set[str] = set()
             total_size = 0
             for info in archive.infolist():
@@ -990,35 +1302,70 @@ def extract_jar_manifest(
                         parsed_cls = _parse_class_bytecode(archive.read(info))
                         if parsed_cls is not None:
                             parsed_classes.append(parsed_cls)
+                            for cls_ref in parsed_cls["cp_classes"]:
+                                ref_str = str(cls_ref)
+                                if loader != "fabric" and ref_str.startswith("net/fabricmc/"):
+                                    forbidden_fabric_references.append(f"{parsed_cls['this_class']} -> {cls_ref}")
+                                if loader != "neoforge" and ref_str.startswith("net/neoforged/"):
+                                    forbidden_neoforge_references.append(f"{parsed_cls['this_class']} -> {cls_ref}")
+                                if loader != "forge" and ref_str.startswith("net/minecraftforge/"):
+                                    forbidden_forge_references.append(f"{parsed_cls['this_class']} -> {cls_ref}")
                             for s in parsed_cls["cp_strings"]:
                                 m = _EXPLICIT_MOD_TEXTURE_RE.match(s)
                                 if m:
                                     referenced_textures.add(f"{m.group(1)}:{m.group(2)}")
                     continue
 
-                if info.file_size > MAX_TEXT_FILE_BYTES:
-                    continue
-
-                if info.filename == "META-INF/neoforge.mods.toml":
-                    has_neoforge_mods_toml = True
-                    text = archive.read(info).decode("utf-8", errors="replace")
-                    if _FORBIDDEN_FORGE_RE.search(text):
-                        forbidden_forge_descriptors.append(info.filename)
-                    ids, mixins, unexpanded = _parse_mods_toml(text, {}, fallback_mod_id=None)
+                if info.filename in (_NEOFORGE_DESCRIPTOR, _LEGACY_DESCRIPTOR):
+                    if loader == "fabric":
+                        forbidden_neoforge_descriptors.append(info.filename) if info.filename == _NEOFORGE_DESCRIPTOR else forbidden_forge_descriptors.append(info.filename)
+                    elif loader == "forge" and info.filename == _NEOFORGE_DESCRIPTOR:
+                        forbidden_neoforge_descriptors.append(info.filename)
+                    if info.file_size > MAX_TEXT_FILE_BYTES:
+                        invalid_toml_entries.append(info.filename)
+                        continue
+                    raw = archive.read(info)
+                    try:
+                        text = raw.decode("utf-8")
+                        if loader != "forge" and _FORBIDDEN_FORGE_RE.search(text):
+                            forbidden_forge_descriptors.append(info.filename)
+                        if loader != "fabric" and _FORBIDDEN_FABRIC_RE.search(text):
+                            forbidden_fabric_descriptors.append(info.filename)
+                        if loader != "neoforge" and _FORBIDDEN_NEOFORGE_RE.search(text):
+                            forbidden_neoforge_descriptors.append(info.filename)
+                        ids, mixins, unexpanded = _parse_mods_toml(text, {}, None, packaged=True)
+                    except ValueError:  # Invalid UTF-8, TOML syntax, or descriptor table structure.
+                        invalid_toml_entries.append(info.filename)
+                        continue
                     if unexpanded:
                         unexpanded_toml_placeholders.append(info.filename)
-                    for mid in ids:
-                        if mid not in declared_mod_ids:
-                            declared_mod_ids.append(mid)
-                    for mc in mixins:
-                        if mc not in mixin_configs:
-                            mixin_configs.append(mc)
-                elif info.filename == "META-INF/mods.toml":
-                    has_legacy_mods_toml = True
-                    text = archive.read(info).decode("utf-8", errors="replace")
-                    if _FORBIDDEN_FORGE_RE.search(text):
-                        forbidden_forge_descriptors.append(info.filename)
-                elif info.filename.startswith(("data/", "assets/")):
+                    if info.filename == primary_descriptor:
+                        declared_mod_ids, mixin_configs = ids, mixins
+                    continue
+
+                if info.filename == _FABRIC_DESCRIPTOR:
+                    if loader != "fabric":
+                        forbidden_fabric_descriptors.append(info.filename)
+                    else:
+                        if info.file_size > MAX_TEXT_FILE_BYTES:
+                            invalid_json_entries.append(info.filename)
+                            continue
+                        raw = archive.read(info)
+                        try:
+                            text = raw.decode("utf-8")
+                            ids, mixins, cli_eps = _parse_fabric_mod_json_full(text, {}, None)
+                        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                            invalid_json_entries.append(info.filename)
+                        else:
+                            if _PLACEHOLDER_RE.search(text):
+                                unexpanded_toml_placeholders.append(info.filename)
+                            declared_mod_ids, mixin_configs = ids, mixins
+                            client_entrypoint_classes.update(cli_eps)
+                    continue
+
+                if info.file_size > MAX_TEXT_FILE_BYTES:
+                    continue
+                if info.filename.startswith(("data/", "assets/")):
                     _record_resource_file(
                         info.filename,
                         archive.read(info),
@@ -1051,8 +1398,12 @@ def extract_jar_manifest(
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     invalid_json_entries.append(name)
                     continue
-                if _FORBIDDEN_FORGE_RE.search(text):
+                if loader != "forge" and _FORBIDDEN_FORGE_RE.search(text):
                     forbidden_forge_descriptors.append(name)
+                if loader != "fabric" and _FORBIDDEN_FABRIC_RE.search(text):
+                    forbidden_fabric_descriptors.append(name)
+                if loader != "neoforge" and _FORBIDDEN_NEOFORGE_RE.search(text):
+                    forbidden_neoforge_descriptors.append(name)
                 if isinstance(parsed_json, Mapping):
                     pkg = str(parsed_json.get("package") or "").strip().strip(".").replace(".", "/")
                     for arr_key, bucket in (
@@ -1075,20 +1426,29 @@ def extract_jar_manifest(
         parsed_classes,
         server_mixin_classes,
         client_mixin_classes,
+        client_entrypoint_classes=client_entrypoint_classes,
     )
 
     return {
         "schema_version": 1,
         "kind": "jar_manifest",
+        "target_loader": loader,
         "jar_name": path.name,
         "class_count": class_count,
         "declared_mod_ids": declared_mod_ids,
         "mixin_configs": mixin_configs,
         "missing_mixin_configs": missing_mixin_configs,
-        "has_neoforge_mods_toml": has_neoforge_mods_toml,
-        "has_legacy_mods_toml": has_legacy_mods_toml,
+        "has_neoforge_mods_toml": _NEOFORGE_DESCRIPTOR in seen,
+        "has_legacy_mods_toml": _LEGACY_DESCRIPTOR in seen,
+        "has_fabric_mod_json": _FABRIC_DESCRIPTOR in seen,
+        "invalid_toml_entries": sorted(invalid_toml_entries),
         "unexpanded_toml_placeholders": sorted(unexpanded_toml_placeholders),
         "forbidden_forge_descriptors": sorted(set(forbidden_forge_descriptors)),
+        "forbidden_forge_references": sorted(set(forbidden_forge_references)),
+        "forbidden_fabric_descriptors": sorted(set(forbidden_fabric_descriptors)),
+        "forbidden_fabric_references": sorted(set(forbidden_fabric_references)),
+        "forbidden_neoforge_descriptors": sorted(set(forbidden_neoforge_descriptors)),
+        "forbidden_neoforge_references": sorted(set(forbidden_neoforge_references)),
         "invalid_json_entries": sorted(set(invalid_json_entries)),
         "invalid_png_entries": sorted(invalid_png_entries),
         "client_side_leaks": client_side_leaks,
@@ -1150,9 +1510,11 @@ def align_manifests(
     *,
     mod_id: str | None = None,
     target_minecraft: str | None = None,
+    target_loader: str | None = None,
     runtime_registries: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Compare structural source, target, JAR, and optional runtime registry inventories."""
+    loader = str(target_loader or jar_manifest.get("target_loader") or "neoforge").strip().lower()
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     singular = target_uses_singular_datapacks(target_minecraft)
@@ -1185,17 +1547,42 @@ def align_manifests(
     if int(jar_manifest.get("class_count") or 0) <= 0:
         add_violation("empty_jar_classes", "Packaged target JAR contains no compiled .class files.")
 
-    if singular and not jar_manifest.get("has_neoforge_mods_toml"):
+    if loader == "fabric":
+        if not jar_manifest.get("has_fabric_mod_json"):
+            add_violation(
+                "missing_fabric_mod_json",
+                "Target Fabric mod requires fabric.mod.json in the packaged JAR.",
+            )
+    elif loader == "forge":
+        if not jar_manifest.get("has_legacy_mods_toml"):
+            add_violation(
+                "missing_forge_mods_toml",
+                "Target Forge mod requires META-INF/mods.toml in the packaged JAR.",
+            )
+    elif singular and not jar_manifest.get("has_neoforge_mods_toml"):
         add_violation(
             "missing_neoforge_mods_toml",
             f"Target Minecraft {target_minecraft} requires META-INF/neoforge.mods.toml in the packaged JAR.",
         )
 
-    if jar_manifest.get("unexpanded_toml_placeholders"):
+    def applicable_descriptors(key: str) -> list[str]:
+        if loader == "fabric":
+            return [path for path in jar_manifest.get(key) or () if path == _FABRIC_DESCRIPTOR]
+        if loader == "forge":
+            return [path for path in jar_manifest.get(key) or () if path == _LEGACY_DESCRIPTOR]
+        return [path for path in jar_manifest.get(key) or () if not singular or path != _LEGACY_DESCRIPTOR]
+
+    if malformed := applicable_descriptors("invalid_toml_entries"):
+        add_violation(
+            "malformed_mods_toml",
+            "Packaged mod descriptor exceeds the text size limit or is not a valid UTF-8 TOML descriptor.",
+            items=malformed,
+        )
+    if unexpanded := applicable_descriptors("unexpanded_toml_placeholders"):
         add_violation(
             "unexpanded_mods_toml_placeholder",
-            "Packaged META-INF/neoforge.mods.toml retains unexpanded ${...} template placeholders.",
-            items=jar_manifest["unexpanded_toml_placeholders"],
+            "Packaged mod descriptor retains unexpanded ${...} template placeholders.",
+            items=unexpanded,
         )
 
     jar_mod_ids = list(jar_manifest.get("declared_mod_ids") or ())
@@ -1205,11 +1592,44 @@ def align_manifests(
             f"Requested mod_id {mod_id!r} was not found in packaged mod descriptor ({jar_mod_ids}).",
         )
 
-    if jar_manifest.get("forbidden_forge_descriptors"):
+    if loader != "forge" and jar_manifest.get("forbidden_forge_descriptors"):
         add_violation(
             "forge_descriptor_remnant_in_jar",
             "Packaged descriptors or mixin configs still reference net.minecraftforge.",
             items=jar_manifest["forbidden_forge_descriptors"],
+        )
+    if loader != "forge" and jar_manifest.get("forbidden_forge_references"):
+        add_violation(
+            "forge_bytecode_remnant_in_jar",
+            "Compiled classes in packaged JAR still reference net.minecraftforge types.",
+            items=jar_manifest["forbidden_forge_references"],
+        )
+
+    if loader != "neoforge" and jar_manifest.get("forbidden_neoforge_descriptors"):
+        add_violation(
+            "neoforge_descriptor_remnant_in_jar",
+            "Packaged descriptors or mixin configs still reference NeoForge.",
+            items=jar_manifest["forbidden_neoforge_descriptors"],
+        )
+    if loader != "neoforge" and jar_manifest.get("forbidden_neoforge_references"):
+        add_violation(
+            "neoforge_bytecode_remnant_in_jar",
+            "Compiled classes in packaged JAR still reference net.neoforged types.",
+            items=jar_manifest["forbidden_neoforge_references"],
+        )
+
+    if loader != "fabric" and jar_manifest.get("forbidden_fabric_descriptors"):
+        add_violation(
+            "fabric_descriptor_remnant_in_jar",
+            "Packaged JAR retains fabric.mod.json or net.fabricmc descriptor/mixin references.",
+            items=jar_manifest["forbidden_fabric_descriptors"],
+        )
+
+    if loader != "fabric" and jar_manifest.get("forbidden_fabric_references"):
+        add_violation(
+            "fabric_bytecode_remnant_in_jar",
+            "Compiled classes in packaged JAR still reference net.fabricmc types or annotations.",
+            items=jar_manifest["forbidden_fabric_references"],
         )
 
     if jar_manifest.get("client_side_leaks"):
@@ -1256,16 +1676,52 @@ def align_manifests(
     tgt_regs = (target_manifest or {}).get("static_registrations") or {}
     src_all_entries = set(src_regs.get("all_entry_names") or ())
     tgt_all_entries = set(tgt_regs.get("all_entry_names") or ())
+    tgt_holder_entries = set(tgt_regs.get("holder_registrations") or ())
+    tgt_domain_entries = set(tgt_regs.get("domain_declarations") or ())
+
+    tgt_migrated_stems: set[str] = set()
+    for raw_dp in (
+        jar_manifest.get("datapack_entries"),
+        target_manifest.get("datapack_entries") if isinstance(target_manifest, Mapping) else None,
+    ):
+        for entries in (raw_dp or {}).values():
+            for entry in entries or ():
+                if isinstance(entry, str) and ":" in entry:
+                    ns, stem = entry.split(":", 1)
+                    if (not tgt_namespaces or ns in tgt_namespaces) and stem:
+                        tgt_migrated_stems.add(stem)
+    for raw_assets in (
+        jar_manifest.get("asset_entries"),
+        target_manifest.get("asset_entries") if isinstance(target_manifest, Mapping) else None,
+    ):
+        for entry in ((raw_assets or {}).get("equipment_assets") or ()):
+            if isinstance(entry, str) and ":" in entry:
+                ns, stem = entry.split(":", 1)
+                if (not tgt_namespaces or ns in tgt_namespaces) and stem:
+                    tgt_migrated_stems.add(stem)
 
     if src_all_entries and target_manifest is not None:
+        src_by_cat_map = src_regs.get("by_category") if isinstance(src_regs.get("by_category"), Mapping) else {}
+        mandatory_src_entries: set[str] = set()
+        categorized_src_entries: set[str] = set()
+        for cat, names in (src_by_cat_map or {}).items():
+            name_set = {str(n) for n in (names or ()) if isinstance(n, str) and n}
+            categorized_src_entries.update(name_set)
+            if str(cat) in _MANDATORY_BUILTIN_REGISTRY_CATEGORIES:
+                mandatory_src_entries.update(name_set)
+        if not categorized_src_entries:
+            mandatory_src_entries.update(src_all_entries)
+
+        tgt_registered = tgt_all_entries | tgt_holder_entries | runtime_all_paths
+        tgt_domain_or_data = tgt_registered | tgt_domain_entries | tgt_migrated_stems
         missing_static = sorted(
             name for name in src_all_entries
-            if name not in tgt_all_entries and name not in runtime_all_paths
+            if name not in (tgt_registered if name in mandatory_src_entries else tgt_domain_or_data)
         )
         if missing_static:
             add_violation(
                 "missing_static_registration",
-                "Source literal registrations are missing from target static DeferredRegister declarations.",
+                "Source literal registrations are missing from target static registrations or migrated domain declarations.",
                 items=missing_static,
             )
 
@@ -1287,8 +1743,8 @@ def align_manifests(
         for cat, entries in (raw_map or {}).items():
             for entry in entries or ():
                 if ":" in entry:
-                    ns, _ = entry.split(":", 1)
-                    if ns in src_namespaces:
+                    ns, stem = entry.split(":", 1)
+                    if ns in src_namespaces and _is_valid_runtime_resource_stem(ns, stem):
                         out.setdefault(cat, set()).add(entry)
         return out
 

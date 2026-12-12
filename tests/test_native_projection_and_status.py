@@ -6,6 +6,7 @@ from hashlib import sha256
 
 from pathlib import Path
 
+import json
 import tempfile
 
 import unittest
@@ -21,6 +22,15 @@ from modport.sdk_compat import SDKCompatibilityError, sdk_state_db_path
 from tests.support.stage_fakes import registry
 
 class ReadOnlyStatusTests(unittest.TestCase):
+    def test_old_and_current_blob_envelopes(self):
+        from dispatcher_sdk.workspace.blobs import BlobStore
+        from modport.native_projection import _unpack_blob_or_json
+        with tempfile.TemporaryDirectory() as tmp:
+            blobs = BlobStore(Path(tmp))
+            ref = blobs.put_json({"answer": 5}, name="payload").to_dict()
+            for key in ("_modport_blob", "_sdk_blob"):
+                self.assertEqual({"answer": 5}, _unpack_blob_or_json(blobs, json.dumps({key: ref})))
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -150,8 +160,8 @@ from modport.sdk_workflows import open_modport_workflow_engine
 class RunIndexTests(unittest.TestCase):
     def test_canonical_task_and_execution_ids_isolate_units_without_slashes(self):
         self.assertEqual(canonical_task_id('coder', 'HB26-10'), 'coder.HB26-10')
-        self.assertEqual(canonical_task_id('goal_prepare', 'A'), 'goal_prepare.A')
-        self.assertEqual(canonical_task_id('development_integrate'), 'development_integrate')
+        self.assertEqual(canonical_task_id('architect', 'env_adapt'), 'architect.env_adapt')
+        self.assertEqual(canonical_task_id('target_integrate_build'), 'target_integrate_build')
         self.assertEqual(canonical_task_id('code_review'), 'code_review')
         self.assertEqual(make_execution_id('run-1', 'coder.HB26-10', 2), 'run-1:coder.HB26-10:2')
 

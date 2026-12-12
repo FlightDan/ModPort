@@ -591,6 +591,8 @@ class GitHubContributor:
                 meta = self.store._meta(identifier)
                 if meta.get('account') and meta['account'].lower() != login.lower():
                     raise GitHubContributionError('This draft is already bound to another GitHub account')
+                if meta.get('status') == 'submitted' and meta.get('pr_number') and meta.get('pr_url'):
+                    return draft
                 # Mark submitting atomically inside store.lock BEFORE any remote HTTP I/O so
                 # concurrent store.update() calls cannot mutate the draft once submission begins.
                 meta.update(status='submitting', account=login, repository=repo, branch=branch)

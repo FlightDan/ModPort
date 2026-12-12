@@ -60,4 +60,8 @@ def wrap_headless_display(argv: Sequence[str], *, environment: Mapping[str, str]
     if not _GAME_COMMAND.search(cmd[2]) or shutil.which("xvfb-run") is None:
         return cmd
     quoted = "'" + cmd[2].replace("'", "'\"'\"'") + "'"
-    return [cmd[0], cmd[1], f'exec xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp" /bin/sh -c {quoted}']
+    return [
+        cmd[0],
+        cmd[1],
+        f'CI="${{CI:-true}}" SDL_VIDEO_FORCE_EGL="${{SDL_VIDEO_FORCE_EGL:-1}}" exec xvfb-run -a -s "-screen 0 1280x720x24 -nolisten tcp" /bin/sh -c {quoted}',
+    ]

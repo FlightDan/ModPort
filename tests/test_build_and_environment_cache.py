@@ -265,7 +265,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from dispatcher_sdk.workflows import GitMergeConflictError
-from modport.development import step_development_integrate
+from modport.development import integrate_coder_units
 from tests.support.builders import make_run_root, make_step_context
 
 class DependencyAssemblyTests(unittest.TestCase):
@@ -283,18 +283,18 @@ class DependencyAssemblyTests(unittest.TestCase):
             ]
             ctx = make_step_context(
                 root,
-                ticket_id='development_integrate',
-                role='development_integrate',
+                ticket_id='target_integrate_build',
+                role='target_integrate_build',
                 base_sha=base_sha,
                 input_artifacts={
-                    'implementation_manifest': (json.dumps({'tasks': tasks}), '.modport/in/implementation-manifest.json'),
+                    'normalized_dev_plan': (json.dumps({'tasks': tasks}), '.modport/in/development-plan.json'),
                 },
             )
             c1 = ctx.git.commit_synthetic(base_sha=base_sha, files={'src/A.java': 'class A { int a = 1; }\n'}, ticket_id='u1', rev=1)
             c2 = ctx.git.commit_synthetic(base_sha=c1.head_sha, files={'src/B.java': 'class B { int b = 2; }\n'}, ticket_id='u2', rev=1)
             s1 = SimpleNamespace(data={'unit': 'u1', 'touched_files': ['src/A.java']}, git_commit=c1)
             s2 = SimpleNamespace(data={'unit': 'u2', 'touched_files': ['src/B.java']}, git_commit=c2)
-            out = step_development_integrate.fn(ctx, impl={'tasks': tasks}, coders=[s2, s1], units=['u1', 'u2'], base=base_sha)
+            out = integrate_coder_units(ctx, impl={'tasks': tasks}, coders=[s2, s1], units=['u1', 'u2'], base=base_sha)
             self.assertEqual(['u1', 'u2'], out['integrated_units'])
             self.assertIn('int a = 1;', (ctx.workspace / 'src/A.java').read_text(encoding='utf-8'))
             self.assertIn('int b = 2;', (ctx.workspace / 'src/B.java').read_text(encoding='utf-8'))
@@ -886,7 +886,7 @@ class NestedGradleCacheTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
         self.command = SimpleNamespace(
-            run_id='run', task_id='target', stage_id='test_execute', command_id='nested-cache:1',
+            run_id='run', task_id='target', stage_id='target_verify', command_id='nested-cache:1',
             run_dir=str(self.root), payload={}, options={'workflow_version': WORKFLOW_VERSION},
         )
 
@@ -1298,7 +1298,7 @@ cache.write_text('downloaded once'); world.write_text('existing world')
 INNER
 ''')
         command = SimpleNamespace(
-            run_id=name, task_id='test', stage_id='test_execute', command_id=name + ':test', run_dir=str(root),
+            run_id=name, task_id='test', stage_id='target_verify', command_id=name + ':test', run_dir=str(root),
             payload={'request': {'source_repository': 'https://example.invalid/mod.git'}},
             options={'workflow_version': newest_workflow_version(), 'deadline_epoch': time.time()+120},
         )
@@ -1976,7 +1976,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from modport.deterministic_stages import step_mod_scan
+from modport.deterministic_stages import run_mod_scan
 
 class SkillRuntimeCacheIntegrationTests(unittest.TestCase):
     def test_step_mod_scan_runs_trusted_scanner_on_ephemeral_workspace_and_reports_findings_and_incomplete_scans(self):
@@ -2003,12 +2003,12 @@ class SkillRuntimeCacheIntegrationTests(unittest.TestCase):
             }
             ctx = make_step_context(
                 run_root,
-                ticket_id="mod_scan",
-                role="mod_scan",
+                ticket_id="codemod_prepare",
+                role="codemod_prepare",
                 base_sha=sha,
                 input_artifacts={"resolved_skills": (json.dumps(resolved_doc), ".modport/in/resolved-skills.json")},
             )
-            out = step_mod_scan.fn(ctx, source={"source_commit": sha}, skills={})
+            out = run_mod_scan(ctx, source={"source_commit": sha}, resolved_doc=resolved_doc)
             self.assertTrue(out["scan_complete"])
             self.assertEqual(sha, out["candidate_commit"])
             self.assertGreaterEqual(out["finding_count"], 1)
@@ -2017,7 +2017,7 @@ class SkillRuntimeCacheIntegrationTests(unittest.TestCase):
 
             # Binary/NUL file causes incomplete scan
             (ctx.workspace / "Example.java").write_bytes(b"OldApi\x00")
-            out2 = step_mod_scan.fn(ctx, source={"source_commit": sha}, skills={})
+            out2 = run_mod_scan(ctx, source={"source_commit": sha}, resolved_doc=resolved_doc)
             self.assertFalse(out2["scan_complete"])
 
 

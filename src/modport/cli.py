@@ -13,6 +13,7 @@ from uuid import uuid4
 import click
 
 from . import cli_i18n
+from .execution_budget import apply_unlimited_budget, unlimited_budget_from_env
 from .model_policy import (
     DEFAULT_MODEL_CONFIG_PATH,
     load_model_config,
@@ -157,6 +158,22 @@ def _lang_option(language: str) -> Any:
     )
 
 
+def _unlimited_budget_cb(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    if value:
+        _record_ns(ctx, unlimited_budget=True)
+
+
+def _unlimited_budget_option(language: str) -> Any:
+    return click.option(
+        "--unlimited-budget",
+        is_flag=True,
+        default=False,
+        expose_value=False,
+        callback=_unlimited_budget_cb,
+        help=cli_i18n.translate("help.unlimited_budget", language),
+    )
+
+
 def _record_ns(ctx: click.Context, **fields: Any) -> None:
     store: dict[str, Any] = ctx.ensure_object(dict)
     for k, v in fields.items():
@@ -188,6 +205,7 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
         context_settings=ctx_settings,
     )
     @_lang_option(language)
+    @_unlimited_budget_option(language)
     def root() -> None:
         pass
 
@@ -319,9 +337,11 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
             click.option("--reset-test-world", is_flag=True, help="explicitly request world reset; default preserves reusable worlds"),
             click.option("--admin-wait-seconds", type=OPTIONAL_LIMIT, default=None),
             click.option("--max-seconds", type=OPTIONAL_LIMIT, default=43200),
+            click.option("--max-tokens", type=OPTIONAL_LIMIT, default=None),
             click.option("--max-agent-assignments", type=OPTIONAL_LIMIT, default=None),
             click.option("--max-rework-rounds", type=int, default=10),
             click.option("--execution-max-attempts", type=int, default=3),
+            _unlimited_budget_option(language),
         ]
         if cmd_name == "run":
             opts = [
@@ -362,8 +382,10 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
     @click.option("--target-loader", default="neoforge")
     @click.option("--output-root", type=CONFIGURED_PATH, default=output_default)
     @click.option("--max-seconds", type=OPTIONAL_LIMIT, default=43200)
+    @click.option("--max-tokens", type=OPTIONAL_LIMIT, default=None)
     @click.option("--max-agent-assignments", type=OPTIONAL_LIMIT, default=4)
     @click.option("--execution-max-attempts", type=int, default=3)
+    @_unlimited_budget_option(language)
     @click.pass_context
     def skill_generate_cmd(ctx: click.Context, **kw: Any) -> None:
         _record_ns(ctx, command="skill-generate", **kw)
@@ -431,6 +453,7 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
     @_lang_option(language)
     @click.option("--run-dir", required=True)
     @click.option("--run-id", required=True)
+    @click.option("--operation-id", default=None, help="Reuse this ID when retrying the same control operation")
     @click.option("--reason", required=True)
     @click.option("--stage", type=click.Choice(STAGE_IDS), default=None)
     @click.option("--additional-seconds", type=OPTIONAL_LIMIT, default=None)
@@ -499,11 +522,13 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
     @click.option("--run-dir", required=True)
     @click.option("--run-id", default=None)
     @click.option("--max-seconds", default=None)
+    @click.option("--max-tokens", default=None)
     @click.option("--max-agent-assignments", default=None)
     @click.option("--max-rework-rounds", type=int, default=None)
     @click.option("--execution-max-attempts", type=int, default=None)
     @click.option("--budget-reason", default=None)
     @click.option("--dependency-cache", default=None, help=cli_i18n.translate("help.retry_dependency_cache", language))
+    @_unlimited_budget_option(language)
     @click.pass_context
     def retry_cmd(ctx: click.Context, **kw: Any) -> None:
         out: dict[str, Any] = {
@@ -515,7 +540,7 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
             "budget_reason": kw["budget_reason"],
             "dependency_cache": kw["dependency_cache"],
         }
-        for lim_key in ("max_seconds", "max_agent_assignments"):
+        for lim_key in ("max_seconds", "max_tokens", "max_agent_assignments"):
             if ctx.get_parameter_source(lim_key) == click.core.ParameterSource.COMMANDLINE:
                 out[lim_key] = OPTIONAL_LIMIT.convert(kw[lim_key], None, ctx)
         for int_key in ("max_rework_rounds", "execution_max_attempts"):
@@ -532,6 +557,7 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
     @click.option("--run-dir", required=True)
     @click.option("--run-id", required=True)
     @click.option("--next-run-id", default=None)
+    @click.option("--operation-id", default=None, help="Reuse this ID when retrying the same control operation")
     @click.option("--reason", required=True)
     @click.option("--start-stage", type=click.Choice(continue_stage_choices), default=None, help=cli_i18n.translate("help.continue_start_stage", language))
     @click.option("--additional-seconds", default=None, help=cli_i18n.translate("help.continue_seconds", language))
@@ -593,6 +619,15 @@ def parser(language: str | None = None, manual_language: str | None = None) -> _
 
 
 def _request(args: Any) -> MigrationRequest:
+    budget = Budget(
+        max_seconds=args.max_seconds,
+        max_agent_assignments=args.max_agent_assignments,
+        max_rework_rounds=args.max_rework_rounds,
+        execution_max_attempts=args.execution_max_attempts,
+        max_tokens=getattr(args, "max_tokens", None),
+    )
+    if getattr(args, "unlimited_budget", False) or unlimited_budget_from_env():
+        budget = apply_unlimited_budget(budget)
     return MigrationRequest(
         mod_id=args.mod_id,
         source_repository=args.source_repository,
@@ -616,12 +651,7 @@ def _request(args: Any) -> MigrationRequest:
                 "max_parallel_coders", "admin_wait_seconds", "validation_scope", "requirements",
             )
         },
-        budget=Budget(
-            max_seconds=args.max_seconds,
-            max_agent_assignments=args.max_agent_assignments,
-            max_rework_rounds=args.max_rework_rounds,
-            execution_max_attempts=args.execution_max_attempts,
-        ),
+        budget=budget,
         workflow_mode=("artifact_verification" if getattr(args, "verify_artifact", False) else "migration"),
     )
 
@@ -683,6 +713,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser(language, manual_language).parse_args(command_line)
     if manual_language:
         cli_i18n.save_preference(manual_language)
+    if args.command in {"reopen", "continue"} and not args.operation_id:
+        args.operation_id = uuid4().hex
+        click.echo(f"--operation-id {args.operation_id}", err=True)
     operations = MigrationOperations()
     try:
         if args.command == "wiki":
@@ -748,18 +781,40 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "watchdog-reevaluate":
             from .evidence import atomic_json
 
-            for fpath, label in ((args.binding_file, "watchdog binding file"), (args.runtime_recovery_file, "runtime recovery file")):
+            parsed_inputs: dict[str, dict[str, Any]] = {}
+            for key_name, fpath, label in (
+                ("binding", args.binding_file, "watchdog binding file"),
+                ("runtime_recovery", args.runtime_recovery_file, "runtime recovery file"),
+            ):
                 if fpath:
-                    with Path(fpath).open("rb") as stream:
-                        if len(stream.read(64 * 1024 + 1)) > 64 * 1024:
+                    p_obj = Path(fpath)
+                    if p_obj.is_symlink() or not p_obj.is_file():
+                        raise ValueError(f"{label} must be an existing regular file")
+                    with p_obj.open("rb") as stream:
+                        raw_bytes = stream.read(64 * 1024 + 1)
+                        if len(raw_bytes) > 64 * 1024:
                             raise ValueError(f"{label} exceeds 64 KiB")
-            reopened = operations.reopen(args.run_dir, args.run_id, reason=args.reason)
+                    try:
+                        parsed_doc = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise ValueError(f"{label} must contain valid UTF-8 JSON") from exc
+                    if not isinstance(parsed_doc, dict):
+                        raise ValueError(f"{label} must decode to a JSON object")
+                    parsed_inputs[key_name] = parsed_doc
+            reopened = operations.reopen(
+                args.run_dir,
+                args.run_id,
+                reason=args.reason,
+                isolate_test_runtime=bool(args.isolate_test_runtime),
+            )
             report = {
                 "status": "reopened",
                 "run_id": reopened.run_id,
                 "incident_id": args.incident_id,
                 "reason": args.reason,
+                "isolate_test_runtime": bool(args.isolate_test_runtime),
                 "evidence_refs": [{"path": path} for path in args.evidence_ref],
+                **({k: v for k, v in parsed_inputs.items()}),
             }
             req_out = Path(args.run_dir).resolve() / "artifacts" / "watchdog" / "reevaluate-receipt.json"
             atomic_json(req_out, report)
@@ -775,6 +830,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(manifest, ensure_ascii=False, indent=2))
             return 0
         if args.command == "skill-generate":
+            skill_budget = Budget(
+                max_seconds=args.max_seconds,
+                max_agent_assignments=args.max_agent_assignments,
+                max_rework_rounds=0,
+                execution_max_attempts=args.execution_max_attempts,
+                max_tokens=getattr(args, "max_tokens", None),
+            )
+            if getattr(args, "unlimited_budget", False) or unlimited_budget_from_env():
+                skill_budget = apply_unlimited_budget(skill_budget)
             request = MigrationRequest(
                 mod_id=f"{args.kind}-skill",
                 source_repository="skill://standalone",
@@ -794,12 +858,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_root=args.output_root,
                 wiki_enabled=not args.no_wiki,
                 wiki_revision=args.wiki_revision,
-                budget=Budget(
-                    max_seconds=args.max_seconds,
-                    max_agent_assignments=args.max_agent_assignments,
-                    max_rework_rounds=0,
-                    execution_max_attempts=args.execution_max_attempts,
-                ),
+                budget=skill_budget,
             )
             if args.kind == "platform" and not (args.source_minecraft and args.target_minecraft):
                 raise ValueError(cli_i18n.translate("error.platform_requires_versions", language))
@@ -823,9 +882,14 @@ def main(argv: list[str] | None = None) -> int:
             from .retry_policy import BUDGET_FIELDS
 
             overrides = {name: getattr(args, name) for name in BUDGET_FIELDS if hasattr(args, name)}
+            budget_reason = args.budget_reason
+            if getattr(args, "unlimited_budget", False) or unlimited_budget_from_env():
+                overrides.update({"max_seconds": None, "max_tokens": None, "max_agent_assignments": None})
+                if not budget_reason:
+                    budget_reason = "unlimited budget enabled"
             run = operations.retry(
                 parent, run_dir=args.run_dir, run_id=args.run_id,
-                budget_overrides=overrides, budget_reason=args.budget_reason, dependency_cache=args.dependency_cache,
+                budget_overrides=overrides, budget_reason=budget_reason, dependency_cache=args.dependency_cache,
             )
         elif args.command == "continue":
             from .continuation import continue_from_planner
@@ -834,7 +898,7 @@ def main(argv: list[str] | None = None) -> int:
             run = operations.execute(continue_from_planner(
                 operations, args.run_dir, args.run_id,
                 next_run_id=args.next_run_id or args.run_id,
-                reason=args.reason,
+                reason=args.reason, operation_id=args.operation_id,
                 **({"start_stage": args.start_stage} if args.start_stage else {}),
                 **({"additional_seconds": args.additional_seconds} if hasattr(args, "additional_seconds") else {}),
                 additional_agent_assignments=args.additional_agent_assignments,
@@ -853,7 +917,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "reopen":
             run = operations.reopen(
-                args.run_dir, args.run_id, stage=args.stage, reason=args.reason,
+                args.run_dir, args.run_id, stage=args.stage, reason=args.reason, operation_id=args.operation_id,
                 additional_seconds=args.additional_seconds, max_agent_assignments=args.max_agent_assignments,
             )
             run = operations.execute(run)

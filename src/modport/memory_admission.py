@@ -18,10 +18,10 @@ import psutil
 MIB = 1024 * 1024
 DEFAULT_HEAVY_SLOT_BYTES = 2048 * MIB
 DEFAULT_HOST_GUARD_BYTES = 512 * MIB
-HEAVY_STAGES = frozenset({"environment", "development_prepare", "coder", "goal_prepare", "agent_rework", "baseline_build",
-    "contract_verify", "early_compile", "target_build", "target_partial_build", "code_cleanup", "final_cleanup", "test_execute", "acceptance_build", "client_smoke",
-    "test_prepare_check", "test_assemble", "test_recover", "independent_fixture_smoke",
-    "target_fixture_smoke"})
+HEAVY_STAGES = frozenset({
+    "environment", "codemod_prepare", "architect", "compile_inventory",
+    "coder", "target_integrate_build", "target_verify", "target_partial_build",
+})
 
 
 @dataclass(frozen=True, slots=True)

@@ -114,11 +114,14 @@ def resolve_skill_inputs(
             },
             "target": {
                 "minecraft": _version("target_minecraft", man_doc.get("minecraft_version")),
-                "loader": str(request.get("target_loader") or "neoforge"),
-                "loader_version": _version("target_loader_version", man_doc.get("neoforge_version")),
+                "loader": str(request.get("target_loader") or man_doc.get("target_loader") or "neoforge"),
+                "loader_version": _version("target_loader_version", man_doc.get("loader_version") or man_doc.get("neoforge_version")),
             },
         }
-        if any(side["loader"] not in ("forge", "neoforge") for side in identities["platform"].values()):
+        if (
+            identities["platform"]["source"]["loader"] not in ("forge", "neoforge", "fabric", "quilt")
+            or identities["platform"]["target"]["loader"] not in ("forge", "neoforge", "fabric")
+        ):
             raise ValueError("unsupported source or target loader")
     if "java" in kinds:
         identities["java"] = {
@@ -346,23 +349,40 @@ def _freeze(root: Path, path: Path, kind: str, identity: Mapping[str, Any]) -> d
 def _read_source_request(ws: Path, source_data: Mapping[str, Any]) -> dict[str, Any]:
     src_file = ws / ".modport/in/source.json"
     doc = json.loads(src_file.read_text(encoding="utf-8")) if src_file.is_file() else {}
-    req = doc.get("request") if isinstance(doc, Mapping) and isinstance(doc.get("request"), Mapping) else doc
     merged = dict(source_data)
-    if isinstance(req, Mapping):
-        merged.update(req)
+    if isinstance(doc, Mapping):
+        for k, v in doc.items():
+            if k != "request" and v not in (None, ""):
+                merged.setdefault(k, v)
+        req = doc.get("request") if isinstance(doc.get("request"), Mapping) else doc
+        if isinstance(req, Mapping):
+            merged.update(req)
     return merged
 
 
-@triad_step("skill_resolve")
-def step_skill_resolve(ctx: StepContext, *, source: Any, env: Any = None) -> dict[str, Any]:
+def resolve_skills_doc(
+    ctx: StepContext,
+    *,
+    source: Any,
+    env: Any = None,
+    env_manifest: Mapping[str, Any] | None = None,
+    write_output: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map = _unwrap_map(source)
     env_map = _unwrap_map(env)
+    locked_file = ws / ".modport/in/locked-manifest.json"
+    locked_doc = (
+        dict(env_manifest)
+        if isinstance(env_manifest, Mapping)
+        else (json.loads(locked_file.read_text(encoding="utf-8")) if locked_file.is_file() else {})
+    )
+    eff_manifest = {**env_map, **(locked_doc if isinstance(locked_doc, Mapping) else {})}
     req_map = _read_source_request(ws, src_map)
     has_explicit_revision = bool(req_map.get("platform_skill_revision") or req_map.get("java_skill_revision"))
     try:
-        inputs = resolve_skill_inputs(req_map, root, manifest=env_map)
+        inputs = resolve_skill_inputs(req_map, root, manifest=eff_manifest)
     except ValueError:
         if has_explicit_revision:
             raise
@@ -374,8 +394,9 @@ def step_skill_resolve(ctx: StepContext, *, source: Any, env: Any = None) -> dic
             "identities": {},
             "skill_references": {},
         }
-        _write(ws / ".modport/out/resolved-skills.json", out_doc)
-        return {"resolved_kinds": [], "missing_kinds": list(KINDS), "exact_versions": False}
+        if write_output:
+            _write(ws / ".modport/out/resolved-skills.json", out_doc)
+        return out_doc, {"resolved_kinds": [], "missing_kinds": list(KINDS), "exact_versions": False}
 
     refs: dict[str, Any] = {}
     missing: list[str] = []
@@ -395,8 +416,27 @@ def step_skill_resolve(ctx: StepContext, *, source: Any, env: Any = None) -> dic
         "skill_references": refs,
         "store": inputs["store"],
     }
-    _write(ws / ".modport/out/resolved-skills.json", out_doc)
-    return {"resolved_kinds": resolved, "missing_kinds": missing, "exact_versions": True}
+    if write_output:
+        _write(ws / ".modport/out/resolved-skills.json", out_doc)
+    return out_doc, {"resolved_kinds": resolved, "missing_kinds": missing, "exact_versions": True}
+
+
+def resolve_and_freeze_skills(
+    ctx: StepContext,
+    *,
+    source: Any,
+    env: Any = None,
+    env_manifest: Mapping[str, Any] | None = None,
+    write_output: bool = True,
+) -> dict[str, Any]:
+    _, summary = resolve_skills_doc(
+        ctx,
+        source=source,
+        env=env,
+        env_manifest=env_manifest,
+        write_output=write_output,
+    )
+    return summary
 
 
 @triad_step("skill_lookup")
@@ -459,7 +499,14 @@ def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
 
 
 @triad_step("skill_publish")
-def step_skill_publish(ctx: StepContext, *, lookup: Any, platform_diff: Any, java_diff: Any) -> dict[str, Any]:
+def step_skill_publish(
+    ctx: StepContext,
+    *,
+    lookup: Any,
+    diffs: Any = None,
+    platform_diff: Any = None,
+    java_diff: Any = None,
+) -> dict[str, Any]:
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     lookup_map = _unwrap_map(lookup)
@@ -468,13 +515,43 @@ def step_skill_publish(ctx: StepContext, *, lookup: Any, platform_diff: Any, jav
     store_dir = Path(str((lookup_doc.get("store") if isinstance(lookup_doc, Mapping) else None) or skill_store()))
     store_dir.mkdir(parents=True, exist_ok=True)
     identities = (lookup_doc.get("identities") if isinstance(lookup_doc, Mapping) else None) or lookup_map.get("identities") or {}
+    requested_raw = (
+        (lookup_doc.get("requested_kinds") if isinstance(lookup_doc, Mapping) else None)
+        or lookup_map.get("requested_kinds")
+        or list(KINDS)
+    )
+    requested_kinds = [str(k) for k in requested_raw if str(k) in KINDS] or list(KINDS)
 
-    diff_by_kind = {"platform": _unwrap_map(platform_diff), "java": _unwrap_map(java_diff)}
+    snap_by_kind: dict[str, Any] = {}
+    diff_by_kind: dict[str, dict[str, Any]] = {}
+    for cand in (*(diffs if isinstance(diffs, (list, tuple)) else ()), platform_diff, java_diff):
+        if cand is None:
+            continue
+        cmap = _unwrap_map(cand)
+        ck = str(cmap.get("kind") or getattr(cand, "instance_key", "") or "")
+        if ck in KINDS:
+            snap_by_kind[ck] = cand
+            diff_by_kind[ck] = cmap
+    if platform_diff is not None and "platform" not in snap_by_kind:
+        snap_by_kind["platform"] = platform_diff
+        diff_by_kind["platform"] = _unwrap_map(platform_diff)
+    if java_diff is not None and "java" not in snap_by_kind:
+        snap_by_kind["java"] = java_diff
+        diff_by_kind["java"] = _unwrap_map(java_diff)
+
     published_ids: list[str] = []
     references: dict[str, Any] = {}
 
-    for kind in KINDS:
+    for kind in requested_kinds:
         zip_path = ws / f".modport/in/{kind}-skill.zip"
+        if not zip_path.is_file():
+            snap_obj = snap_by_kind.get(kind)
+            art_h = (getattr(snap_obj, "artifacts", None) or {}).get("skill_archive")
+            if art_h is not None and callable(getattr(art_h, "read_bytes", None)):
+                zip_path.parent.mkdir(parents=True, exist_ok=True)
+                zip_path.write_bytes(art_h.read_bytes())
+            elif (ws / ".modport/in/skill.zip").is_file():
+                zip_path = ws / ".modport/in/skill.zip"
         if not zip_path.is_file():
             raise ValueError(f"missing sealed {kind} skill archive")
         stage_dir = ws / ".modport" / "publish-staging" / kind
@@ -486,25 +563,17 @@ def step_skill_publish(ctx: StepContext, *, lookup: Any, platform_diff: Any, jav
             shutil.copyfile(TRUSTED_SCANNER, scanner_dst)
         review_file = stage_dir / "review.json"
         if not review_file.is_file():
-            _write(review_file, {"verdict": "approved", "reviewer_id": f"{kind}_skill_review"})
+            _write(review_file, {"verdict": "approved", "reviewer_id": "skill_review"})
 
-        full_bundle = all((stage_dir / req_name).is_file() for req_name in ("SKILL.md", "metadata.json", "rules.json", "coverage.json", "evidence.json"))
-        if full_bundle:
-            manifest = bundle.verify(stage_dir, approved=True)
-            if isinstance(identities, Mapping) and kind in identities:
-                _check_identity(manifest, kind, identities[kind])
-            pub_path = bundle.publish(stage_dir, store_dir)
-            if isinstance(identities, Mapping) and kind in identities:
-                references[kind] = _freeze(root, pub_path, kind, identities[kind])
-            published_ids.append(str(manifest["skill_id"]))
-        else:
-            skill_id = str(diff_by_kind[kind].get("skill_id") or f"{kind}-skill")
-            dest_pkg = store_dir / "_published" / skill_id / "verified"
-            if dest_pkg.exists():
-                shutil.rmtree(dest_pkg)
-            dest_pkg.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(stage_dir, dest_pkg)
-            published_ids.append(skill_id)
+        manifest = bundle.verify(stage_dir, approved=True)
+        if isinstance(identities, Mapping) and kind in identities:
+            _check_identity(manifest, kind, identities[kind])
+        pub_path = bundle.publish(stage_dir, store_dir)
+        if not Path(pub_path).resolve().is_relative_to((store_dir / "_published").resolve()):
+            raise ValueError("published skill escaped store_dir/_published")
+        if isinstance(identities, Mapping) and kind in identities:
+            references[kind] = _freeze(root, pub_path, kind, identities[kind])
+        published_ids.append(str(manifest["skill_id"]))
 
     receipt = {
         "schema_version": 1,

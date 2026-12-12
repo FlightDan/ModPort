@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Sequence
 from email.parser import BytesParser
+import importlib.util
 import json
 from pathlib import Path, PurePosixPath
 import platform as host_platform
@@ -58,55 +60,78 @@ def workflow_version(root: Path):
     raise ValueError('Current source must declare an integer NEWEST_WORKFLOW_VERSION')
 
 
-def _copy_installed_runtime_closure(requirements: list[str], runtime: Path) -> None:
+def _copy_installed_runtime_closure(requirements: Sequence[str], runtime: Path) -> None:
     """Copy already-installed transitive runtime distributions into `runtime` on offline native hosts."""
     import importlib.metadata as md
+    from packaging.markers import default_environment
+    from packaging.requirements import Requirement
 
-    def _req_name(req_str: str) -> str | None:
-        head = req_str.split(";", 1)[0].strip()
-        m = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)", head)
-        return m.group(1) if m else None
+    def _norm(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
 
-    def _marker_excluded(req_str: str) -> bool:
-        if ";" not in req_str:
-            return False
-        marker = req_str.split(";", 1)[1]
-        return bool(
-            re.search(r"extra\s*==", marker)
-            or (sys.platform == "linux" and re.search(r"(?:sys_platform|os_name)\s*==\s*['\"](?:win32|nt|darwin)['\"]", marker))
-            or (sys.platform == "win32" and re.search(r"(?:sys_platform|os_name)\s*==\s*['\"](?:linux|posix|darwin)['\"]", marker))
-        )
+    base_env = default_environment()
 
-    queue = [name for r in requirements if not _marker_excluded(r) and (name := _req_name(r))]
-    seen: set[str] = set()
+    def _should_include(req: Requirement, active_extras: set[str]) -> bool:
+        if req.marker is None:
+            return True
+        if req.marker.evaluate({**base_env, "extra": ""}):
+            return True
+        return any(req.marker.evaluate({**base_env, "extra": ext}) for ext in active_extras if ext)
+
+    copied_packages: set[str] = set()
+    evaluated_extras: dict[str, set[str]] = {}
+    queue: list[tuple[str, set[str]]] = []
+    for req_str in requirements:
+        req = Requirement(req_str)
+        if _should_include(req, set()):
+            queue.append((req.name, {_norm(e) for e in req.extras}))
+
     while queue:
-        pkg = queue.pop(0)
-        norm = re.sub(r"[-_.]+", "-", pkg).lower()
-        if norm in seen:
+        pkg_name, req_extras = queue.pop(0)
+        norm = _norm(pkg_name)
+        tokens_needed = {"", *req_extras}
+        already = evaluated_extras.setdefault(norm, set())
+        new_tokens = tokens_needed - already
+        if not new_tokens and norm in copied_packages:
             continue
-        seen.add(norm)
-        dist = md.distribution(pkg)
-        base = Path(dist.locate_file("")).resolve()
-        for rel in dist.files or ():
-            rel_str = str(rel)
-            if rel_str.startswith("..") or rel.parts and rel.parts[0] in {"..", "bin", "Scripts"}:
-                continue
-            src = (base / rel_str).resolve()
-            if not src.exists() or not src.is_relative_to(base):
-                continue
-            dst = runtime / rel_str
-            if src.is_dir():
-                dst.mkdir(parents=True, exist_ok=True)
-            else:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-        for sub_req in dist.requires or ():
-            if not _marker_excluded(sub_req) and (sub_name := _req_name(sub_req)):
-                queue.append(sub_name)
+        already.update(new_tokens)
+        dist = md.distribution(pkg_name)
+        if norm not in copied_packages:
+            copied_packages.add(norm)
+            base = Path(dist.locate_file("")).resolve()
+            for rel in dist.files or ():
+                rel_str = str(rel)
+                if (rel_str.startswith("..")
+                        or (rel.parts and rel.parts[0] in {"..", "bin", "Scripts"})
+                        or "__pycache__" in rel.parts
+                        or rel_str.endswith((".pyc", ".pyo"))):
+                    continue
+                src = (base / rel_str).resolve()
+                if not src.exists() or not src.is_relative_to(base):
+                    continue
+                dst = runtime / rel_str
+                if src.is_dir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+        active = {e for e in already if e}
+        for sub_str in dist.requires or ():
+            sub_req = Requirement(sub_str)
+            if _should_include(sub_req, active):
+                queue.append((sub_req.name, {_norm(e) for e in sub_req.extras}))
+
+
+def _uv_command() -> list[str]:
+    if importlib.util.find_spec("uv") is not None:
+        return [sys.executable, "-m", "uv"]
+    if uv_bin := shutil.which("uv"):
+        return [uv_bin]
+    return [sys.executable, "-m", "uv"]
 
 
 def _install_runtime_requirements(
-    requirements: list[str],
+    requirements: Sequence[str],
     runtime: Path,
     *,
     platform: str | None = None,
@@ -125,22 +150,27 @@ def _install_runtime_requirements(
         install = [sys.executable, "-m", "pip", "install", "--ignore-installed"]
     else:
         target = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}[platform]
-        install = [sys.executable, "-m", "uv", "pip", "install", "--python-platform", target,
+        install = [*_uv_command(), "pip", "install", "--python-platform", target,
                    "--python-version", python_version]
     if wheelhouse is not None:
         install.extend(["--no-index", "--find-links", str(wheelhouse)])
-        subprocess.run([*install, "--target", str(runtime), "--only-binary", ":all:", *requirements], check=True)
-        return
     try:
         subprocess.run([*install, "--target", str(runtime), "--only-binary", ":all:", *requirements], check=True)
-    except subprocess.CalledProcessError:
-        if not is_native_local:
-            raise
-        _copy_installed_runtime_closure(requirements, runtime)
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        if wheelhouse is None and is_native_local:
+            _copy_installed_runtime_closure(requirements, runtime)
+            return
+        if not is_native_local and importlib.util.find_spec("uv") is None and shutil.which("uv") is None:
+            raise RuntimeError(
+                "Cross-platform or cross-Python desktop runtime assembly requires 'uv' "
+                "(install via 'pip install uv' or place 'uv' on PATH)."
+            ) from exc
+        raise
 
 
 def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str | None = None,
-                      python_version: str | None = None, wheelhouse: Path | None = None):
+                      python_version: str | None = None, wheelhouse: Path | None = None,
+                      extra_requirements: Sequence[str] = ()):
     """Install the supplied official wheel as-is, including its unconditional runtime dependencies."""
     require_local_path(wheel, wheel.parent)
     with zipfile.ZipFile(wheel) as archive:
@@ -163,8 +193,9 @@ def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str
         req for req in metadata.get_all("Requires-Dist", [])
         if not re.search(r";\s*extra\s*==", req)
     ]
+    combined_requirements = [*requirements, *extra_requirements]
     _install_runtime_requirements(
-        requirements,
+        combined_requirements,
         runtime,
         platform=platform,
         python_version=python_version,
@@ -173,14 +204,73 @@ def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str
 
 
 def smoke_backend(python: Path, runtime: Path):
+    runtime_root = runtime.resolve()
     modules = ["modport.desktop_service"]
     if (runtime / "modport" / "desktop_driver.py").is_file():
         modules.append("modport.desktop_driver")
-    stmt = "; ".join(f"from {m} import main as _{idx}" for idx, m in enumerate(modules))
+    if (runtime / "modport" / "cli.py").is_file():
+        modules.append("modport.cli")
+    checks = [
+        "import sys",
+        "from pathlib import Path",
+        "root = Path(sys.argv[1]).resolve()",
+        "sys.path.insert(0, str(root))",
+        *[f"from {m} import main as _{idx}" for idx, m in enumerate(modules)],
+        "import modport",
+        "assert Path(modport.__file__).resolve().is_relative_to(root)",
+    ]
+    if (runtime / "modport" / "jvm_ast.py").is_file():
+        checks.extend([
+            "import click, httpx, packaging.version, psutil, pydantic, pydantic_core, tree_sitter, tree_sitter_java, tree_sitter_kotlin",
+            "from modport.jvm_ast import extract_jvm_manifest_facts, java_import_spans",
+            "import modport.http_transport, modport.manifest_alignment",
+            'assert packaging.version.Version("2.0.0") > packaging.version.Version("1.0.2")',
+            "assert psutil.Process().pid > 0",
+            'assert java_import_spans("import a.B;\\nclass C {}\\n") == [("a.B", 7, 10)]',
+            'assert extract_jvm_manifest_facts("package demo\\nclass K\\n", is_kotlin=True) is not None',
+            'for _mod in (pydantic_core, psutil, tree_sitter, tree_sitter_java, tree_sitter_kotlin):\n    assert Path(_mod.__file__).resolve().is_relative_to(root)',
+        ])
+        if (runtime / "dispatcher_sdk").is_dir():
+            checks.extend([
+                "import dispatcher_sdk, dbos, greenlet, psycopg, sqlalchemy, yaml",
+                "assert Path(dispatcher_sdk.__file__).resolve().is_relative_to(root)",
+                "assert Path(greenlet.__file__).resolve().is_relative_to(root)",
+                'assert psycopg.pq.__impl__ in {"binary", "c", "python"}',
+            ])
     subprocess.run(
-        [str(python), "-I", "-S", "-c", f"import sys; sys.path.insert(0, sys.argv[1]); {stmt}", str(runtime.resolve())],
+        [str(python), "-I", "-S", "-c", "\n".join(checks), str(runtime_root)],
         check=True,
     )
+    has_win_pth = any(python.parent.glob("python*._pth")) or (
+        len(python.parents) >= 2
+        and (python.parents[1] / "Lib" / "site-packages" / "modport-runtime.pth").is_file()
+    )
+    has_posix_pth = len(python.parents) >= 2 and any(
+        (python.parents[1] / "lib").glob("python*/site-packages/modport-runtime.pth")
+    )
+    if has_win_pth or has_posix_pth:
+        pth_checks = [
+            "import sys",
+            "from pathlib import Path",
+            "root = Path(sys.argv[1]).resolve()",
+            "import modport",
+            "assert Path(modport.__file__).resolve().is_relative_to(root)",
+        ]
+        if (runtime / "dispatcher_sdk").is_dir():
+            pth_checks.extend([
+                "import dispatcher_sdk",
+                "assert Path(dispatcher_sdk.__file__).resolve().is_relative_to(root)",
+            ])
+        if (runtime / "modport" / "jvm_ast.py").is_file():
+            pth_checks.extend([
+                "from modport.jvm_ast import java_import_spans",
+                'assert java_import_spans("import a.B;\\nclass C {}\\n") == [("a.B", 7, 10)]',
+            ])
+        subprocess.run(
+            [str(python), "-I", "-c", "\n".join(pth_checks), str(runtime_root)],
+            cwd=str(runtime_root.parent),
+            check=True,
+        )
 
 
 def copy_sdk_sources(root: Path, destination: Path):
@@ -242,17 +332,18 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
     runtime = bundle / 'runtime'
     runtime.mkdir()
     copy_source_tree(root, 'src/modport', runtime / 'modport')
-    extract_sdk_wheel(sdk_wheel, runtime, sdk_version, platform=platform, python_version="3.13", wheelhouse=wheelhouse)
     app_requirements = [
         req for req in modport_project.get('dependencies', [])
         if not re.match(r'dispatcher[-_]sdk\b', req.strip(), re.IGNORECASE)
     ]
-    _install_runtime_requirements(
-        app_requirements,
+    extract_sdk_wheel(
+        sdk_wheel,
         runtime,
+        sdk_version,
         platform=platform,
         python_version="3.13",
         wheelhouse=wheelhouse,
+        extra_requirements=app_requirements,
     )
     metadata = runtime / ('modport-' + modport_project['version'] + '.dist-info')
     metadata.mkdir()
@@ -313,7 +404,7 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
         (site / 'modport-runtime.pth').write_text('../../../../runtime\n', encoding='utf-8')
     if (sys.platform, platform) in {("linux", "linux"), ("win32", "windows")}:
         interpreter = bundle / "python" / ("python.exe" if platform == "windows" else "bin/python3")
-        smoke_backend(interpreter.resolve(), runtime)
+        smoke_backend(interpreter.absolute(), runtime)
     copy_file(root / 'docs' / 'DESKTOP.md', bundle / '使用说明.md', root=root)
     # Supply the exact editable sources and build instructions with the binaries.
     # Do not package local validation records, Run data or an unrelated SDK tree.

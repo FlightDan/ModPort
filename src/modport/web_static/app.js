@@ -65,6 +65,7 @@ let selectedRun = '',
   loggedIn = false;
 const openAttempts = new Map();
 const openGroups = new Map();
+const unblockDrafts = new Map();
 let revealStep = false;
 
 function el(tag, text, cls) {
@@ -107,6 +108,33 @@ function formatAgo(epochSec) {
   if (delta < 5) return '刚刚';
   if (delta < 60) return `${delta} 秒前`;
   return `${formatDuration(delta)}前`;
+}
+function formatTokens(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '未知';
+  return Math.round(n).toLocaleString('zh-CN');
+}
+function formatPct(ratio) {
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return '-';
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+function formatTokenSummary(tu) {
+  if (!tu || typeof tu !== 'object') return null;
+  const used = tu.used_tokens;
+  const bd = tu.token_breakdown;
+  if (typeof used !== 'number' || !Number.isFinite(used)) return null;
+  const cap = typeof tu.max_tokens === 'number' && Number.isFinite(tu.max_tokens)
+    ? ` / ${formatTokens(tu.max_tokens)}`
+    : '';
+  if (bd && typeof bd.total_input_tokens === 'number') {
+    const partial = bd.breakdown_complete ? '' : ' · 仅部分轮次含细分';
+    const hitPct = bd.total_input_tokens > 0 ? ` (${formatPct(bd.cache_hit_ratio)})` : '';
+    const reasPct = bd.output_tokens > 0 ? ` / ${formatPct(bd.reasoning_ratio)}` : '';
+    const writePart = bd.cache_creation_input_tokens > 0
+      ? ` · 缓存写入 ${formatTokens(bd.cache_creation_input_tokens)}`
+      : '';
+    return `Token 消耗：总计 ${formatTokens(used)}${cap}（未命中输入 ${formatTokens(bd.input_tokens)} · 缓存命中 ${formatTokens(bd.cache_read_input_tokens)}${hitPct}${writePart} · 输出 ${formatTokens(bd.output_tokens)} [含推理 ${formatTokens(bd.reasoning_tokens)}${reasPct}]${partial}）`;
+  }
+  return `Token 消耗：总计 ${formatTokens(used)}${cap}（未拆分缓存／推理细分）`;
 }
 async function api(path, body) {
   const response = await fetch(path, {
@@ -287,6 +315,18 @@ function renderList(runs) {
         'meta',
       ),
     );
+    if (run.unblock_action?.can_unblock) {
+      const rec = run.unblock_action.recommended_displays || [];
+      current.append(
+        el(
+          'div',
+          rec.length
+            ? `可操作：推荐提交返工到 ${rec.join('、')}`
+            : '可操作：支持一键阻塞修复并继续执行',
+          'meta unblock-hint',
+        ),
+      );
+    }
     link.append(identity, current, badge(run.state));
     list.append(link);
   }
@@ -495,6 +535,157 @@ function renderRun(run, live) {
     ),
   );
   if (run.step_counts) overview.append(makeProgressBar(run.step_counts));
+  const ua = run.unblock_action;
+  if (ua?.can_unblock) {
+    const kindLabels = {
+      converge_breaker: '收敛熔断待处理',
+      parked_escalated: '监督升级待处理',
+      watchdog_breaker: '看门狗熔断待恢复',
+      driver_interrupted: '驱动中断待恢复',
+      failed: '运行失败待修复',
+    };
+    const draft = unblockDrafts.get(selectedRun) || {
+      open: false,
+      mode: '__recommended__',
+      instructions: '',
+    };
+    unblockDrafts.set(selectedRun, draft);
+
+    const banner = el('section', undefined, 'unblock-banner');
+    banner.setAttribute('aria-label', '阻塞修复与返工操作');
+    const bHead = el('div', undefined, 'unblock-banner-head');
+    bHead.append(
+      el('strong', kindLabels[ua.block_kind] || '当前阻塞可处理'),
+      badge('waiting'),
+    );
+    banner.append(bHead);
+    if (ua.block_reason) {
+      banner.append(el('p', `阻塞原因：${ua.block_reason}`, 'meta'));
+    }
+    const recLabels = ua.recommended_labels?.length ? ua.recommended_labels : ua.recommended_displays || [];
+    banner.append(
+      el(
+        'p',
+        recLabels.length
+          ? `推荐返工 Agent：${recLabels.join('、')}`
+          : '推荐操作：重开阻塞点并拉起后台驱动继续当前步骤',
+        'unblock-rec',
+      ),
+    );
+    if (ua.recommended_instructions) {
+      banner.append(el('p', `挂起前诊断／返工指令：${ua.recommended_instructions}`, 'meta unblock-inst'));
+    }
+
+    const actions = el('div', undefined, 'unblock-actions');
+    const submitBtn = el('button', '', 'primary');
+    submitBtn.type = 'button';
+    submitBtn.dataset.focus = 'unblock-submit-recommended';
+    const syncSubmitLabel = () => {
+      if (draft.mode === '__resume_only__') {
+        submitBtn.textContent = '仅重开并继续当前阻塞步骤';
+      } else if (draft.mode !== '__recommended__') {
+        const picked = (ua.available_targets || []).find((t) => t.ticket_id === draft.mode);
+        submitBtn.textContent = `提交返工到所选任务（${picked?.display || draft.mode}）`;
+      } else {
+        submitBtn.textContent = ua.recommended_displays?.length
+          ? `提交返工到推荐 Agent（${ua.recommended_displays.join(', ')}）`
+          : '一键阻塞修复并继续';
+      }
+    };
+    syncSubmitLabel();
+
+    submitBtn.onclick = async () => {
+      const targetRun = selectedRun;
+      const body = {};
+      const extraText = draft.instructions.trim();
+      if (extraText) body.instructions = extraText;
+      if (draft.mode === '__resume_only__') {
+        body.resume_only = true;
+      } else if (draft.mode && draft.mode !== '__recommended__') {
+        body.target_ticket_ids = [draft.mode];
+      }
+      submitBtn.disabled = true;
+      const prevText = submitBtn.textContent;
+      submitBtn.textContent = '正在提交并拉起执行…';
+      notice('');
+      try {
+        const result = await api(`/api/runs/${encodeURIComponent(targetRun)}/rework`, body);
+        if (selectedRun !== targetRun) return;
+        unblockDrafts.delete(targetRun);
+        const targetsText = result.target_displays?.length
+          ? `（目标：${result.target_displays.join('、')}）`
+          : '';
+        notice(
+          result.driver_launched
+            ? `已提交返工／恢复${targetsText}，后台驱动已拉起。`
+            : `已提交返工／恢复${targetsText}，当前已有后台驱动运行。`,
+        );
+        if (result.run) {
+          renderRun(result.run, liveDetail?.runId === targetRun ? liveDetail.value : null);
+        } else {
+          await refresh();
+        }
+      } catch (error) {
+        if (error.status === 401) showLogin('会话已过期，请重新登录。');
+        else notice(`提交返工失败：${error.message || '连接中断'}`);
+      } finally {
+        if (submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = prevText;
+        }
+      }
+    };
+    actions.append(submitBtn);
+    banner.append(actions);
+
+    const custom = el('details', undefined, 'unblock-custom');
+    custom.open = Boolean(draft.open);
+    custom.addEventListener('toggle', () => {
+      if (custom.isConnected) draft.open = custom.open;
+    });
+    custom.append(el('summary', '自定义返工目标或补充说明（可选）'));
+    const customBody = el('div', undefined, 'unblock-custom-body');
+
+    const targetSelect = el('select');
+    targetSelect.dataset.focus = 'unblock-target';
+    targetSelect.setAttribute('aria-label', '选择返工目标');
+    const optRec = el('option', '默认：使用推荐方案');
+    optRec.value = '__recommended__';
+    const optResume = el('option', '仅重开并继续当前阻塞步骤（不回退上游）');
+    optResume.value = '__resume_only__';
+    targetSelect.append(optRec, optResume);
+    for (const target of ua.available_targets || []) {
+      const opt = el('option', `${target.label} (${labels[target.state] || target.state})`);
+      opt.value = target.ticket_id;
+      targetSelect.append(opt);
+    }
+    if ([...targetSelect.options].some((o) => o.value === draft.mode)) {
+      targetSelect.value = draft.mode;
+    } else {
+      draft.mode = '__recommended__';
+      targetSelect.value = '__recommended__';
+    }
+    targetSelect.onchange = () => {
+      draft.mode = targetSelect.value;
+      syncSubmitLabel();
+    };
+
+    const instInput = el('textarea');
+    instInput.rows = 3;
+    instInput.maxLength = 8000;
+    instInput.dataset.focus = 'unblock-instructions';
+    instInput.setAttribute('aria-label', '补充返工指令');
+    instInput.placeholder = '可选：补充修复提示词（会与挂起前审查/监督诊断一并传给目标 Agent）';
+    instInput.value = draft.instructions || '';
+    instInput.oninput = () => {
+      draft.instructions = instInput.value;
+    };
+
+    customBody.append(targetSelect, instInput);
+    custom.append(customBody);
+    banner.append(custom);
+    overview.append(banner);
+  }
 
   const nowSec = Date.now() / 1000;
   const elapsed = run.created_at ? formatDuration(Math.max(0, nowSec - run.created_at)) : '未知';
@@ -504,6 +695,7 @@ function renderRun(run, live) {
 
   // Card 1: Progress & Evidence
   const cardProgress = el('section', undefined, 'dash-card');
+  const tokenLine = formatTokenSummary(run.token_usage);
   cardProgress.append(
     el('h3', '迁移节奏与最近产物'),
     el(
@@ -516,9 +708,28 @@ function renderRun(run, live) {
       'activity',
     ),
     el('p', `已运行：${elapsed} · 剩余总预算时长：${remaining} · 业务验收：${acceptanceLabel(run.acceptance_status)}`, 'meta'),
+    ...(tokenLine ? [el('p', tokenLine, 'meta')] : []),
     el('p', `最近代码变化：${evidenceText(run.last_code_change)}`, 'meta'),
     el('p', `最近验证：${evidenceText(run.last_successful_authenticated_verification)}`, 'meta'),
   );
+  if (run.token_usage?.by_role?.length) {
+    const roleDet = el('details', undefined, 'recent-agents');
+    roleDet.append(el('summary', `按角色 Token／缓存／推理明细 (${run.token_usage.by_role.length})`));
+    const roleList = el('ul', undefined, 'event-list');
+    run.token_usage.by_role.slice(0, 12).forEach((item) => {
+      const detail = typeof item.total_input_tokens === 'number'
+        ? `缓存命中 ${formatTokens(item.cache_read_input_tokens)} (${formatPct(item.cache_hit_ratio)}) · 推理 ${formatTokens(item.reasoning_tokens)} / 输出 ${formatTokens(item.output_tokens)} (${formatPct(item.reasoning_ratio)})`
+        : '未拆分细分';
+      roleList.append(
+        el(
+          'li',
+          `${item.role}：${formatTokens(item.total_tokens)} tokens (${item.calls || 0} 次 / ${item.model_turns || 0} 轮) · ${detail}`,
+        ),
+      );
+    });
+    roleDet.append(roleList);
+    cardProgress.append(roleDet);
+  }
 
   // Card 2: Supervision & Watchdog & Query
   const cardHealth = el('section', undefined, 'dash-card');
@@ -711,6 +922,10 @@ async function refresh() {
       }
     }
     const focusKey = document.activeElement?.dataset.focus;
+    const selectionRange =
+      focusKey === 'unblock-instructions' && document.activeElement
+        ? [document.activeElement.selectionStart, document.activeElement.selectionEnd]
+        : null;
     const scroll = window.scrollY;
     notice(data.stale ? data.error || '暂时无法刷新，正在显示上次读取的进度。' : '');
     if (selectedRun) {
@@ -726,6 +941,9 @@ async function refresh() {
         (n) => n.dataset.focus === focusKey,
       );
       b?.focus({ preventScroll: true });
+      if (selectionRange && b && typeof b.setSelectionRange === 'function') {
+        b.setSelectionRange(selectionRange[0], selectionRange[1]);
+      }
     }
     if (revealStep && selectedRun && window.matchMedia('(max-width:800px)').matches) {
       const heading = $('step-panel').querySelector('h2');

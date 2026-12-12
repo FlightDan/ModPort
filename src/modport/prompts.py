@@ -1,96 +1,104 @@
-"""Static declarative role prompt definitions for the 12 ModPort 2.0.0 AI Roles."""
+"""Static declarative role prompt definitions for ModPort 2.0.0 converged AI Roles."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from .coder_readability import AUTHORING_STAGES, CORE_REQUIREMENTS
 
 READONLY_ROLES = frozenset({
-    "research_cleanup",
-    "background",
-    "migration_plan",
     "code_review",
-    "platform_skill_review",
-    "java_skill_review",
+    "skill_review",
     "supervisor",
 })
 
-WEAK_PROTOCOL_ROLES = frozenset({
-    "research_cleanup",
-    "background",
-    "code_cleanup",
-    "final_cleanup",
-})
+WEAK_PROTOCOL_ROLES: frozenset[str] = frozenset()
 
 STAGE_PROMPTS: dict[str, str] = {
-    "research_cleanup": (
-        "Inspect the checked-out source repository and materialized .modport/in/source.json "
-        "and .modport/in/source-manifest.json. Write a concise repository structure and entrypoint "
-        "index to .modport/research-index.md, then return JSON {summary, key_files}."
-    ),
-    "background": (
-        "Inspect the checked-out source repository and .modport/in/source.json. "
-        "Summarize mod architecture, loader hooks, registrations, mixins, and migration uncertainties "
-        "in .modport/background.md, then return JSON {summary, uncertainties}. "
-        "Never generate or execute source test harnesses."
-    ),
-    "migration_plan": (
-        "Using .modport/in/migration-inventory.json, .modport/in/locked-manifest.json, and "
-        ".modport/in/resolved-skills.json, author three coordinated planning artifacts: "
-        ".modport/dependency-plan.md, .modport/migration-plan.md, and .modport/development-plan.json. "
-        "Partition implementation tasks with acyclic dependencies and strictly disjoint owned_paths globs "
-        "so parallel coder[unit] workers never touch overlapping files. Return JSON {task_count, task_ids}."
+    "architect": (
+        "Continuous migration architect across two host-gated phases sharing one session:\n"
+        "- Phase 'env_adapt' (when .modport/in/build-preparation-result.json is present): inspect the source repository, "
+        ".modport/in/source.json, .modport/in/source-manifest.json, .modport/in/project-init.md, "
+        ".modport/in/deterministic-hints.json (rule-scan completeness/gaps and target-JAR @Mixin class/member/descriptor mismatches), "
+        "and .modport/in/locked-manifest.json; summarize architecture, loader hooks, registrations, mixins, and migration "
+        "uncertainties in .modport/background.md (never generate or execute source test harnesses); adapt Gradle "
+        "scripts/properties/catalogs, descriptors, access rules, and mixin configs without editing .java/.kt gameplay "
+        "sources; verify './gradlew --no-daemon help' via modport_sandbox_run_project_command, write .modport/env-prepare.md "
+        "and .modport/out/build-preparation-result.json, and return JSON {product_state, preparation_status, changed_paths}.\n"
+        "- Phase 'plan_author' (when .modport/in/migration-inventory.json is present): reuse your repository context plus "
+        ".modport/in/migration-inventory.json and .modport/in/resolved-skills.json to write .modport/dependency-plan.md, "
+        ".modport/migration-plan.md (unit -> owned_paths table), and .modport/development-plan.json "
+        "({tasks: [{id, dependencies, owned_paths}]} covering all migratable sources). Place shared core/API/registration "
+        "packages in layer-1 foundation units listed in downstream dependencies, co-locate mutually importing packages, "
+        "keep DAG depth <= 3, and return JSON {task_count, task_ids}."
     ),
     "coder": (
-        "Migrate ONLY files matching your assigned unit owned_paths in .modport/in/coder-goal.json "
-        "against the target platform in .modport/in/locked-manifest.json. Do not modify .modport/in/**, "
-        "unrelated units, or wrapper binaries. Record verified outcomes in .modport/goal-reports/report.json "
+        "Migrate ONLY files matching your assigned unit owned_paths in coder_goal (and .modport/in/development-plan.json "
+        "unit_goals[<unit>]; or, when unit=='__integrate__', resolve cross-unit seam errors, shared/unowned compile errors, "
+        "candidate handoff cleanup, and descriptor/mixin/access-rule/probe issues from .modport/in/integration-report.json — "
+        "note that when .modport/in/development-plan.json is absent or integration-report.json declares owned_paths=['**'], "
+        "coder[__integrate__] owns ALL repository files directly and must edit any failing source, mixin, descriptor, or "
+        "resource file in place without deferring to historical plan unit names) against .modport/in/locked-manifest.json. "
+        "Inspect initial_compile_errors, deterministic_hints / _modport_deterministic_hints (rule-scan recommendations, "
+        "missing rule coverage notices, and target-JAR @Mixin class/member/descriptor mismatches), topology_warnings, "
+        "_sdk_rework_feedback, _modport_unit_compile_diagnostics, and _modport_gate_diagnostics, run "
+        "'./gradlew --no-daemon compileJava' via modport_sandbox_run_project_command to fix "
+        "all owned compile errors and broken @Mixin targets in one turn (host target_verify runs the automated self-halting runtime probes after you "
+        "settle), write .modport/goal-reports/report.json (recording external_blockers with file_path, symbol, and "
+        "owning_unit from .modport/in/development-plan.json ONLY if active sibling coder units exist outside owned_paths), "
         "and return JSON {unit, status: 'completed', touched_files}."
     ),
-    "code_cleanup": (
-        "Review .modport/in/integration-report.json and .modport/in/migration-plan.md across the integrated "
-        "codebase. Apply bounded readability and dead-code cleanups without changing runtime semantics, "
-        "follow vendor_skills/code-simplifier/SKILL.md principles, write .modport/code-cleanup.md, "
-        "and return JSON {modified, summary}."
-    ),
     "code_review": (
-        "Audit the migrated code tree alongside .modport/in/manifest-alignment-report.json and "
-        ".modport/in/target-build.log. Verify descriptor alignment, mixin declarations, API migration "
-        "completeness, and absence of skipped or fabricated checks. Call submit_decision with action='ok' "
-        "when verified, or submit_decision(action='rework', target=..., instructions=...) to direct bounded fixes."
+        "Audit the migrated code tree alongside .modport/in/manifest-alignment-report.json, "
+        ".modport/in/target-build.log, .modport/in/neoforge-server-probe-report.json, and "
+        ".modport/in/neoforge-client-probe-report.json for descriptor/mixin alignment, API migration completeness, "
+        "and unstubbed semantics. Compare any suspect logic against the locked upstream mod commit via "
+        "modport_sandbox_read_source_archive(path='/modport-minecraft-artifacts', context='original', source_kind='mod', "
+        "query=...|member=...) and locked target platform/loader archives (context='target'), and check "
+        "_modport_prior_review_decisions when present so you never contradict settled review instructions or "
+        "re-audit only candidate.touched_files in an endless loop. The original upstream mod is assumed functional: "
+        "request rework ONLY for genuine target-platform/version migration regressions, unported or stubbed features, "
+        "broken descriptors/mixins/access-rules/assets/datapacks, or target-API incompatibilities — do NOT block on "
+        "preserved upstream mod design/edge-cases that match the original source, and do NOT demand new test harnesses. "
+        "Consolidate all remaining genuine migration blockers across the repository into one rework decision, or call "
+        "submit_decision(action='ok') when hard gates pass and no migration regressions remain (otherwise call "
+        "submit_decision(action='rework', target=..., targets=[...], instructions=...) passing targets=[...] for "
+        "disjoint failing coder[<unit>] tickets, or targeting coder[__integrate__] for an integrated/handoff candidate)."
     ),
-    "final_cleanup": (
-        "Inspect .modport/in/neoforge-client-probe-report.json and .modport/in/manifest-alignment-report.json "
-        "after runtime smoke verification. Perform only minimal post-smoke polish if needed following "
-        "vendor_skills/code-simplifier/SKILL.md, write .modport/final-cleanup.md, and return JSON "
-        "{worktree_modified, summary}."
+    "skill_diff": (
+        "Using .modport/in/skill-lookup.json and .modport/in/locked-manifest.json for the requested skill kind "
+        "('platform' or 'java'), write .modport/out/skill-manifest.json and .modport/out/skill.zip (containing "
+        "SKILL.md, metadata.json, rules.json, coverage.json, evidence.json), then return JSON {kind, skill_id, rule_count}."
     ),
-    "platform_diff": (
-        "Using .modport/in/skill-lookup.json and .modport/in/locked-manifest.json, author a portable "
-        "version-exact platform migration skill bundle. Write .modport/out/platform-manifest.json and "
-        ".modport/out/platform-skill.zip, then return JSON {kind: 'platform', skill_id, rule_count}."
+    "skill_review": (
+        "Audit .modport/in/skill.zip and .modport/in/skill-manifest.json against .modport/in/skill-lookup.json for "
+        "version accuracy, regex safety, and evidence quality. Call submit_decision(action='ok') or "
+        "submit_decision(action='rework', target=..., instructions=...)."
     ),
-    "java_diff": (
-        "Using .modport/in/skill-lookup.json and .modport/in/locked-manifest.json, author a portable "
-        "version-exact Java migration skill bundle. Write .modport/out/java-manifest.json and "
-        ".modport/out/java-skill.zip, then return JSON {kind: 'java', skill_id, rule_count}."
-    ),
-    "platform_skill_review": (
-        "Independently audit .modport/in/platform-skill.zip and .modport/in/platform-manifest.json "
-        "for version accuracy, regex safety, and evidence quality. Call submit_decision with action='ok' "
-        "or submit_decision(action='rework', target='platform_diff', instructions=...)."
-    ),
-    "java_skill_review": (
-        "Independently audit .modport/in/java-skill.zip and .modport/in/java-manifest.json "
-        "for JDK version accuracy, regex safety, and evidence quality. Call submit_decision with action='ok' "
-        "or submit_decision(action='rework', target='java_diff', instructions=...)."
+    "probe_adapter": (
+        "Author or adapt ONLY the target-version runtime probe sources under probe/ so they compile and pass "
+        "host validation (baseline server/client runs plus negative-control fault detection) against the locked "
+        "target platform in .modport/in/locked-manifest.json and the fixed host check contract in "
+        ".modport/in/probe-contract.json. Inspect .modport/in/probe-reference.json (read-only template reference) "
+        "and .modport/in/probe-validation.json (exact compiler/runtime/negative-control failure diagnostics), and "
+        "query target Minecraft/loader APIs via modport_sandbox_read_source_archive(path='/modport-minecraft-artifacts', "
+        "context='target', source_kind='platform'|'loader', query=...|member=...). Write the complete probe files "
+        "listed in probe-contract.json under probe/ (for example probe/src/modport/probe/ModPortProbeMod.java, "
+        "probe/src/modport/probe/ModPortProbeClient.java, and the loader descriptor under probe/resources/...) "
+        "with 4-space indentation (no tabs), or write .modport/out/probe-candidate-bundle.json directly. "
+        "NEVER weaken, skip, or stub any contract check, NEVER hardcode status='passed', NEVER ignore missing "
+        "expected mods or planted negative-control faults, and NEVER reference any migrated mod ID. "
+        "Return JSON {status: 'submitted', target_loader, files_written}."
     ),
     "supervisor": (
-        "Inspect branch fault diagnostics, periodic progress summaries, or operator questions. "
-        "For workflow supervision incidents, call submit_decision with action in "
-        "('retry', 'rework', 'wait', 'waive', 'escalate', 'abort', 'ok')."
+        "Inspect branch fault diagnostics, pre-park escalation/stagnation audits, periodic progress summaries, or "
+        "operator questions. For workflow incidents and audits, call submit_decision; for desktop_chat questions, "
+        "reply directly in plain text. When kind=='periodic', call action='ok' (never action='wait' on internal tickets). "
+        "Use unit_ownership, failing_file_owners, settled_handoffs, last_decisions, and proposed_decision (plus "
+        "retrieve_producer_evidence, which can also read host artifacts/diagnostics/* and logs/neoforge-*-probe*.log): "
+        "route owned errors to matching coder[<unit>] with targets=[...] for parallel repair, route shared/descriptor/access-rule "
+        "glue (or ALL project source/mixin/resource fixes when coder[__integrate__] owns ['**']) to coder[__integrate__], "
+        "never repeat an unchanged ineffective target, and call action='escalate' only for proved external blockers."
     ),
 }
 
@@ -100,11 +108,9 @@ def stage_protocol_tier(stage: str) -> str:
 
 
 def stage_rule_keys(stage: str) -> tuple[str, ...]:
-    if stage in {"background", "research_cleanup"}:
-        return ()
-    if stage in {"platform_diff", "java_diff", "platform_skill_review", "java_skill_review"}:
+    if stage in {"skill_diff", "skill_review"}:
         return ("evidence_protocol",)
-    if stage in {"migration_plan"}:
+    if stage == "architect":
         return ("agent_rules", "evidence_protocol")
     return ("agent_rules",)
 
@@ -112,38 +118,41 @@ def stage_rule_keys(stage: str) -> tuple[str, ...]:
 def _load_bundled_rule_excerpt(rule_key: str) -> str:
     rel = "rules/AGENT_RULES.md" if rule_key == "agent_rules" else "rules/EVIDENCE_PROTOCOL.md"
     path = Path(__file__).resolve().parent / rel
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+def _load_bundled_vendor_skill(rel_path: str) -> str:
+    path = Path(__file__).resolve().parent / rel_path
     if not path.is_file():
         return ""
-    return path.read_text(encoding="utf-8").strip()
+    raw = path.read_text(encoding="utf-8").strip()
+    if raw.startswith("---"):
+        parts = raw.split("---", 2)
+        if len(parts) == 3:
+            raw = parts[2].strip()
+    return f"[Bundled skill: {rel_path}]\n{raw}" if raw else ""
 
 
 def role_prompt_text(stage: str) -> str:
     """Assemble the static in-memory prompt_text for one declarative AgentApp Role."""
-    base = STAGE_PROMPTS.get(stage, f"Execute role {stage}.")
-    sections = [base]
+    sections = [STAGE_PROMPTS.get(stage, f"Execute role {stage}.")]
     if stage in AUTHORING_STAGES:
         sections.append(CORE_REQUIREMENTS)
-    if stage in {"code_cleanup", "final_cleanup"}:
-        simplifier = Path(__file__).resolve().parent / "vendor_skills/code-simplifier/SKILL.md"
-        if simplifier.is_file():
-            sections.append("Reference skill: vendor_skills/code-simplifier/SKILL.md")
+    if stage == "coder":
+        simplifier_text = _load_bundled_vendor_skill("vendor_skills/code-simplifier/SKILL.md")
+        if simplifier_text:
+            sections.append(simplifier_text)
     for rk in stage_rule_keys(stage):
         excerpt = _load_bundled_rule_excerpt(rk)
-        if stage in READONLY_ROLES and excerpt:
-            excerpt = "\n".join(ln for ln in excerpt.splitlines() if "MODPORT_TARGET_RUNTIME_DIR" not in ln)
         if excerpt:
             sections.append(excerpt)
-    if stage not in READONLY_ROLES:
+    if stage not in READONLY_ROLES and stage != "probe_adapter":
         sections.append(
-            "Route runtime game directories through MODPORT_TARGET_RUNTIME_DIR (shared by prerequisite versions across migrations; "
-            "Reuse existing worlds by default) and MODPORT_GRADLE_LAUNCHER; preserve observable behavior, public APIs, registrations, "
-            "resources, persistence, networking, frozen IDs and assertions. Host runs deterministic manifest alignment and generic "
-            "NeoForge probes; sandbox execution only."
+            "Run Gradle builds via modport_sandbox_run_project_command. "
+            "Host runs deterministic manifest alignment and generic target-loader runtime probes; sandbox execution only."
         )
-    sections.append(
-        "If runtime input contains `_sdk_rework_feedback`, address every rework instruction and diagnostic before completing."
-    )
-    return "\n\n".join(s for s in sections if s)
+    sections.append("Address every `_sdk_rework_feedback` instruction and diagnostic when present.")
+    return "\n\n".join(sections)
 
 
 build_role_prompt = role_prompt_text

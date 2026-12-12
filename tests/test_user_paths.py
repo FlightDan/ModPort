@@ -167,7 +167,7 @@ class UserPathsTests(unittest.TestCase):
         from modport.desktop_driver import PersistentSupervisor, restore_host_environment
         from modport.desktop_service import DesktopApplication
 
-        body = {"project_name": "Path test", "source_repository": "https://github.com/example/sample",
+        body = {"operation_id": "a" * 32, "project_name": "Path test", "source_repository": "https://github.com/example/sample",
                 "source_minecraft": "1.20.1", "target_minecraft": "1.21.1",
                 "source_loader_version": "47.3.0", "target_loader_version": "21.1.0",
                 "max_seconds": 600, "max_tokens": 10000,

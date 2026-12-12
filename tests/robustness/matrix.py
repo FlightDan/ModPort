@@ -80,7 +80,7 @@ class BoundaryCase(unittest.TestCase):
     def runTest(self):
         spec = self.boundary
         callable_obj = ALL_WORKFLOW_ROLES[spec.stage]
-        is_decision = spec.stage in {"code_review", "platform_skill_review", "java_skill_review", "supervisor"}
+        is_decision = spec.stage in {"code_review", "skill_review", "supervisor"}
 
         if is_decision:
             valid = Decision.ok("matrix ok").to_dict()

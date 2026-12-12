@@ -390,7 +390,11 @@ def managed_provider_config() -> dict:
                     row['interleaved'] = deepcopy(known['interleaved'])
                 models[model['id']] = row
             result[provider['id']] = {
-                'npm': '@ai-sdk/openai' if provider['api_type'] == 'openai' else '@ai-sdk/openai-compatible',
+                'npm': (
+                    '@ai-sdk/anthropic'
+                    if provider['api_type'] == 'anthropic'
+                    else ('@ai-sdk/openai' if provider['api_type'] == 'openai' else '@ai-sdk/openai-compatible')
+                ),
                 'name': provider['name'], 'env': [credential],
                 'options': options, 'models': models}
         return result
@@ -694,7 +698,11 @@ def _sanitize_messages_for_wire(messages) -> list[dict[str, Any]]:
         role = str(msg.get('role') or '')
         content = msg.get('content')
         if role == 'assistant':
-            if not msg.get('tool_calls') and (content is None or (isinstance(content, str) and not content.strip())):
+            if (
+                not msg.get('tool_calls')
+                and not msg.get('thinking_blocks')
+                and (content is None or (isinstance(content, str) and not content.strip()))
+            ):
                 rc = msg.get('reasoning_content')
                 msg['content'] = rc.strip() if isinstance(rc, str) and rc.strip() else '[empty assistant turn]'
         elif role in {'system', 'user', 'tool'}:
@@ -719,9 +727,13 @@ def _validate_model_turn_response(resp: Any) -> str | None:
     if not tool_calls:
         txt = getattr(resp, 'text', None)
         rc = getattr(resp, 'reasoning_content', None)
+        tb = getattr(resp, 'thinking_blocks', None)
         stop = str(getattr(resp, 'stop_reason', '') or '')
-        if (txt is None or (isinstance(txt, str) and not txt.strip())) and (
-            rc is None or (isinstance(rc, str) and not rc.strip())
+        if (
+            (txt is None or (isinstance(txt, str) and not txt.strip()))
+            and (rc is None or (isinstance(rc, str) and not rc.strip()))
+            and not tb
+            and stop not in {'max_tokens', 'length'}
         ):
             return f'empty assistant turn without tool_calls (stop_reason={stop})'
     return None
@@ -744,15 +756,20 @@ class ModPortModelClient:
         self._default_timeout = float(default_timeout)
 
     @staticmethod
-    def _resolve_option_api_key(options: Mapping[str, Any], env_names: list[str] | tuple[str, ...]) -> str | None:
-        raw_key = options.get('apiKey')
-        if isinstance(raw_key, str):
-            env_match = re.fullmatch(r'\{env:([A-Za-z_][A-Za-z0-9_]*)\}', raw_key.strip())
-            if env_match:
-                val = os.environ.get(env_match.group(1), '').strip()
-                return val or None
-            stripped = raw_key.strip()
-            return stripped or None
+    def _resolve_option_api_key(
+        options: Mapping[str, Any],
+        env_names: list[str] | tuple[str, ...],
+    ) -> str | None:
+        if 'apiKey' in options:
+            raw_key = options.get('apiKey')
+            if isinstance(raw_key, str):
+                env_match = re.fullmatch(r'\{env:([A-Za-z_][A-Za-z0-9_]*)\}', raw_key.strip())
+                if env_match:
+                    val = os.environ.get(env_match.group(1), '').strip()
+                    return val if val else None
+                return raw_key.strip()
+            if raw_key is None:
+                return None
         for var_name in env_names:
             val = os.environ.get(str(var_name), '').strip()
             if val:
@@ -773,7 +790,11 @@ class ModPortModelClient:
         base_url = options.get('baseURL')
         if not isinstance(base_url, str) or not base_url.strip():
             return None, self._api_key, model, None
-        key = self._api_key if self._api_key is not None else self._resolve_option_api_key(options, p_cfg.get('env') or ())
+        key = (
+            self._api_key
+            if self._api_key is not None
+            else self._resolve_option_api_key(options, p_cfg.get('env') or ())
+        )
         wire = 'anthropic' if provider == 'anthropic' or p_cfg.get('npm') == '@ai-sdk/anthropic' else 'openai'
         models = p_cfg.get('models') or {}
         model_meta = models.get(model_id) or {}
@@ -806,7 +827,7 @@ class ModPortModelClient:
             is_context_length_error,
             is_hard_quota_exhausted,
         )
-        from dispatcher_sdk.agents.model_client import StdlibSSEClient, _RetryableStreamError
+        from dispatcher_sdk.agents.model_client import StdlibSSEClient, _RetryableStreamError, parse_model_spec
         from dispatcher_sdk.core.errors import AdapterError
 
         class _HardQuotaGuardedSSEClient(StdlibSSEClient):
@@ -842,18 +863,24 @@ class ModPortModelClient:
         elif cfg_max_out is not None:
             eff_max_out = min(int(cfg_max_out), max(32_000, policy_max_out))
         else:
-            eff_max_out = None
+            eff_max_out = policy_max_out
         eff_reasoning = _sanitize_reasoning_effort(reasoning)
         max_in = int(eff_ctx['max_input_tokens'])
         reserved = int((eff_ctx.get('compaction') or {}).get('reserved_tokens', 20_000))
-        bounded_messages, _ = compact_messages_for_budget(
-            messages,
-            max_input_tokens=max_in,
-            reserved_tokens=reserved,
-            tools=tools,
-        )
+        if estimate_messages_tokens(messages, tools) > max_in:
+            bounded_messages, _ = compact_messages_for_budget(
+                messages,
+                max_input_tokens=max_in,
+                reserved_tokens=reserved,
+                tools=tools,
+            )
+        else:
+            bounded_messages = list(messages)
         wire_messages = _sanitize_messages_for_wire(bounded_messages)
-        client = _HardQuotaGuardedSSEClient(base_url=base_url, api_key=api_key, default_timeout=self._default_timeout)
+        orig_provider, _ = parse_model_spec(model)
+        wire_provider, _ = parse_model_spec(wire_model)
+        sse_api_key = "" if (api_key is None and orig_provider != wire_provider) else api_key
+        client = _HardQuotaGuardedSSEClient(base_url=base_url, api_key=sse_api_key, default_timeout=self._default_timeout)
 
         def _invoke_with_protocol_guard(turn_messages):
             last_proto_err: AdapterError | None = None

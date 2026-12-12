@@ -21,7 +21,19 @@ from .shared_environment import (
 # Test outcomes must always be produced by this invocation even when compilation
 # is up-to-date. No extra content identity check is introduced here.
 _SHARED_INIT = r'''
+import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.api.tasks.testing.Test
+
+gradle.projectsEvaluated {
+    gradle.rootProject.allprojects { project ->
+        project.tasks.withType(JavaCompile).configureEach { compileTask ->
+            def args = compileTask.options.compilerArgs
+            if (args != null && !args.any { it == '-Xmaxerrs' || it.toString().startsWith('-Xmaxerrs') }) {
+                args.addAll(['-Xmaxerrs', '10000'])
+            }
+        }
+    }
+}
 
 def sharedCache = System.getenv('MODPORT_GRADLE_BUILD_CACHE')
 if (sharedCache) {
@@ -168,7 +180,12 @@ def leased_build(
     path.parent.mkdir(parents=True, mode=0o700)
     from .target_runtime import consume_pending_runtime_tx
 
-    eff_exec_id = execution_id or (getattr(context, "command_id", None) if context is not None else None)
+    ctx_cmd_id = (
+        context.get("command_id")
+        if isinstance(context, Mapping)
+        else (getattr(context, "command_id", None) if context is not None else None)
+    )
+    eff_exec_id = execution_id or ctx_cmd_id
     return prepare_leased_command(
         argv, layout=layout, cwd=workspace, spec_path=path, deadline_epoch=float(dl),
         owner=owner if owner is not None else active_shared_environment_owner(context, run_dir=Path(root)),

@@ -109,6 +109,58 @@ print(json.dumps({'values': values, 'readonly': readonly,
             self.assertFalse((root / 'toolchains/gradle-cache').exists())
             return observed
 
+    def test_symlinked_build_cache_mounts_work_inside_live_bwrap(self):
+        if os.name == 'nt' or not shutil.which('bwrap'):
+            self.skipTest('Linux Bubblewrap namespace validation')
+        probe = subprocess.run(['bwrap', '--ro-bind', '/', '/', '--unshare-pid', '/bin/true'],
+                               text=True, capture_output=True)
+        if probe.returncode and 'Operation not permitted' in probe.stderr:
+            self.skipTest('sandbox does not permit namespace creation')
+        self.assertEqual(0, probe.returncode, probe.stderr)
+
+        from dispatcher_sdk.workflows import BuildCacheMount
+        from dispatcher_sdk.workspace._paths import mount_build_caches
+        from modport.build_environment import _sandboxed_build_command
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            root = base / 'run'
+            ws = root / '.modport/sdk/workspaces/bwrap-sym/workspace'
+            ws.mkdir(parents=True)
+            caches_src = base / 'host-storage/toolchains/gradle-cache'
+            gbc = caches_src / 'build-cache-v1'
+            mca = caches_src / 'minecraft-artifacts'
+            gbc.mkdir(parents=True)
+            mca.mkdir(parents=True)
+            (gbc / 'marker.txt').write_text('bc-ok', encoding='utf-8')
+            (mca / 'art.txt').write_text('mc-ok', encoding='utf-8')
+            mount_build_caches(
+                ws,
+                (
+                    BuildCacheMount(source_dir=gbc, target_rel='.modport/caches/gradle-build-cache', read_only=True, strategy='symlink'),
+                    BuildCacheMount(source_dir=mca, target_rel='.modport/caches/minecraft-artifacts', read_only=True, strategy='symlink'),
+                ),
+            )
+            script = (
+                "import pathlib; "
+                "assert pathlib.Path('/workspace/.modport/caches/gradle-build-cache/marker.txt').read_text() == 'bc-ok'; "
+                "assert pathlib.Path('/workspace/.modport/caches/minecraft-artifacts/art.txt').read_text() == 'mc-ok'; "
+                "print('SYMLINK_CACHE_OK')"
+            )
+            for ro in (False, True):
+                with self.subTest(readonly_workspace=ro), patch.dict('os.environ', {'MODPORT_STORAGE_ROOT': str(base / 'host-storage')}):
+                    cmd = _sandboxed_build_command(
+                        root,
+                        ws,
+                        ['python3', '-c', script],
+                        readonly_workspace=ro,
+                        _defer_shared_lease=True,
+                    )
+                    res = subprocess.run(cmd, text=True, capture_output=True, timeout=15, check=False)
+                self.assertEqual(0, res.returncode, res.stderr)
+                self.assertIn('SYMLINK_CACHE_OK', res.stdout)
+                self.assertTrue((ws / '.modport/caches/gradle-build-cache').is_symlink())
+
     def test_preparation_rejects_outside_workspace_and_invalid_command_id(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'run'
@@ -1060,6 +1112,8 @@ class SandboxLaunchTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch('shutil.which', return_value='/usr/bin/xvfb-run'):
             wrapped = wrap_headless_display(['/bin/sh', '-lc', './gradlew runClient'])
             self.assertIn('xvfb-run', wrapped[2])
+            self.assertIn('CI="${CI:-true}"', wrapped[2])
+            self.assertIn('SDL_VIDEO_FORCE_EGL="${SDL_VIDEO_FORCE_EGL:-1}"', wrapped[2])
             self.assertEqual(['/bin/sh', '-lc', './gradlew compileJava'],
                              wrap_headless_display(['/bin/sh', '-lc', './gradlew compileJava']))
             self.assertEqual(['/bin/sh', '-lc', './gradlew runClient'],
@@ -1334,6 +1388,25 @@ class WindowsTargetAuthoringTests(unittest.TestCase):
         with patch.object(memory_admission, 'os', SimpleNamespace(name='nt')), \
                 patch('modport.platform_runtime.windows_memory_snapshot', return_value=(None, None, 'job_query_unavailable')):
             self.assertEqual(memory_admission.host_memory_snapshot(), MemorySnapshot(None, None, 'job_query_unavailable'))
+
+    def test_phase3_gradle_wrapper_routing_and_xmaxerrs_10000_init(self):
+        from modport.opencode_shell_mcp import _build_project_command_args
+        from modport.shared_gradle import _SHARED_INIT
+
+        self.assertIn("'-Xmaxerrs', '10000'", _SHARED_INIT)
+        self.assertEqual(
+            ['bash', '/workspace/gradlew', '--no-daemon', 'compileJava'],
+            _build_project_command_args('./gradlew --no-daemon compileJava', has_shared_launcher=True),
+        )
+        self.assertEqual(
+            ['bash', '/workspace/gradlew', 'help'],
+            _build_project_command_args('bash gradlew help', has_shared_launcher=False),
+        )
+        piped = _build_project_command_args('./gradlew compileJava 2>&1 | head', has_shared_launcher=True)
+        self.assertEqual(['/bin/sh', '-lc'], piped[:2])
+        self.assertIn('python3 /modport-storage-support/gradle-launch.py -- /workspace/gradlew compileJava 2>&1 | head', piped[2])
+        non_cmd = _build_project_command_args('grep ./gradlew build.gradle', has_shared_launcher=True)
+        self.assertEqual(['/bin/sh', '-lc', 'grep ./gradlew build.gradle'], non_cmd)
 
 if __name__ == '__main__':
     unittest.main()

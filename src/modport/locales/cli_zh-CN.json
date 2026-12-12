@@ -48,6 +48,7 @@
   "help.continue_no_assignment_limit": "续跑不支持移除原分派上限",
   "help.continue_progress": "继续运行 8 小时；仅在观察到进展时延长，最长 12 小时",
   "help.retry_dependency_cache": "为新 Run 显式指定已验证的依赖仓库",
+  "help.unlimited_budget": "解除总时长、总 Token 与 Agent 调用/轮数上限（保留返工轮数与磁盘安全保护；也可设置环境变量 MODPORT_UNLIMITED_BUDGET=1）",
   "help.argparse_help": "显示此帮助信息并退出",
   "help.argparse_usage": "用法：",
   "help.argparse_positionals": "位置参数：",

@@ -49,6 +49,7 @@ def open_sdk_state_readonly(path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
+    conn.execute("BEGIN")
     return conn
 
 

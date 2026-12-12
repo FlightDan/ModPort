@@ -12,9 +12,8 @@ HARNESS_OUTPUT_DIRS = frozenset({
     "logs", "run-client", "run-server",
 })
 HARNESS_HOST_OUTPUTS = frozenset({
-    "background.md", "preparation.json", "project-init.md",
-    "mod-analysis.json", "mod-analysis.md", "gap-research", "contract-review.json",
-    "test-assessment.json", "migration-plan.md", "migration-plan.json",
+    "background.md", "env-prepare.md", "preparation.json", "project-init.md",
+    "code-review.json", "migration-plan.md", "migration-plan.json",
     "dependency-plan.md", "development-plan.json",
 })
 BUDGET_FIELDS = frozenset(field.name for field in fields(Budget))

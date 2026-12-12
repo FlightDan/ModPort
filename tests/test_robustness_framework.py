@@ -144,8 +144,8 @@ class RobustnessFrameworkTests(unittest.TestCase):
         self.assertEqual('planned', report['state'])
         self.assertEqual({'unexecuted': 16}, report['counts'])
         self.assertEqual('unverified', report['acceptance_status'])
-        self.assertIn('artifact_test_execute', report['workflow_modes']['artifact_verification'])
-        self.assertIn('artifact_test_execute', report['workflow_stages'])
+        self.assertIn('target_verify', report['workflow_modes']['artifact_verification'])
+        self.assertIn('target_verify', report['workflow_stages'])
         self.assertEqual({'migration', 'compile_package', 'artifact_verification',
                          'skill_platform', 'skill_java'}, set(report['workflow_modes']))
 

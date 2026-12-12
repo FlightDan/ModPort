@@ -6,9 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .atomic_resource import atomic_publish_file
 from .evidence import atomic_json
-from .lifecycle import _load_run_header, continue_run
+from .lifecycle import continue_run
 from .native_projection import read_run_snapshot_readonly
 from .operations import MigrationRun
 from .sdk_compat import sdk_state_db_path
@@ -51,16 +50,13 @@ def continue_from_planner(
     start_stage: str | None = None,
     additional_agent_assignments: int = 0,
     no_agent_assignment_limit: bool = False,
+    operation_id: str | None = None,
     authorized_deadline_epoch: float | None = None,
     replace_unstarted_successor: str | None = None,
     model_policy: Mapping[str, Any] | None = None,
     isolate_test_runtime: bool = False,
 ) -> MigrationRun:
     """Continue or switch `--model-config` on a native WorkflowEngine Run without extending original deadline."""
-    import json
-
-    from .evidence import digest
-
     del upgrade_workflow
     if next_run_id is not None and next_run_id != run_id:
         raise ValueError("ModPort 2.0.0 continues runs in place; next_run_id must be omitted or match run_id")
@@ -74,23 +70,13 @@ def continue_from_planner(
 
     operations._header(root, run_id)
     before_snap = read_run_snapshot_readonly(root, run_id)
-    if authorized_deadline_epoch is not None:
-        hdr = _load_run_header(root)
-        if hdr and isinstance(hdr.get("deadline_epoch"), (int, float)):
-            clamped = min(float(hdr["deadline_epoch"]), float(authorized_deadline_epoch))
-            if clamped != float(hdr["deadline_epoch"]):
-                hdr["deadline_epoch"] = clamped
-                hdr.pop("header_sha256", None)
-                hdr["header_sha256"] = digest(hdr)
-                atomic_publish_file(root / "run.json", json.dumps(hdr, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-
     continue_run(
         root,
         run_id,
         reason=reason,
         start_stage=start_stage,
         isolate_test_runtime=isolate_test_runtime,
-        model_config=model_policy,
+        model_config=model_policy, operation_id=operation_id, authorized_deadline_epoch=authorized_deadline_epoch,
     )
     if replace_unstarted_successor:
         _retire_planned_successor(root, replace_unstarted_successor, next_run_id or run_id, run_id, before_snap)

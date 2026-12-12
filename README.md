@@ -139,7 +139,7 @@ modport run \
   --target-java TARGET_JAVA_VERSION
 ```
 
-使用 `--max-seconds` 设置总时限、`--max-agent-assignments` 设置 Agent 分派上限、`--max-parallel-coders` 设置并行编码任务数。默认验证范围为 `full`；选择 `--validation-scope compile_package` 只做编译打包，游戏行为仍为未验证。
+使用 `--max-seconds` 设置总时限、`--max-tokens` 设置总 Token 上限、`--max-agent-assignments` 设置 Agent 分派上限、`--max-parallel-coders` 设置并行编码任务数；用于测试或本地 AI 时可使用 `--unlimited-budget`（或环境变量 `MODPORT_UNLIMITED_BUDGET=1`）取消总时长、总 Token 与 Agent 调用/轮数上限，同时保留返工轮数与磁盘安全保护。默认验证范围为 `full`；选择 `--validation-scope compile_package` 只做编译打包，游戏行为仍为未验证。
 
 使用启动时返回的运行目录和 ID 查看状态：
 
@@ -198,7 +198,7 @@ CLI 默认把数据存放在当前用户的应用数据目录：
 | Windows | `%LOCALAPPDATA%\ModPort`，未设置时使用 `%USERPROFILE%\AppData\Local\ModPort` |
 | macOS | `~/Library/Application Support/ModPort`（平台测试待完成） |
 
-`MODPORT_DATA_ROOT` 可以覆盖应用数据目录；`MODPORT_OUTPUT_ROOT` 和 `MODPORT_SKILL_STORE` 分别覆盖运行与迁移 skill 目录。桌面版使用 Electron 用户数据目录，可用 `MODPORT_DESKTOP_DATA_ROOT` 覆盖。
+`MODPORT_DATA_ROOT` 可以覆盖应用数据目录；`MODPORT_OUTPUT_ROOT` 和 `MODPORT_SKILL_STORE` 分别覆盖运行与迁移 skill 目录；`MODPORT_UNLIMITED_BUDGET=1` 可作为全局无限预算开关（保留返工轮数与磁盘安全保护）。桌面版使用 Electron 用户数据目录，可用 `MODPORT_DESKTOP_DATA_ROOT` 覆盖。
 
 运行数据可能包含源码、日志与迁移结果，请保存在私有目录。
 

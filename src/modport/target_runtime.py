@@ -9,8 +9,7 @@ from .platform_files import assert_no_reparse, make_private_directory
 
 TARGET_RUNTIME_ENV = 'MODPORT_TARGET_RUNTIME_DIR'
 TARGET_RUNTIME_MOUNT = '/modport-runtime'
-COW_WRITABLE_STAGES = frozenset({'acceptance_build', 'client_smoke', 'artifact_test_execute',
-                                 'test_execute', 'independent_fixture_smoke', 'target_fixture_smoke'})
+COW_WRITABLE_STAGES = frozenset({'target_verify'})
 _PENDING = threading.local()
 
 

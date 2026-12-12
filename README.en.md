@@ -139,7 +139,7 @@ modport run \
   --target-java TARGET_JAVA_VERSION
 ```
 
-Use `--max-seconds` to set the total time limit, `--max-agent-assignments` to set the agent assignment limit, and `--max-parallel-coders` to set the number of coding tasks that may run in parallel. The default verification scope is `full`. Choosing `--validation-scope compile_package` only builds the package; game behavior remains unverified.
+Use `--max-seconds` to set the total time limit, `--max-tokens` to set the total token limit, `--max-agent-assignments` to set the agent assignment limit, and `--max-parallel-coders` to set the number of coding tasks that may run in parallel; for testing or local AI, pass `--unlimited-budget` (or set `MODPORT_UNLIMITED_BUDGET=1`) to remove total time, token, and agent call/turn caps while keeping rework-round and disk safety guards. The default verification scope is `full`. Choosing `--validation-scope compile_package` only builds the package; game behavior remains unverified.
 
 Use the Run directory and ID returned at startup to check its status:
 
@@ -198,7 +198,7 @@ By default, the CLI stores data in the current user's application data directory
 | Windows | `%LOCALAPPDATA%\ModPort`; if unset, `%USERPROFILE%\AppData\Local\ModPort` |
 | macOS | `~/Library/Application Support/ModPort` (platform testing is pending) |
 
-`MODPORT_DATA_ROOT` overrides the application data directory. `MODPORT_OUTPUT_ROOT` and `MODPORT_SKILL_STORE` override the Run and migration skill directories, respectively. The desktop app uses Electron's user data directory; set `MODPORT_DESKTOP_DATA_ROOT` to override it.
+`MODPORT_DATA_ROOT` overrides the application data directory. `MODPORT_OUTPUT_ROOT` and `MODPORT_SKILL_STORE` override the Run and migration skill directories, respectively. `MODPORT_UNLIMITED_BUDGET=1` enables the global unlimited-budget switch (retaining rework-round and disk safety guards). The desktop app uses Electron's user data directory; set `MODPORT_DESKTOP_DATA_ROOT` to override it.
 
 Run data may contain source code, logs, and migration results, so keep it in a private directory.
 

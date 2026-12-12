@@ -569,7 +569,7 @@ from pathlib import Path
 import json
 import tempfile
 import unittest
-from modport.analysis_stages import step_preparation, step_project_init, validate_preparation
+from modport.analysis_stages import detect_source_preparation, discover_project_topology, validate_preparation
 from tests.support.builders import make_run_root, make_step_context
 
 
@@ -619,19 +619,19 @@ class AnalysisTests(unittest.TestCase):
             )
             prep_ctx = make_step_context(
                 root,
-                ticket_id="preparation",
-                role="preparation",
+                ticket_id="source",
+                role="source",
                 base_sha=sha,
                 input_artifacts={"source_meta": (json.dumps({"request": {}}), ".modport/in/source.json")},
             )
-            prep_out = step_preparation.fn(prep_ctx, source={"mod_id": "demo"}, background={"summary": "ok"})
+            prep_out = detect_source_preparation(prep_ctx.workspace, {})
             self.assertEqual("47.3.0", prep_out["source_loader_version"])
             self.assertEqual("17", prep_out["source_java"])
             self.assertGreaterEqual(prep_out["evidence_count"], 2)
 
-            proj_ctx = make_step_context(root, ticket_id="project_init", role="project_init", base_sha=sha)
-            proj_out = step_project_init.fn(
-                proj_ctx,
+            proj_ctx = make_step_context(root, ticket_id="codemod_prepare", role="codemod_prepare", base_sha=sha)
+            proj_out = discover_project_topology(
+                proj_ctx.workspace,
                 source={"mod_id": "demo"},
                 env={"minecraft_version": "26.1", "neoforge_version": "26.1.0.19-beta", "java_version": 25},
             )
@@ -1009,6 +1009,43 @@ class CodemodTests(unittest.TestCase):
                 rules=eventbus_import_rules(),
             )
 
+    def test_non_git_workspace_nested_inside_outer_git_repo_returns_no_revision_and_applies(self):
+        outer = Path(self.temporary.name) / "outer-repo"
+        outer.mkdir()
+        subprocess.run(["git", "init", "-q", str(outer)], check=True)
+        (outer / "README.md").write_text("outer\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(outer), "add", "README.md"], check=True)
+        subprocess.run(
+            [
+                "git", "-C", str(outer),
+                "-c", "user.name=Codemod Test",
+                "-c", "user.email=codemod@example.invalid",
+                "commit", "-qm", "outer init",
+            ],
+            check=True,
+        )
+
+        nested = outer / "runs" / "ephemeral-ws"
+        java_file = nested / "src/main/java/example/Nested.java"
+        java_file.parent.mkdir(parents=True)
+        java_file.write_text(
+            "package example;\nimport net.minecraftforge.eventbus.api.IEventBus;\nclass Nested {}\n",
+            encoding="utf-8",
+        )
+
+        plan = plan_codemod(
+            nested,
+            source_identity=FORGE_1_20_1,
+            target_identity=NEOFORGE_26_1_2,
+            rules=eventbus_import_rules(mode="transform"),
+        )
+        self.assertIsNone(plan.candidate_revision)
+        self.assertEqual(1, len(plan.changes))
+
+        applied = apply_codemod(nested, plan)
+        self.assertEqual(1, applied.applied_changes)
+        self.assertIn("net.neoforged.bus.api.IEventBus", java_file.read_text(encoding="utf-8"))
+
 
 # --- Source: test_graph_rag.py ---
 from contextlib import redirect_stdout
@@ -1190,6 +1227,80 @@ class GraphRagTests(unittest.TestCase):
                 _dispatch({**session, "kind": "artifact_compile"}, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
             ac_tools = [t["name"] for t in json.loads(out_ac.getvalue())["result"]["tools"]]
             self.assertEqual(["compile_artifact_harness"], ac_tools)
+
+    def test_phase3_patched_target_minecraft_artifacts_discovery_and_query_filter(self):
+        from modport.shared_environment import _provenance_path, static_source_contexts
+
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary)
+            storage = tmp / "storage"
+            run = tmp / "run"
+            ws = run / "workspaces" / "coder-u1"
+            ws.mkdir(parents=True)
+            (run / "artifacts").mkdir(parents=True)
+            repo_url = "https://github.com/example/Charm.git"
+            (run / "artifacts" / "locked-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "gradle_version": "9.2.1",
+                        "minecraft_version": "26.3",
+                        "neoforge_version": "26.3.0.119",
+                        "java_version": 25,
+                        "request": {
+                            "source_repository": repo_url,
+                            "source_minecraft": "1.21",
+                            "source_loader": "fabric",
+                            "source_loader_version": "0.15.11",
+                            "source_java": "21",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proj_art_dir = (
+                _provenance_path(storage / "cache" / "projects", repo_url)
+                / "26.3"
+                / "neoforge-26.3.0.119"
+                / "build"
+                / "minecraft-artifacts"
+                / "variant"
+            )
+            proj_art_dir.mkdir(parents=True)
+            patched_jar = proj_art_dir / "minecraft-patched-26.3.0.119-sources.jar"
+            with zipfile.ZipFile(patched_jar, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("net/minecraft/client/gui/GuiGraphicsExtractor.java", "class GuiGraphicsExtractor {}\n")
+                zf.writestr("net/minecraft/world/level/Level.java", "class Level {}\n")
+
+            with patch.dict(os.environ, {"MODPORT_STORAGE_ROOT": str(storage)}):
+                contexts = static_source_contexts(run)
+                self.assertIn("project_artifacts_root", contexts["target"])
+                session = {
+                    "deadline_epoch": time.time() + 30,
+                    "source_archive_contexts": contexts,
+                    "workspace": str(ws),
+                    "allow_project_command": False,
+                }
+                disc = _read_source_archive(session, SOURCE_ARCHIVE_MOUNT)
+                self.assertEqual(
+                    [SOURCE_ARCHIVE_MOUNT + "/variant/minecraft-patched-26.3.0.119-sources.jar"],
+                    [row["path"] for row in disc["archives"]],
+                )
+                filtered = _read_source_archive(
+                    session,
+                    disc["archives"][0]["path"],
+                    query="GuiGraphics",
+                )
+                self.assertEqual(1, filtered["total_members"])
+                self.assertEqual(
+                    ["net/minecraft/client/gui/GuiGraphicsExtractor.java"],
+                    [m["member"] for m in filtered["members"]],
+                )
+                sliced = _read_source_archive(
+                    session,
+                    disc["archives"][0]["path"],
+                    member="net/minecraft/client/gui/GuiGraphicsExtractor.java",
+                )
+                self.assertIn("GuiGraphicsExtractor", sliced["content_utf8"])
 
 
 if __name__ == "__main__":

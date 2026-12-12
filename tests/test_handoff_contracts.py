@@ -17,9 +17,9 @@ from dispatcher_sdk.workspace import BlobStore, GitStore
 from modport.agent_runtime import StructuredRoleAdapter
 from modport.build_environment import discover_package_jars
 from modport.desktop_driver import _result_marker
-from modport.deterministic_stages import step_migration_inventory
-from modport.development import _normalize_plan_tasks, step_development_integrate, step_implementation
-from modport.goal_planning import step_goal_prepare
+from modport.deterministic_stages import build_migration_inventory
+from modport.development import _normalize_plan_tasks, integrate_coder_units, step_plan_lock
+from modport.goal_planning import build_unit_goal_doc
 from modport.lifecycle import read_business_progress_key_readonly
 from modport.models import Budget, MigrationRequest
 from modport.native_projection import read_run_snapshot_readonly
@@ -39,7 +39,7 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
                 run_id="r-plan-handoff",
                 files={"src/main/java/Mod.java": "class Mod {}\n"},
             )
-            prompt_text = role_prompt_text("migration_plan")
+            prompt_text = role_prompt_text("architect")
             self.assertIn(".modport/development-plan.json", prompt_text)
             self.assertIn(".modport/migration-plan.md", prompt_text)
 
@@ -63,10 +63,10 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
             adapter = StructuredRoleAdapter()
             plan_req = RuntimeRequest(
                 invocation_id="inv-plan-1",
-                agent="migration_plan",
+                agent="architect",
                 config={},
                 prompt=prompt_text,
-                input={},
+                input={"phase": "plan_author", "inventory": {"issue_count": 1}},
                 workspace=plan_ws,
                 state_dir=root / ".modport/sdk",
                 session_id=None,
@@ -77,35 +77,20 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
 
             impl_ctx = make_step_context(
                 root,
-                ticket_id="implementation",
-                role="implementation",
+                ticket_id="plan_lock",
+                role="plan_lock",
                 base_sha=base_sha,
                 input_artifacts={
-                    "development_plan": (json.dumps(dev_plan_doc), ".modport/in/development-plan.json"),
+                    "development_plan_raw": (json.dumps(dev_plan_doc), ".modport/in/development-plan.json"),
                     "migration_inventory": (json.dumps({"issues": [{"issue_id": "ISS-1", "summary": "Port Dimension API"}]}), ".modport/in/migration-inventory.json"),
                 },
             )
-            impl_out = step_implementation.fn(impl_ctx, plan=plan_out, inventory={"issue_count": 1}, env={"minecraft_version": "26.1"})
+            impl_out = step_plan_lock.fn(impl_ctx, plan=plan_out, inventory={"issue_count": 1}, env={"minecraft_version": "26.1"})
             self.assertEqual(base_sha, impl_out["development_base"])
             self.assertEqual(["core"], impl_out["unit_ids"])
 
-            goal_ctx = make_step_context(
-                root,
-                ticket_id="goal_prepare[core]",
-                role="goal_prepare",
-                instance_key="core",
-                base_sha=base_sha,
-                input_artifacts={
-                    "normalized_dev_plan": (
-                        (impl_ctx.workspace / ".modport/out/development-plan.json").read_text(encoding="utf-8"),
-                        ".modport/in/development-plan.json",
-                    ),
-                    "migration_plan_doc": ("# Migration Plan\n", ".modport/in/migration-plan.md"),
-                    "dependency_plan_doc": ("# Dependency Plan\n", ".modport/in/dependency-plan.md"),
-                    "migration_inventory": (json.dumps({"issues": []}), ".modport/in/migration-inventory.json"),
-                },
-            )
-            goal_out = step_goal_prepare.fn(goal_ctx, impl=impl_out, plan=plan_out, deps=[], unit="core", inventory={"issue_count": 0})
+            locked_plan = json.loads((impl_ctx.workspace / ".modport/out/development-plan.json").read_text(encoding="utf-8"))
+            goal_out = locked_plan["unit_goals"]["core"]
             self.assertEqual("core", goal_out["task_id"])
 
             last_commit = None
@@ -123,7 +108,7 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
                     agent="coder",
                     config={},
                     prompt=role_prompt_text("coder"),
-                    input={"unit": "core", "goal": goal_out},
+                    input={"unit": "core", "coder_goal": goal_out},
                     workspace=coder_ws,
                     state_dir=root / ".modport/sdk",
                     session_id=None,
@@ -146,13 +131,13 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
 
             int_ctx = make_step_context(
                 root,
-                ticket_id="development_integrate",
-                role="development_integrate",
+                ticket_id="target_integrate_build",
+                role="target_integrate_build",
                 base_sha=base_sha,
-                input_artifacts={"development_plan": (json.dumps(dev_plan_doc), ".modport/in/development-plan.json")},
+                input_artifacts={"normalized_dev_plan": (json.dumps(dev_plan_doc), ".modport/in/development-plan.json")},
             )
             coder_snap = SimpleNamespace(data={"unit": "core", "status": "completed", "touched_files": ["src/main/java/Mod.java"]}, git_commit=last_commit)
-            int_out = step_development_integrate.fn(int_ctx, impl=impl_out, coders=[coder_snap], units=["core"])
+            int_out = integrate_coder_units(int_ctx, impl=impl_out, coders=[coder_snap], units=["core"])
             self.assertEqual(["core"], int_out["integrated_units"])
             self.assertIn("int v = 2;", (int_ctx.workspace / "src/main/java/Mod.java").read_text(encoding="utf-8"))
 
@@ -235,14 +220,14 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
             # 1. Valid commit inside owned_paths + empty 0-change commit merge cleanly
             ctx_ok = make_step_context(
                 root,
-                ticket_id="development_integrate",
-                role="development_integrate",
+                ticket_id="target_integrate_build",
+                role="target_integrate_build",
                 base_sha=base_sha,
-                input_artifacts={"development_plan": (json.dumps({"tasks": tasks}), ".modport/in/development-plan.json")},
+                input_artifacts={"normalized_dev_plan": (json.dumps({"tasks": tasks}), ".modport/in/development-plan.json")},
             )
             c_ok = ctx_ok.git.commit_synthetic(base_sha=base_sha, files={"src/A.java": "class A { int x = 1; }\n"}, ticket_id="coder[port-dep]", rev=1)
             c_empty = SimpleNamespace(base_sha=base_sha, head_sha=base_sha, changed_paths=())
-            out = step_development_integrate.fn(
+            out = integrate_coder_units(
                 ctx_ok,
                 impl=impl_doc,
                 coders=[
@@ -257,15 +242,15 @@ class HandoffAndWaitRecoveryTests(unittest.TestCase):
             # 2. Commit touching unowned path maven/dep/lib.txt fails owned_paths validation
             ctx_bad = make_step_context(
                 root,
-                ticket_id="development_integrate",
-                role="development_integrate",
+                ticket_id="target_integrate_build",
+                role="target_integrate_build",
                 rev=2,
                 base_sha=base_sha,
-                input_artifacts={"development_plan": (json.dumps({"tasks": tasks}), ".modport/in/development-plan.json")},
+                input_artifacts={"normalized_dev_plan": (json.dumps({"tasks": tasks}), ".modport/in/development-plan.json")},
             )
             c_unowned = ctx_bad.git.commit_synthetic(base_sha=base_sha, files={"maven/dep/lib.txt": "ported-dep\n"}, ticket_id="coder[port-dep]", rev=2)
             with self.assertRaisesRegex(ValueError, "outside owned_paths"):
-                step_development_integrate.fn(
+                integrate_coder_units(
                     ctx_bad,
                     impl=impl_doc,
                     coders=[
@@ -546,8 +531,8 @@ class HandoffContractMatrixTests(unittest.TestCase):
             }
             ctx = make_step_context(
                 root,
-                ticket_id="migration_inventory",
-                role="migration_inventory",
+                ticket_id="compile_inventory",
+                role="compile_inventory",
                 base_sha=sha,
                 input_artifacts={
                     "mod_scan": (json.dumps(scan_doc), ".modport/in/mod-scan.json"),
@@ -556,15 +541,7 @@ class HandoffContractMatrixTests(unittest.TestCase):
                     "dependency_symbols": (json.dumps({"scope": "frozen", "artifacts": []}), ".modport/in/dependency-symbols.json"),
                 },
             )
-            out = step_migration_inventory.fn(
-                ctx,
-                early_compile={"compile_status": "failed", "diagnostic_code": "javac_missing_symbol"},
-                scan={"scan_complete": True},
-                codemod={},
-                research={},
-                project_init={},
-                source={},
-            )
+            out = build_migration_inventory(ctx, compile_doc=compile_rec, compile_log_text="")
             self.assertEqual(4, out["issue_count"])
             inv_doc = json.loads((ctx.workspace / ".modport/out/migration-inventory.json").read_text(encoding="utf-8"))
             issue_ids = [row["issue_id"] for row in inv_doc["issues"]]

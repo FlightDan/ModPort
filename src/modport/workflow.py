@@ -1,4 +1,4 @@
-"""Cleanroom ModPort 2.0.0 workflow definition (NEWEST_WORKFLOW_VERSION = 1)."""
+"""Cleanroom ModPort 2.0.0 converged workflow definition (NEWEST_WORKFLOW_VERSION = 1)."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -15,13 +15,13 @@ PLANNER_REASONING_EFFORT = "xhigh"
 
 SUPERVISOR_STAGE = "supervisor"
 PARTIAL_TARGET_BUILD_STAGE = "target_partial_build"
-PLANNER_STAGES = frozenset({"migration_plan", "platform_diff", "java_diff"})
-CLEANUP_STAGES = ("research_cleanup", "code_cleanup")
+PLANNER_STAGES = frozenset({"architect", "skill_diff"})
+CLEANUP_STAGES: tuple[str, ...] = ()
 
 REPAIR_POLICY = {
     "format_retries_per_stage": 0, "stagnant_failures_before_diagnosis": 2,
     "stagnant_failures_before_stop": 3, "planning_rounds": 1,
-    "final_gate_stagnant_rounds": 3, "final_gate_max_rounds_per_behavior": 5,
+    "final_gate_stagnant_rounds": 3, "final_gate_max_rounds_per_behavior": 4,
 }
 FATAL_ERRORS = frozenset({
     "command_artifact_invalid", "acceptance_rubric_invalid", "locked_artifact_invalid",
@@ -30,51 +30,49 @@ FATAL_ERRORS = frozenset({
     "contract_source_mismatch", "planning_artifact_invalid",
 })
 
+PROBE_STAGES = ("probe_prepare", "probe_adapter", "probe_validate", "probe_lock")
 EARLY_STAGES = (
-    "source", "research_cleanup", "skill_resolve", "mod_scan", "codemod",
-    "background", "preparation", "environment", "project_init", "build_prepare", "early_compile",
+    "source", "environment", "codemod_prepare", "architect", "compile_inventory",
 )
 MAIN_STAGES = EARLY_STAGES + (
-    "migration_inventory", "migration_plan", "implementation", "development_integrate",
-    "code_cleanup", "target_build", "code_review", "acceptance_preflight",
-    "acceptance_build", "client_smoke", "final_cleanup", "delivery",
+    "plan_lock", "coder", "target_integrate_build", "target_verify", "code_review", "delivery",
 )
-ARTIFACT_VERIFICATION_STAGES = ("source", "environment", "artifact_test_execute", "artifact_test_report")
+ARTIFACT_VERIFICATION_STAGES = ("source", "environment", "target_verify", "artifact_test_report")
 SKILL_GENERATION_STAGES = (
-    "source", "environment", "skill_lookup", "platform_diff", "java_diff",
-    "platform_skill_review", "java_skill_review", "skill_publish",
+    "source", "environment", "skill_lookup", "skill_diff", "skill_review", "skill_publish",
 )
-SUPPORT_STAGES = ("goal_prepare", "coder", SUPERVISOR_STAGE)
-STAGE_IDS = tuple(dict.fromkeys(MAIN_STAGES + ARTIFACT_VERIFICATION_STAGES + SKILL_GENERATION_STAGES + SUPPORT_STAGES))
+SUPPORT_STAGES = (SUPERVISOR_STAGE,)
+STAGE_IDS = tuple(dict.fromkeys(MAIN_STAGES + PROBE_STAGES + ARTIFACT_VERIFICATION_STAGES + SKILL_GENERATION_STAGES + SUPPORT_STAGES))
 
 AGENT_STAGES = frozenset({
-    "research_cleanup", "background", "migration_plan", "coder", "code_cleanup",
-    "code_review", "final_cleanup", "platform_diff", "java_diff",
-    "platform_skill_review", "java_skill_review", SUPERVISOR_STAGE,
+    "architect", "coder", "code_review", "skill_diff", "skill_review", "probe_adapter", SUPERVISOR_STAGE,
 })
-REVIEW_STAGES = frozenset({"code_review", "platform_skill_review", "java_skill_review"})
+REVIEW_STAGES = frozenset({"code_review", "skill_review"})
 
 DEPENDENCIES = {
-    "source": (), "research_cleanup": ("source",),
-    "skill_resolve": ("source",), "mod_scan": ("skill_resolve",), "codemod": ("mod_scan",),
-    "background": ("codemod",), "preparation": ("background",), "environment": ("preparation",),
-    "project_init": ("environment",), "build_prepare": ("environment", "codemod"),
-    "early_compile": ("build_prepare", "codemod"),
-    "migration_inventory": ("early_compile", "research_cleanup"),
-    "migration_plan": ("migration_inventory",), "implementation": ("migration_plan",),
-    "goal_prepare": ("implementation",), "coder": ("goal_prepare",),
-    "development_integrate": ("implementation",), "code_cleanup": ("development_integrate",),
-    "target_build": ("code_cleanup",), "code_review": ("target_build",),
-    "acceptance_preflight": ("code_review",), "acceptance_build": ("acceptance_preflight",),
-    "client_smoke": ("acceptance_build",), "final_cleanup": ("client_smoke",),
-    "delivery": ("final_cleanup",),
-    "artifact_test_execute": ("environment",), "artifact_test_report": ("artifact_test_execute",),
-    "skill_lookup": ("environment",), "platform_diff": ("skill_lookup",), "java_diff": ("skill_lookup",),
-    "platform_skill_review": ("platform_diff",), "java_skill_review": ("java_diff",),
-    "skill_publish": ("platform_skill_review", "java_skill_review"),
+    "source": (),
+    "environment": ("source",),
+    "probe_prepare": ("environment",),
+    "probe_adapter": ("probe_prepare",),
+    "probe_validate": ("probe_adapter",),
+    "probe_lock": ("probe_prepare",),
+    "codemod_prepare": ("source", "environment"),
+    "architect": ("codemod_prepare",),
+    "compile_inventory": ("architect",),
+    "plan_lock": ("compile_inventory",),
+    "coder": ("plan_lock",),
+    "target_integrate_build": ("coder",),
+    "target_verify": ("target_integrate_build", "probe_lock"),
+    "code_review": ("target_verify",),
+    "delivery": ("code_review",),
+    "artifact_test_report": ("target_verify",),
+    "skill_lookup": ("environment",),
+    "skill_diff": ("skill_lookup",),
+    "skill_review": ("skill_diff",),
+    "skill_publish": ("skill_review",),
     SUPERVISOR_STAGE: (),
 }
-NEXT_STAGE = {**dict(zip(MAIN_STAGES, MAIN_STAGES[1:])), "final_cleanup": "target_build"}
+NEXT_STAGE = dict(zip(MAIN_STAGES, MAIN_STAGES[1:]))
 
 
 def agent_model_policy(version=None, stage=None, model_policy=None):
@@ -112,12 +110,13 @@ class WorkflowDefinition:
     request: dict
     version: int = WORKFLOW_VERSION
 
-    def to_dict(self):
+    def to_dict(self, *, include_probe_stages: bool = True):
         if type(self.version) is not int or self.version != WORKFLOW_VERSION:
             raise ValueError(f"ModPort 2.0.0 supports only workflow_version={WORKFLOW_VERSION}")
         mode = self.request.get("workflow_mode", "migration")
         scope = self.request.get("validation_scope", "full")
         full = mode == "migration" and scope == "full"
+        use_probe = include_probe_stages and (mode == "artifact_verification" or full)
         model, effort = agent_model_policy()
 
         base_vpolicy = {
@@ -129,7 +128,14 @@ class WorkflowDefinition:
         if mode == "artifact_verification":
             main, early = list(ARTIFACT_VERIFICATION_STAGES), []
             deps = {s: (() if i == 0 else (main[i - 1],)) for i, s in enumerate(main)}
-            stage_list, next_stage = [*main, SUPERVISOR_STAGE], dict(zip(main, main[1:]))
+            if use_probe:
+                for ps in PROBE_STAGES:
+                    deps[ps] = tuple(DEPENDENCIES[ps])
+                deps["target_verify"] = ("environment", "probe_lock")
+                stage_list = [*main, *PROBE_STAGES, SUPERVISOR_STAGE]
+            else:
+                stage_list = [*main, SUPERVISOR_STAGE]
+            next_stage = dict(zip(main, main[1:]))
             validation_policy = {"scope": "artifact_verification", "required_checks": ["manifest_alignment", "neoforge_server_probe", "neoforge_client_probe"], "deferred_checks": ["full_mod_behavior_equivalence"], "required_behavior_completion": False, **base_vpolicy}
         elif mode == "skill_generation":
             main, early = list(SKILL_GENERATION_STAGES), ["source", "environment"]
@@ -137,22 +143,14 @@ class WorkflowDefinition:
             stage_list, next_stage = [*main, SUPERVISOR_STAGE], dict(zip(main, main[1:]))
             validation_policy = {"scope": "skill_generation", "required_checks": [], "deferred_checks": [], "acceptance_status": "unverified"}
         else:
-            deferred = set() if full else {"acceptance_build", "client_smoke", "final_cleanup"}
-            early = [s for s in EARLY_STAGES if s not in deferred]
-            main = [s for s in MAIN_STAGES if s not in deferred]
-            deps = {s: tuple(DEPENDENCIES[s]) for s in STAGE_IDS if s in main or s in SUPPORT_STAGES}
-            if not _exact_scan_versions(self.request):
-                deps.update(
-                    background=("source",), preparation=("background",), environment=("preparation",),
-                    skill_resolve=("environment",), mod_scan=("skill_resolve",), codemod=("mod_scan",),
-                )
-            if not full:
-                deps.update(
-                    target_build=("code_cleanup",), acceptance_preflight=("code_review",),
-                    delivery=("acceptance_preflight",),
-                )
-            next_stage = {**dict(zip(main, main[1:])), **({"final_cleanup": "target_build"} if full else {})}
-            stage_list = tuple(dict.fromkeys([*main, "goal_prepare", "coder", SUPERVISOR_STAGE]))
+            early = list(EARLY_STAGES)
+            main = list(MAIN_STAGES)
+            included = tuple(dict.fromkeys([*main, *(PROBE_STAGES if use_probe else ()), SUPERVISOR_STAGE]))
+            deps = {s: tuple(DEPENDENCIES[s]) for s in included}
+            if not use_probe:
+                deps["target_verify"] = ("target_integrate_build",)
+            next_stage = dict(zip(main, main[1:]))
+            stage_list = included
             req_checks = ["manifest_alignment", "neoforge_server_probe", "neoforge_client_probe"] if full else ["manifest_alignment", "target_compile", "target_package"]
             def_checks = ["full_mod_behavior_equivalence"] if full else ["neoforge_server_probe", "neoforge_client_probe", "target_gametests", "full_mod_behavior_equivalence"]
             validation_policy = {"scope": scope, "required_checks": req_checks, "deferred_checks": def_checks, **base_vpolicy}
@@ -161,7 +159,7 @@ class WorkflowDefinition:
             {"stage_id": s, "handler_id": f"modport.{s}", "depends_on": list(deps.get(s, DEPENDENCIES.get(s, ()))), "agent": s in AGENT_STAGES}
             for s in stage_list
         ]
-        result = {
+        return {
             "format_version": FORMAT_VERSION, "workflow_type": "modport." + mode,
             "workflow_version": WORKFLOW_VERSION, "request": self.request,
             "stages": stages, "main_stages": main, "early_stages": early, "next_stage": next_stage,
@@ -188,13 +186,6 @@ class WorkflowDefinition:
                 "independent_of_liveness_watchdog": True,
             },
         }
-        if full:
-            result["final_cleanup_policy"] = {
-                "enabled": True, "once_per_run": True, "after_stage": "client_smoke",
-                "reverify_stages": ["target_build", "code_review", "acceptance_preflight", "acceptance_build", "client_smoke", "delivery"],
-                "revalidation": "deterministic_hard_gates", "independent_review": True,
-            }
-        return result
 
     def sha256(self):
         return digest(self.to_dict())
@@ -204,8 +195,6 @@ def compile_migration_workflow(request: MigrationRequest, *, version: int | None
     request.validate()
     if version is not None and (type(version) is not int or version != WORKFLOW_VERSION):
         raise ValueError(f"ModPort 2.0.0 supports only workflow_version={WORKFLOW_VERSION}")
-    if request.budget.max_seconds is None:
-        raise ValueError("Progress-supervised Runs require a finite overall max_seconds budget")
     return WorkflowDefinition(request.to_dict(), version=WORKFLOW_VERSION)
 
 
@@ -220,9 +209,12 @@ def validate_frozen_definition(header):
     canonical_request = request.to_dict()
     if canonical_request != dict(request_value):
         raise ValueError("frozen request is not canonical")
-    current = compile_migration_workflow(request).to_dict()
+    current = WorkflowDefinition(canonical_request, version=WORKFLOW_VERSION).to_dict(include_probe_stages=True)
     current["request"] = canonical_request
+    compat_pre_probe = WorkflowDefinition(canonical_request, version=WORKFLOW_VERSION).to_dict(include_probe_stages=False)
+    compat_pre_probe["request"] = canonical_request
     version = source.get("workflow_version")
-    if type(version) is not int or version != WORKFLOW_VERSION or dict(source) != current:
+    source_dict = dict(source)
+    if type(version) is not int or version != WORKFLOW_VERSION or (source_dict != current and source_dict != compat_pre_probe):
         raise ValueError("only the current workflow definition (v1) is supported by this host")
-    return current
+    return source_dict

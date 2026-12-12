@@ -15,8 +15,8 @@ from modport.triad_contracts import AGENT_ROLES, STEPS, expected_roles_for_mode
 class TriadTestrunContractTests(unittest.TestCase):
     def test_all_workflow_modes_pass_true_testrun_with_rework_and_zero_diagnostics(self) -> None:
         cases = [
-            ("migration", "full", True, 2),
-            ("migration", "full", False, 2),
+            ("migration", "full", True, 1),
+            ("migration", "full", False, 1),
             ("migration", "compile_package", True, 1),
             ("migration", "compile_package", False, 1),
             ("artifact_verification", "artifact_verification", True, 0),
@@ -35,6 +35,31 @@ class TriadTestrunContractTests(unittest.TestCase):
                     modport_migration_workflow,
                     req,
                     expected_roles=expected_roles_for_mode(mode, scope, exact),
+                    mock_steps=True,
+                    exercise_rework=True,
+                )
+                self.assertEqual("succeeded", res.status, f"diagnostics={res.diagnostics}")
+                self.assertEqual([], res.diagnostics)
+                self.assertGreaterEqual(res.rework_count, expected_min_reworks)
+                if mode == "migration":
+                    arch_sessions = {n.session_id for n in res.nodes if n.role == "architect"}
+                    self.assertEqual(1, len(arch_sessions), f"architect phases must share 1 session: {arch_sessions}")
+
+    def test_candidate_handoff_fast_forward_passes_testrun_with_rework_and_zero_diagnostics(self) -> None:
+        for scope, expected_min_reworks in (("full", 1), ("compile_package", 1)):
+            with self.subTest(validation_scope=scope):
+                req = {
+                    "run_id": f"dryrun-handoff-{scope}",
+                    "workflow_mode": "migration",
+                    "validation_scope": scope,
+                    "exact_scan_versions": True,
+                    "handoff_candidate": True,
+                    "max_rework_rounds": 4,
+                }
+                res = testrun_workflow(
+                    modport_migration_workflow,
+                    req,
+                    expected_roles=expected_roles_for_mode("migration", scope, True, handoff_candidate=True),
                     mock_steps=True,
                     exercise_rework=True,
                 )
@@ -142,19 +167,19 @@ class TriadTestrunContractTests(unittest.TestCase):
         self.assertTrue(any(d.code == "broken_handoff" and "requires_git_commit" in d.message for d in res.diagnostics), res.diagnostics)
 
     def test_negative_lost_session_continuity_on_reworkable_role_is_caught(self) -> None:
-        orig_pdiff = AGENT_ROLES["platform_diff"]
+        orig_sdiff = AGENT_ROLES["skill_diff"]
         mutated = Role(
-            orig_pdiff.name,
-            input_schema=orig_pdiff.input_schema,
-            output_schema=orig_pdiff.output_schema,
-            declared_artifacts=orig_pdiff.declared_artifacts,
-            consumed_artifacts=orig_pdiff.consumed_artifacts,
-            produces_git_commit=orig_pdiff.produces_git_commit,
-            requires_git_commit=orig_pdiff.requires_git_commit,
+            orig_sdiff.name,
+            input_schema=orig_sdiff.input_schema,
+            output_schema=orig_sdiff.output_schema,
+            declared_artifacts=orig_sdiff.declared_artifacts,
+            consumed_artifacts=orig_sdiff.consumed_artifacts,
+            produces_git_commit=orig_sdiff.produces_git_commit,
+            requires_git_commit=orig_sdiff.requires_git_commit,
             reworkable=True,
             session_mode="new",
         )
-        with patch("modport.sdk_workflows.role_platform_diff", mutated):
+        with patch("modport.sdk_workflows.role_skill_diff", mutated):
             res = testrun_workflow(
                 modport_migration_workflow,
                 {
@@ -168,7 +193,7 @@ class TriadTestrunContractTests(unittest.TestCase):
                 mock_steps=True,
                 exercise_rework=True,
             )
-        self.assertTrue(any(d.code == "lost_session_continuity" and d.role == "platform_diff" for d in res.diagnostics), res.diagnostics)
+        self.assertTrue(any(d.code == "lost_session_continuity" and d.role == "skill_diff" for d in res.diagnostics), res.diagnostics)
 
 
 if __name__ == "__main__":

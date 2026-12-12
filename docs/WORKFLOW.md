@@ -4,7 +4,15 @@ ModPort 按准备、实现、确定性硬门禁与交付四个部分推进一次
 
 ## 准备与规划
 
-提供源码仓库或本地项目，并指定源、目标 Minecraft、加载器和 Java 版本。ModPort 获取源码，解析版本规则并扫描旧 API，完成构建准备与早期目标编译诊断，再结合源树静态清单（`source-manifest.json`）与依赖符号索引生成 `migration_inventory` 与 `migration_plan`。
+提供源码仓库或本地项目，并指定源、目标 Minecraft、加载器和 Java 版本。ModPort 在环境准备阶段即执行只读版本规则扫描（缺少版本对规则时明确标记未完整覆盖）并对照目标 Minecraft/加载器 JAR 字节码核对 `@Mixin` 目标类、成员与描述符（同时覆盖常规迁移与 `handoff_candidate` 交接路径），将结构化确定性提示交付 `architect` 与 `coder`；随后完成构建准备与早期目标编译诊断，再结合源树静态清单（`source-manifest.json`）与依赖符号索引生成 `migration_inventory` 与 `migration_plan`。
+
+### 按目标版本并行准备运行时探针
+
+对于完整迁移（`validation_scope=full`）与独立制品验证（`artifact_verification`），`environment` 完成后立即启动并发子工作流 `probe_prepare_pipeline`，与 `codemod_prepare`、`architect`、`coder` 及集成构建**并行执行**，仅在 `target_verify` 之前等待探针锁定：
+
+- **双层职责隔离**：检查项清单、报告格式、`MODPORT_NEOFORGE_PROBE` 标记/nonce 协议与评分规则固定归宿主所有；调用目标 Minecraft/加载器 API 的探针源码随目标版本适配。
+- **缓存与分支策略**：按 `(target_loader, minecraft_version, loader_version)` 跨 Run 缓存已通过宿主验证的探针。缓存未命中时，对 NeoForge 26.x 目标优先在干净 MDK 空项目中编译并验证宿主模板；模板失败或目标为非 26.x 版本时，在隔离空工作区（不可见被迁移模组代码、独立会话）拉起 `probe_adapter` 代理按固定契约修改或编写，最多尝试 10 次，耗尽后提前挂起并报告宿主探针问题。
+- **宿主验证与反例检测**：探针须在空 MDK 中编译通过、基线服务端/客户端运行通过并抵达 `TitleScreen`，且须检出宿主注入的反例缺陷（缺失期望模组，以及宿主反例模组 `modport_negctrl` 的无有效方块实体、异常物品、未绑定菜单、控件重叠与渲染异常）；反例模组与目标版本不兼容时如实标记为未验证，不计作通过。验证通过后锁定至宿主只读目录 `artifacts/harness-wiring/locked-probe` 供 `target_verify` 使用。
 
 ## 实现、集成与审查
 

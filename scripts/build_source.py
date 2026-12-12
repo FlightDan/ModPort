@@ -20,6 +20,7 @@ PROJECT_FILES = (
     'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
     'desktop/package.json', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/i18n.cjs', 'desktop/updates.cjs',
     'scripts/build_source.py', 'scripts/build_desktop.py',
+    'scripts/lint_repo_invariants.py', 'scripts/run_robustness.py',
     'docs/README.md', 'docs/WORKFLOW.md', 'docs/EVIDENCE_PROTOCOL.md',
     'docs/DESKTOP.md', 'docs/BUILDING.md', 'docs/WIKI_KNOWLEDGE.md',
 )

@@ -16,9 +16,11 @@ class WorkflowTests(unittest.TestCase):
         definition = compile_migration_workflow(request).to_dict()
         self.assertEqual(definition['format_version'], 2)
         self.assertEqual(definition['budget']['max_rework_rounds'], 10)
-        self.assertTrue(set(STAGE_IDS).issubset(set(ALL_WORKFLOW_ROLES) | {'development'}))
-        for required_role in ('source', 'environment', 'implementation', 'coder', 'development_integrate', 'code_review', 'target_build', 'delivery', 'supervisor'):
+        self.assertTrue(set(STAGE_IDS).issubset(set(ALL_WORKFLOW_ROLES)))
+        for required_role in ('source', 'environment', 'codemod_prepare', 'architect', 'compile_inventory', 'plan_lock', 'coder', 'target_integrate_build', 'target_verify', 'code_review', 'delivery', 'supervisor'):
             self.assertIn(required_role, ALL_WORKFLOW_ROLES)
+        for retired_role in ('research_cleanup', 'background', 'env_prepare', 'migration_plan', 'goal_prepare', 'code_cleanup', 'final_cleanup', 'escalation_audit'):
+            self.assertNotIn(retired_role, ALL_WORKFLOW_ROLES)
         self.assertNotIn('agent_dispatcher', str(definition))
         self.assertNotIn('build_test_loop', STAGE_IDS)
         self.assertNotIn('contract_review_freeze', STAGE_IDS)
@@ -30,9 +32,9 @@ class WorkflowTests(unittest.TestCase):
                 visit(dependency, stack + [stage])
         for stage in STAGE_IDS:
             visit(stage, [])
-        self.assertIn('target_build', MAIN_STAGES)
-        self.assertNotIn('target_build', AGENT_STAGES)
-        self.assertNotIn('acceptance_build', AGENT_STAGES)
+        self.assertIn('target_integrate_build', MAIN_STAGES)
+        self.assertNotIn('target_integrate_build', AGENT_STAGES)
+        self.assertNotIn('target_verify', AGENT_STAGES)
 
     def test_compile_package_scope_keeps_baseline_suite_and_defers_target_acceptance(self):
         self.assertEqual(1, WORKFLOW_VERSION)
@@ -40,24 +42,23 @@ class WorkflowTests(unittest.TestCase):
                                    validation_scope='compile_package')
         definition = compile_migration_workflow(request).to_dict()
         main = definition['main_stages']
-        for stage in ('acceptance_build', 'client_smoke', 'final_cleanup'):
-            self.assertNotIn(stage, main)
-        self.assertEqual('acceptance_preflight', definition['next_stage']['code_review'])
-        self.assertEqual('delivery', definition['next_stage']['acceptance_preflight'])
+        self.assertNotIn('final_cleanup', main)
+        self.assertEqual('code_review', definition['next_stage']['target_verify'])
+        self.assertEqual('delivery', definition['next_stage']['code_review'])
         self.assertEqual('compile_package', definition['validation_policy']['scope'])
         self.assertEqual(['manifest_alignment', 'target_compile', 'target_package'],
                          definition['validation_policy']['required_checks'])
         self.assertIn('neoforge_server_probe',
                       definition['validation_policy']['deferred_checks'])
-        self.assertIn('target_build', main)
-        self.assertIn('research_cleanup', definition['early_stages'])
-        self.assertEqual(['code_cleanup'], next(row['depends_on'] for row in
-                         definition['stages'] if row['stage_id'] == 'target_build'))
+        self.assertIn('target_integrate_build', main)
+        self.assertIn('architect', definition['early_stages'])
+        self.assertEqual(['coder'], next(row['depends_on'] for row in
+                         definition['stages'] if row['stage_id'] == 'target_integrate_build'))
         self.assertEqual('unverified', definition['validation_policy']['acceptance_status'])
         self.assertEqual(('bailian/deepseek-v4-flash-0731', 'xhigh'),
-                         agent_model_policy(WORKFLOW_VERSION, 'migration_plan'))
+                         agent_model_policy(WORKFLOW_VERSION, 'architect'))
         self.assertEqual({'model': 'bailian/deepseek-v4-flash-0731', 'reasoning_effort': 'xhigh'},
-                         definition['agent_model_policy']['stage_overrides']['migration_plan'])
+                         definition['agent_model_policy']['stage_overrides']['architect'])
 
         default = MigrationRequest('example', 'https://example.invalid/mod.git', '1.21', '26.1')
         self.assertNotIn('validation_scope', default.to_dict())
@@ -90,26 +91,23 @@ class WorkflowTests(unittest.TestCase):
             stage_rule_keys,
         )
 
-        for retired in ('contract_draft', 'contract_revise', 'contract_review', 'gap_research'):
+        for retired in ('contract_draft', 'contract_revise', 'contract_review', 'gap_research', 'research_cleanup', 'background', 'code_cleanup', 'final_cleanup', 'escalation_audit'):
             self.assertNotIn(retired, STAGE_PROMPTS)
 
-        self.assertEqual('weak', stage_protocol_tier('background'))
-        self.assertEqual('weak', stage_protocol_tier('research_cleanup'))
-        self.assertEqual('weak', stage_protocol_tier('code_cleanup'))
+        self.assertEqual(set(STAGE_PROMPTS), {'architect', 'coder', 'code_review', 'probe_adapter', 'skill_diff', 'skill_review', 'supervisor'})
         self.assertEqual('strong', stage_protocol_tier('coder'))
-        self.assertEqual('strong', stage_protocol_tier('migration_plan'))
+        self.assertEqual('strong', stage_protocol_tier('architect'))
         self.assertEqual('strong', stage_protocol_tier('code_review'))
-        self.assertEqual((), stage_rule_keys('background'))
         self.assertEqual(('agent_rules',), stage_rule_keys('coder'))
         self.assertEqual(('agent_rules',), stage_rule_keys('code_review'))
-        self.assertEqual(('evidence_protocol',), stage_rule_keys('platform_diff'))
-        self.assertEqual(('agent_rules', 'evidence_protocol'), stage_rule_keys('migration_plan'))
+        self.assertEqual(('evidence_protocol',), stage_rule_keys('skill_diff'))
+        self.assertEqual(('agent_rules', 'evidence_protocol'), stage_rule_keys('architect'))
 
         for role_name in STAGE_PROMPTS:
             full_prompt = role_prompt_text(role_name)
             self.assertLessEqual(len(full_prompt), 12_000, f'{role_name} prompt exceeded budget')
             self.assertIn('_sdk_rework_feedback', full_prompt)
-            if role_name in ('code_cleanup', 'final_cleanup'):
+            if role_name == 'coder':
                 self.assertIn('code-simplifier/SKILL.md', full_prompt)
             if role_name in READONLY_ROLES:
                 self.assertNotIn('MODPORT_TARGET_RUNTIME_DIR', full_prompt)
@@ -201,11 +199,11 @@ class CompilePackageCompletionTests(unittest.TestCase):
         main_stages = list(self.definition["main_stages"])
         for omitted in ("acceptance_build", "client_smoke", "final_cleanup"):
             self.assertNotIn(omitted, main_stages)
-        for included in ("target_build", "code_review", "acceptance_preflight", "delivery"):
+        for included in ("target_integrate_build", "target_verify", "code_review", "delivery"):
             self.assertIn(included, main_stages)
         stages = {row["stage_id"]: row for row in self.definition["stages"]}
-        self.assertEqual(["code_review"], stages["acceptance_preflight"]["depends_on"])
-        self.assertEqual(["acceptance_preflight"], stages["delivery"]["depends_on"])
+        self.assertEqual(["target_integrate_build"], stages["target_verify"]["depends_on"])
+        self.assertEqual(["code_review"], stages["delivery"]["depends_on"])
 
     def test_compile_package_execution_omits_runtime_probes_and_settles_unverified(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -214,11 +212,10 @@ class CompilePackageCompletionTests(unittest.TestCase):
             done = ops.run(self.request, run_dir=root, run_id="cp-e2e-1")
             self.assertEqual("succeeded", done.status)
             tasks = set(done.snapshot["tasks"])
-            self.assertIn("acceptance_preflight", tasks)
+            self.assertIn("target_verify", tasks)
             self.assertIn("delivery", tasks)
-            self.assertNotIn("acceptance_build", tasks)
-            self.assertNotIn("client_smoke", tasks)
             self.assertNotIn("final_cleanup", tasks)
+            self.assertEqual("unverified", done.snapshot["tasks"]["delivery"]["attempts"][-1]["result"]["value"]["outputs"]["status"])
 
     def test_delivery_succeeds_without_server_or_client_probe_reports_when_hard_gates_pass(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -228,7 +225,7 @@ class CompilePackageCompletionTests(unittest.TestCase):
                 source={"mod_id": "example", "target_minecraft": "26.1.2"},
                 env={"minecraft_version": "26.1.2"},
                 build={"status": "passed"},
-                preflight={"status": "passed"},
+                verify={"preflight_status": "passed", "alignment_status": "passed", "server_probe_status": "unverified", "client_probe_status": "unverified"},
             )
             self.assertEqual("unverified", res["status"])
             self.assertEqual("passed", res["hard_gates_status"])
@@ -239,21 +236,22 @@ class CompilePackageCompletionTests(unittest.TestCase):
             self.assertTrue((root / "artifacts/packages/build/libs/example-1.0.jar").is_file())
 
     def test_delivery_fails_when_jar_missing_or_manifest_alignment_fails(self) -> None:
+        ver_ok = {"preflight_status": "passed", "alignment_status": "passed", "server_probe_status": "unverified", "client_probe_status": "unverified"}
         with TemporaryDirectory() as tmp:
             _root, ctx = self._prepare_delivery_ctx(Path(tmp) / "no-jar", with_valid_jar=True, align_status="passed")
             (ctx.workspace / ".modport/in/packaged-jars.json").write_text('{"jars": []}', encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "manifest_alignment_failed|No deliverable JAR|jar_missing"):
-                step_delivery.fn(ctx, source={"mod_id": "example"}, env={}, build={}, preflight={"status": "passed"})
+                step_delivery.fn(ctx, source={"mod_id": "example"}, env={}, build={}, verify=ver_ok)
 
         with TemporaryDirectory() as tmp:
             _root, ctx = self._prepare_delivery_ctx(Path(tmp) / "bad-align", with_valid_jar=True, align_status="failed")
             with self.assertRaisesRegex(RuntimeError, "manifest_alignment_failed"):
-                step_delivery.fn(ctx, source={"mod_id": "example"}, env={}, build={}, preflight={"status": "passed"})
+                step_delivery.fn(ctx, source={"mod_id": "example"}, env={}, build={}, verify=ver_ok)
 
         with TemporaryDirectory() as tmp:
             _root, ctx = self._prepare_delivery_ctx(Path(tmp) / "bad-jar", with_valid_jar=False, align_status="passed")
             with self.assertRaisesRegex(RuntimeError, "manifest_alignment_failed"):
-                step_delivery.fn(ctx, source={"mod_id": "example"}, env={}, build={}, preflight={"status": "passed"})
+                step_delivery.fn(ctx, source={"mod_id": "example"}, env={}, build={}, verify=ver_ok)
 
 
 # --- Source: test_retry_policy.py ---
@@ -316,10 +314,53 @@ import sys
 import time
 from types import SimpleNamespace
 import unittest
-from modport.execution_budget import SDK_LEASE_SECONDS, deadline_budget, remaining_timeout
+from modport.execution_budget import (
+    SDK_LEASE_SECONDS,
+    apply_unlimited_budget,
+    deadline_budget,
+    is_unlimited_budget,
+    parse_unlimited_budget_flag,
+    remaining_timeout,
+    unlimited_budget_from_env,
+)
 from modport.handlers import _remaining_timeout
 
 class ExecutionBudgetTests(unittest.TestCase):
+    def test_unlimited_budget_helpers_and_workflow_compilation(self):
+        import os
+        from unittest.mock import patch
+
+        for raw, expected in (
+            (None, False), (False, False), (True, True),
+            ("", False), ("0", False), ("false", False), ("no", False), ("off", False),
+            ("1", True), ("true", True), ("TRUE", True), ("yes", True), ("on", True),
+        ):
+            self.assertEqual(parse_unlimited_budget_flag(raw), expected)
+        for bad in ("maybe", "2", 1, []):
+            with self.assertRaises(ValueError):
+                parse_unlimited_budget_flag(bad)
+
+        with patch.dict(os.environ, {"MODPORT_UNLIMITED_BUDGET": "1"}, clear=False):
+            self.assertTrue(unlimited_budget_from_env())
+        with patch.dict(os.environ, {"MODPORT_UNLIMITED_BUDGET": "0"}, clear=False):
+            self.assertFalse(unlimited_budget_from_env())
+
+        base = Budget(max_seconds=3600, max_tokens=50000, max_agent_assignments=12, max_rework_rounds=9, execution_max_attempts=4)
+        self.assertFalse(is_unlimited_budget(base))
+        unlimited = apply_unlimited_budget(base)
+        self.assertTrue(is_unlimited_budget(unlimited))
+        self.assertIsNone(unlimited.max_seconds)
+        self.assertIsNone(unlimited.max_tokens)
+        self.assertIsNone(unlimited.max_agent_assignments)
+        self.assertEqual((unlimited.max_rework_rounds, unlimited.execution_max_attempts), (9, 4))
+
+        req = MigrationRequest("example", "https://example.invalid/mod.git", "1.21", "26.1", budget=apply_unlimited_budget(Budget()))
+        definition = compile_migration_workflow(req).to_dict()
+        self.assertIsNone(definition["budget"]["max_seconds"])
+        self.assertIsNone(definition["budget"]["max_tokens"])
+        self.assertIsNone(definition["budget"]["max_agent_assignments"])
+        self.assertEqual((definition["budget"]["max_rework_rounds"], definition["budget"]["execution_max_attempts"]), (10, 3))
+
     def test_absolute_deadline_api_applies_reserve_once_and_bounds_remaining_timeout(self):
         budget = deadline_budget(
             run_deadline=180.0, stage_deadline=200.0, settlement_reserve=30.0)

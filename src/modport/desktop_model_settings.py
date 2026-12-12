@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, field_validator, model_validator
 
+from .execution_budget import unlimited_budget_from_env
 from .model_policy import (
     CONTEXT_POLICY_ENV,
     context_policy_environment,
@@ -37,7 +38,11 @@ _KEY_ENV = re.compile(PROVIDER_KEY_PREFIX + r"(?:[0-9A-F]{2}){1,48}\Z")
 def provider_key_environment(provider_id: str) -> str:
     if not isinstance(provider_id, str) or not _PROVIDER_ID.fullmatch(provider_id):
         raise ValueError("Invalid provider ID")
-    return {"openai": "OPENAI_API_KEY", "bailian": "BAILIAN_API_KEY"}.get(
+    return {
+        "openai": "OPENAI_API_KEY",
+        "bailian": "BAILIAN_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+    }.get(
         provider_id, PROVIDER_KEY_PREFIX + provider_id.encode("ascii").hex().upper()
     )
 
@@ -94,7 +99,7 @@ class _ProviderSpec(BaseModel):
 
     id: StrictStr
     name: StrictStr
-    api_type: Literal["openai", "openai-compatible"]
+    api_type: Literal["openai", "openai-compatible", "anthropic"]
     base_url: StrictStr
     models: list[_ProviderModelSpec] = Field(min_length=1, max_length=64)
 
@@ -239,7 +244,11 @@ def _defaults() -> dict[str, Any]:
         row: dict[str, Any] = {
             "id": identifier,
             "name": settings.get("name", identifier.title()),
-            "api_type": "openai-compatible" if settings.get("npm") == "@ai-sdk/openai-compatible" else "openai",
+            "api_type": (
+                "anthropic"
+                if settings.get("npm") == "@ai-sdk/anthropic"
+                else ("openai-compatible" if settings.get("npm") == "@ai-sdk/openai-compatible" else "openai")
+            ),
             "base_url": settings["options"]["baseURL"],
             "models": models,
         }
@@ -247,7 +256,11 @@ def _defaults() -> dict[str, Any]:
         if isinstance(api_key, str) and api_key.strip() and not (api_key.startswith("{env:") and api_key.endswith("}")):
             row["api_key"] = api_key.strip()
         providers.append(row)
-    return {"providers": validate_providers(providers, allow_keys=True), "model_config": _validate_policy(load_model_config())}
+    return {
+        "providers": validate_providers(providers, allow_keys=True),
+        "model_config": _validate_policy(load_model_config()),
+        "unlimited_budget": unlimited_budget_from_env(),
+    }
 
 
 class ModelSettingsStore:
@@ -273,11 +286,14 @@ class ModelSettingsStore:
             value = json.loads(raw)
         except ValueError as error:
             raise ValueError("Invalid saved model settings") from error
-        if not isinstance(value, dict) or set(value) != {"providers", "model_config"}:
+        if not isinstance(value, dict) or not {"providers", "model_config"} <= set(value) <= {"providers", "model_config", "unlimited_budget"}:
+            raise ValueError("Invalid saved model settings fields")
+        if "unlimited_budget" in value and type(value["unlimited_budget"]) is not bool:
             raise ValueError("Invalid saved model settings fields")
         return {
             "providers": validate_providers(value["providers"], allow_keys=True),
             "model_config": _validate_policy(value["model_config"]),
+            "unlimited_budget": value.get("unlimited_budget", unlimited_budget_from_env()),
         }
 
     @staticmethod
@@ -287,30 +303,50 @@ class ModelSettingsStore:
             row = {key: item for key, item in provider.items() if key != "api_key"}
             row["api_key_configured"] = bool(provider.get("api_key") or os.environ.get(provider_key_environment(provider["id"])))
             providers.append(row)
-        return {"providers": providers, "model_config": value["model_config"]}
+        return {
+            "providers": providers,
+            "model_config": value["model_config"],
+            "unlimited_budget": bool(value.get("unlimited_budget", False)),
+        }
 
     def read(self) -> dict[str, Any]:
         with self._lock:
             return self._public(self._load())
 
+    def _write_settings(self, value: dict[str, Any]) -> None:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(encoded) > MAX_SETTINGS_BYTES:
+            raise ValueError("Model settings exceed their size limit")
+        atomic_write(self.path, encoded, mode=0o600)
+        assert_host_owned(self.path)
+
     def save(self, body: Any) -> dict[str, Any]:
-        if not isinstance(body, dict) or set(body) != {"providers", "model_config"}:
+        if not isinstance(body, dict) or not {"providers", "model_config"} <= set(body) <= {"providers", "model_config", "unlimited_budget"}:
             raise ValueError("Invalid model settings fields")
+        if "unlimited_budget" in body and type(body["unlimited_budget"]) is not bool:
+            raise ValueError("Invalid budget settings fields")
         providers = validate_providers(body["providers"], allow_keys=True)
         policy = _validate_policy(body["model_config"])
         _validate_selections(policy, providers)
         with self._lock, FileLock(self.directory / "settings.lock"):
-            previous = {item["id"]: item for item in self._load()["providers"]}
+            current = self._load()
+            previous = {item["id"]: item for item in current["providers"]}
             for item in providers:
                 if "api_key" not in item and previous.get(item["id"], {}).get("api_key"):
                     item["api_key"] = previous[item["id"]]["api_key"]
-            value = {"providers": providers, "model_config": policy}
-            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            if len(encoded) > MAX_SETTINGS_BYTES:
-                raise ValueError("Model settings exceed their size limit")
-            atomic_write(self.path, encoded, mode=0o600)
-            assert_host_owned(self.path)
+            unlimited = body["unlimited_budget"] if "unlimited_budget" in body else current["unlimited_budget"]
+            value = {"providers": providers, "model_config": policy, "unlimited_budget": unlimited}
+            self._write_settings(value)
             return self._public(value)
+
+    def save_budget_settings(self, body: Any) -> dict[str, bool]:
+        if not isinstance(body, dict) or set(body) != {"unlimited_budget"} or type(body["unlimited_budget"]) is not bool:
+            raise ValueError("Invalid budget settings fields")
+        with self._lock, FileLock(self.directory / "settings.lock"):
+            current = self._load()
+            value = {**current, "unlimited_budget": body["unlimited_budget"]}
+            self._write_settings(value)
+            return {"unlimited_budget": value["unlimited_budget"]}
 
     def runtime_environment(self) -> dict[str, str]:
         """An isolated overlay; never mutate global or active-Run environments."""

@@ -345,6 +345,11 @@ def _workspace_root(root: str | os.PathLike[str]) -> Path:
 def _clean_candidate_revision(root: Path) -> str | None:
     """Return HEAD for a clean Git root, or ``None`` for a non-Git directory."""
 
+    git_marker = root / ".git"
+    if git_marker.is_symlink():
+        raise CodemodSecurityError("symbolic links are not accepted: .git")
+    if not git_marker.exists():
+        return None
     environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
                    'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'}
     git_command = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
@@ -1001,8 +1006,153 @@ def audited_import_rules(*, mode: RuleMode = 'detect-only') -> tuple[CodemodRule
     return tuple(rules)
 
 
+def _singular_datapack_rename_rules(
+    source_identity: VersionIdentity,
+    target_identity: VersionIdentity,
+    workspace: Path,
+    *,
+    mode: RuleMode = "detect-only",
+) -> list[CodemodRule]:
+    """Build explicit 1:1 plural->singular datapack path_rename rules for existing source files."""
+    from .platform_matrix import parse_mc_version_tuple
+
+    def _uses_singular(mc: str) -> bool:
+        nums = parse_mc_version_tuple(mc)
+        return bool(nums) and (nums[0] >= 25 or (nums[0] == 1 and len(nums) >= 2 and nums[1] >= 21))
+
+    if _uses_singular(source_identity.minecraft) or not _uses_singular(target_identity.minecraft):
+        return []
+
+    dir_map = (
+        ("tags/blocks/", "tags/block/"),
+        ("tags/items/", "tags/item/"),
+        ("tags/fluids/", "tags/fluid/"),
+        ("tags/entity_types/", "tags/entity_type/"),
+        ("tags/game_events/", "tags/game_event/"),
+        ("recipes/", "recipe/"),
+        ("loot_tables/", "loot_table/"),
+        ("advancements/", "advancement/"),
+        ("predicates/", "predicate/"),
+        ("item_modifiers/", "item_modifier/"),
+        ("structures/", "structure/"),
+        ("functions/", "function/"),
+    )
+    ev = (
+        RuleEvidence(
+            source="https://www.minecraft.net/en-us/article/minecraft-java-edition-1-21",
+            locator="Minecraft 1.21 datapack directory singularization",
+            supports="MC 1.21+ uses singular datapack directories instead of legacy plural folders",
+        ),
+    )
+    rules: list[CodemodRule] = []
+    seen_srcs: set[str] = set()
+    excluded = _EXCLUDED_DIRECTORIES | {"run", "runs"}
+    for path in sorted(workspace.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(workspace).as_posix()
+        parts = PurePosixPath(rel).parts
+        if any(p in excluded for p in parts):
+            continue
+        if "data" not in parts or "resources" not in parts:
+            continue
+        try:
+            data_idx = parts.index("data")
+        except ValueError:
+            continue
+        if data_idx + 2 >= len(parts):
+            continue
+        prefix_part = "/".join(parts[: data_idx + 2]) + "/"
+        sub_part = "/".join(parts[data_idx + 2 :])
+        for old_sub, new_sub in dir_map:
+            if not sub_part.startswith(old_sub):
+                continue
+            target_rel = prefix_part + new_sub + sub_part[len(old_sub) :]
+            if rel in seen_srcs or (workspace / target_rel).exists():
+                break
+            seen_srcs.add(rel)
+            rid = f"datapack-singular-{len(rules) + 1}"
+            rules.append(CodemodRule(
+                rule_id=rid,
+                kind="path_rename",
+                source_identity=source_identity,
+                target_identity=target_identity,
+                source_value=rel,
+                target_value=target_rel,
+                evidence=ev,
+                mode=mode,
+                limitations=("Rename-only datapack directory update; JSON contents may also require 1.21+ schema updates.",),
+            ))
+            break
+    return rules
+
+
+def loader_transition_rules(
+    source_identity: VersionIdentity,
+    target_identity: VersionIdentity,
+    *,
+    mode: RuleMode = "detect-only",
+    workspace: Path | None = None,
+) -> tuple[CodemodRule, ...]:
+    """Return deterministic import and datapack rename rules for any source/target pair."""
+    rules: list[CodemodRule] = []
+    if source_identity == FORGE_1_20_1 and target_identity == NEOFORGE_26_1_2:
+        rules.extend(audited_import_rules(mode=mode))
+    else:
+        src_l = source_identity.loader.lower()
+        tgt_l = target_identity.loader.lower()
+        same_name_forge_to_neo = (
+            ("net.minecraftforge.eventbus.api.IEventBus", "net.neoforged.bus.api.IEventBus"),
+            ("net.minecraftforge.eventbus.api.SubscribeEvent", "net.neoforged.bus.api.SubscribeEvent"),
+            ("net.minecraftforge.eventbus.api.EventPriority", "net.neoforged.bus.api.EventPriority"),
+            ("net.minecraftforge.eventbus.api.Event", "net.neoforged.bus.api.Event"),
+            ("net.minecraftforge.fml.common.Mod", "net.neoforged.fml.common.Mod"),
+            ("net.minecraftforge.fml.ModList", "net.neoforged.fml.ModList"),
+            ("net.minecraftforge.fml.loading.FMLEnvironment", "net.neoforged.fml.loading.FMLEnvironment"),
+            ("net.minecraftforge.fml.loading.FMLPaths", "net.neoforged.fml.loading.FMLPaths"),
+            ("net.minecraftforge.api.distmarker.Dist", "net.neoforged.api.distmarker.Dist"),
+            ("net.minecraftforge.api.distmarker.OnlyIn", "net.neoforged.api.distmarker.OnlyIn"),
+            ("net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent", "net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent"),
+            ("net.minecraftforge.event.entity.player.PlayerEvent", "net.neoforged.neoforge.event.entity.player.PlayerEvent"),
+            ("net.minecraftforge.registries.DeferredRegister", "net.neoforged.neoforge.registries.DeferredRegister"),
+            ("net.minecraftforge.registries.RegisterEvent", "net.neoforged.neoforge.registries.RegisterEvent"),
+        )
+        pairs: tuple[tuple[str, str], ...] = ()
+        if src_l == "forge" and tgt_l == "neoforge":
+            pairs = same_name_forge_to_neo
+            doc_src = "https://docs.neoforged.net/docs/gettingstarted/"
+        elif src_l == "neoforge" and tgt_l == "forge":
+            pairs = tuple((b, a) for a, b in same_name_forge_to_neo)
+            doc_src = "https://docs.minecraftforge.net/"
+        else:
+            doc_src = ""
+        for old_cls, new_cls in pairs:
+            ev = (
+                RuleEvidence(
+                    source=doc_src,
+                    locator=f"{old_cls} -> {new_cls}",
+                    supports="Package namespace migration between Forge and NeoForge",
+                ),
+            )
+            rules.append(CodemodRule(
+                rule_id=f"loader-import-{old_cls.rsplit('.', 1)[-1].lower()}-{len(rules) + 1}",
+                kind="java_import",
+                source_identity=source_identity,
+                target_identity=target_identity,
+                source_value=old_cls,
+                target_value=new_cls,
+                evidence=ev,
+                mode=mode,
+                limitations=("Import namespace mapping only; method signatures and event buses still require semantic verification.",),
+            ))
+    if workspace is not None and workspace.is_dir():
+        rules.extend(_singular_datapack_rename_rules(source_identity, target_identity, workspace, mode=mode))
+    return tuple(rules)
+
+
 __all__ = [
     "audited_import_rules",
+    "loader_transition_rules",
     "CodemodApplyResult",
     "CodemodChange",
     "CodemodConflictError",

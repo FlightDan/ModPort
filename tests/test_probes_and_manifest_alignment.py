@@ -15,6 +15,7 @@ import unittest
 from zipfile import ZipFile
 
 from modport.manifest_alignment import (
+    MAX_TEXT_FILE_BYTES,
     align_manifests,
     extract_jar_manifest,
     extract_tree_manifest,
@@ -109,6 +110,57 @@ def _jar_entries_26_1(target_files: dict[str, str | bytes]) -> dict[str, str | b
     return jar_entries
 
 class ManifestAlignmentTests(unittest.TestCase):
+    def test_packaged_descriptor_requires_utf8_toml_and_arrays_of_tables(self) -> None:
+        minimal = '[[mods]]\nmodId="demo"\n'
+        invalid = {
+            "duplicate": minimal + 'displayName="Demo"\ndisplayName="Demo"\n',
+            "syntax": minimal + "version=[\n",
+            "encoding": minimal.encode() + b"# \xff\n",
+            "mods table": '[mods]\nmodId="demo"\n',
+            "mixins table": minimal + '[mixins]\nconfig="demo.json"\n',
+            "mods array": 'mods=["demo"]',
+            "mixins array": 'mixins=[{config="demo.json"}, 1]\n' + minimal,
+            "oversized": minimal + "#" * MAX_TEXT_FILE_BYTES,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = Path(tmp) / "demo.jar"
+            for descriptor, version in (("META-INF/neoforge.mods.toml", "1.21.1"), ("META-INF/mods.toml", "1.20.1")):
+                for label, content in {"valid": minimal, **invalid}.items():
+                    with self.subTest(descriptor=descriptor, case=label):
+                        _write_jar(jar, {descriptor: content, "Demo.class": self._build_class_bytes("Demo")})
+                        manifest = extract_jar_manifest(jar)
+                        report = align_manifests({}, {}, manifest, mod_id="demo", target_minecraft=version)
+                        if label == "valid":
+                            self.assertEqual("passed", report["status"], report["errors"])
+                        else:
+                            self.assertEqual([descriptor], manifest["invalid_toml_entries"])
+                            self.assertEqual("failed", report["status"])
+                            violations = {v["code"]: v for v in report["violations"]}
+                            self.assertEqual([descriptor], violations["malformed_mods_toml"]["items"])
+
+    def test_legacy_descriptor_errors_apply_only_to_non_singular_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = Path(tmp) / "demo.jar"
+            _write_jar(jar, {
+                "META-INF/neoforge.mods.toml": '[[mods]]\nmodId="demo"\n',
+                "META-INF/mods.toml": "[",
+                "Demo.class": self._build_class_bytes("Demo"),
+            })
+            manifest = extract_jar_manifest(jar)
+            for version, expected in (("1.21.1", "passed"), ("1.20.1", "failed")):
+                with self.subTest(version=version):
+                    report = align_manifests({}, {}, manifest, mod_id="demo", target_minecraft=version)
+                    self.assertEqual(expected, report["status"], report["errors"])
+
+    def test_source_template_retains_mod_and_mixin_hints_before_expansion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(root, {"src/main/templates/META-INF/neoforge.mods.toml":
+                '[[mods]]\nmodId="${mod_id}"\nversion=${mod_version}\n[[mixins]]\nconfig="demo.json"\n'})
+            manifest = extract_tree_manifest(root, fallback_mod_id="demo")
+            self.assertEqual(["demo"], manifest["declared_mod_ids"])
+            self.assertEqual(["demo.json"], manifest["mixin_configs"])
+
     def test_singular_datapack_version_detection_and_path_normalization(self) -> None:
         self.assertFalse(target_uses_singular_datapacks("1.20.1"))
         self.assertTrue(target_uses_singular_datapacks("1.21"))
@@ -492,6 +544,175 @@ class ManifestAlignmentTests(unittest.TestCase):
             self.assertIn("corrupt_or_empty_png_texture", codes)
             self.assertIn("missing_referenced_texture", codes)
 
+    def test_fabric_tree_manifest_and_jar_remnant_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "fabric-src"
+            _write_files(
+                src,
+                {
+                    "gradle.properties": "mod_id=examplemod\n",
+                    "src/main/resources/fabric.mod.json": json.dumps({
+                        "schemaVersion": 1,
+                        "id": "${mod_id}",
+                        "mixins": [
+                            "examplemod.mixins.json",
+                            {"config": "examplemod.client.mixins.json", "environment": "client"},
+                        ],
+                    }),
+                },
+            )
+            src_manifest = extract_tree_manifest(src, fallback_mod_id="examplemod")
+            self.assertTrue(src_manifest["has_fabric_mod_json"])
+            self.assertEqual(["examplemod"], src_manifest["declared_mod_ids"])
+            self.assertEqual(
+                ["examplemod.mixins.json", "examplemod.client.mixins.json"],
+                src_manifest["mixin_configs"],
+            )
+
+            _write_files(
+                src,
+                {
+                    "src/main/resources/META-INF/neoforge.mods.toml": (
+                        'modLoader="javafml"\n'
+                        'loaderVersion="[1,)"\n'
+                        '[[mods]]\n'
+                        'modId="neodemo"\n'
+                        'version="1.0.0"\n'
+                        '[[mixins]]\n'
+                        'config="neodemo.mixins.json"\n'
+                    ),
+                },
+            )
+            mixed_manifest = extract_tree_manifest(src, fallback_mod_id="examplemod")
+            self.assertTrue(mixed_manifest["has_neoforge_mods_toml"])
+            self.assertTrue(mixed_manifest["has_fabric_mod_json"])
+            self.assertEqual(["neodemo"], mixed_manifest["declared_mod_ids"])
+            self.assertEqual(["neodemo.mixins.json"], mixed_manifest["mixin_configs"])
+
+            bad_jar = root / "fabric-remnant.jar"
+            target_files = _target_fixture_26_1()
+            bad_entries = _jar_entries_26_1(target_files)
+            bad_entries["fabric.mod.json"] = json.dumps({"schemaVersion": 1, "id": "examplemod"})
+            bad_entries["com/example/FabricClientHook.class"] = self._build_class_bytes(
+                "com/example/FabricClientHook",
+                extra_classes=("net/fabricmc/api/EnvType",),
+            )
+            _write_jar(bad_jar, bad_entries)
+            jar_manifest = extract_jar_manifest(bad_jar, fallback_mod_id="examplemod")
+            self.assertEqual(["fabric.mod.json"], jar_manifest["forbidden_fabric_descriptors"])
+            self.assertEqual(
+                ["com/example/FabricClientHook -> net/fabricmc/api/EnvType"],
+                jar_manifest["forbidden_fabric_references"],
+            )
+            report = align_manifests(
+                {},
+                {},
+                jar_manifest,
+                mod_id="examplemod",
+                target_minecraft="26.3",
+            )
+            self.assertEqual("failed", report["status"])
+            codes = {v["code"] for v in report["violations"]}
+            self.assertIn("fabric_descriptor_remnant_in_jar", codes)
+            self.assertIn("fabric_bytecode_remnant_in_jar", codes)
+
+    def test_cross_file_receivers_holder_helpers_and_migrated_domain_declarations_align(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "baseline"
+            dst = root / "worktree"
+            jar = root / "examplemod-26.4.jar"
+            src_files = _source_fixture()
+            src_files["src/main/java/com/example/ExampleMod.java"] = (
+                "package com.example;\n"
+                "public class ExampleMod {\n"
+                "    public static final DeferredRegister<Block> BLOCKS = DeferredRegister.create(BuiltInRegistries.BLOCK, \"examplemod\");\n"
+                "    public static final DeferredRegister<Item> ITEMS = DeferredRegister.create(BuiltInRegistries.ITEM, \"examplemod\");\n"
+                "    public static final DeferredRegister<ParticleType<?>> PARTICLES = DeferredRegister.create(BuiltInRegistries.PARTICLE_TYPE, \"examplemod\");\n"
+                "    public static final DeferredRegister<ArmorMaterial> MATERIALS = DeferredRegister.create(BuiltInRegistries.ARMOR_MATERIAL, \"examplemod\");\n"
+                "    public static final DeferredRegister<Enchantment> ENCHANTMENTS = DeferredRegister.create(BuiltInRegistries.ENCHANTMENT, \"examplemod\");\n"
+                "    public static final Holder<Block> ALPHA = BLOCKS.register(\"alpha_block\", Block::new);\n"
+                "    public static final Holder<Item> BETA = ITEMS.register(\"beta_item\", Item::new);\n"
+                "    public static final Holder<ParticleType<?>> FLAME = PARTICLES.register(\"flame_particle\", ParticleType::new);\n"
+                "    public static final Holder<ArmorMaterial> BONELORD = MATERIALS.register(\"bonelord\", ArmorMaterial::new);\n"
+                "    public static final Holder<ArmorMaterial> WARLOCK = MATERIALS.register(\"warlock_robes\", ArmorMaterial::new);\n"
+                "    public static final Holder<Enchantment> SOUL = ENCHANTMENTS.register(\"soul_snatcher\", Enchantment::new);\n"
+                "}\n"
+            )
+            _write_files(src, src_files)
+
+            target_files = _target_fixture_26_1()
+            target_files.pop("src/main/java/com/example/ExampleMod.java")
+            target_files["src/main/java/com/example/ModRegistries.java"] = (
+                "package com.example;\n"
+                "public class ModRegistries {\n"
+                "    public static final DeferredRegister<Block> BLOCKS = DeferredRegister.create(Registries.BLOCK, \"examplemod\");\n"
+                "    public static final DeferredRegister<Item> ITEMS = DeferredRegister.create(Registries.ITEM, \"examplemod\");\n"
+                "}\n"
+            )
+            target_files["src/main/java/com/example/ModContent.java"] = (
+                "package com.example;\n"
+                "public class ModContent {\n"
+                "    static DeferredHolder<Item, Item> addItem(String name) { return ModRegistries.ITEMS.register(name, Item::new); }\n"
+                "    public static final DeferredHolder<Block, Block> ALPHA = ModRegistries.BLOCKS.register(\n"
+                "        Identifier.fromNamespaceAndPath(\"examplemod\", \"alpha_block\"), Block::new);\n"
+                "    public static final DeferredHolder<Item, Item> BETA = addItem(\"beta_item\");\n"
+                "    public static final ArmorMaterial BONELORD = new ArmorMaterial(25);\n"
+                "    public static final ArmorMaterial WARLOCK = material(\"warlock_robes\", 15);\n"
+                "    public static final ResourceKey<Enchantment> SOUL = ResourceKey.create(\n"
+                "        Registries.ENCHANTMENT, Identifier.fromNamespaceAndPath(\"examplemod\", \"soul_snatcher\"));\n"
+                "    static void onRegister(RegisterEvent event) {\n"
+                "        event.register(Registries.PARTICLE_TYPE, helper -> {\n"
+                "            helper.register(Identifier.fromNamespaceAndPath(\"examplemod\", \"flame_particle\"), new ParticleType());\n"
+                "        });\n"
+                "    }\n"
+                "}\n"
+            )
+            _write_files(dst, target_files)
+            _write_jar(jar, _jar_entries_26_1(target_files))
+
+            src_manifest = extract_tree_manifest(src, fallback_mod_id="examplemod")
+            dst_manifest = extract_tree_manifest(dst, fallback_mod_id="examplemod")
+            jar_manifest = extract_jar_manifest(jar, fallback_mod_id="examplemod")
+            self.assertEqual(["bonelord", "warlock_robes"], src_manifest["static_registrations"]["by_category"]["armor_material"])
+            report = align_manifests(src_manifest, dst_manifest, jar_manifest, mod_id="examplemod", target_minecraft="26.4")
+            self.assertEqual("passed", report["status"], report["violations"])
+
+            # Legacy settled v1 source_manifest snapshots stored ARMOR_MATERIAL under "other".
+            legacy_src = json.loads(json.dumps(src_manifest))
+            legacy_src["static_registrations"]["by_category"]["other"] = legacy_src["static_registrations"]["by_category"].pop("armor_material")
+            legacy_rep = align_manifests(legacy_src, dst_manifest, jar_manifest, mod_id="examplemod", target_minecraft="26.4")
+            self.assertEqual("passed", legacy_rep["status"], legacy_rep["violations"])
+
+            # Bare String constants or unregistered BuiltInRegistries objects must still fail static registration checks.
+            bad_dst = root / "bad_worktree"
+            bad_files = dict(target_files)
+            bad_files["src/main/java/com/example/ModContent.java"] = (
+                "package com.example;\n"
+                "public class ModContent {\n"
+                "    static DeferredHolder<Item, Item> addItem(String name) { return ModRegistries.ITEMS.register(name, Item::new); }\n"
+                "    public static final DeferredHolder<Block, Block> ALPHA = ModRegistries.BLOCKS.register(\"alpha_block\", Block::new);\n"
+                "    public static final DeferredHolder<Item, Item> BETA = addItem(\"beta_item\");\n"
+                "    public static final String BONELORD = \"bonelord\";\n"
+                "    public static final ArmorMaterial WARLOCK = material(\"warlock_robes\", 15);\n"
+                "    public static final ParticleType FLAME_PARTICLE = new ParticleType();\n"
+                "    public static final ResourceKey<Enchantment> SOUL = ResourceKey.create(\n"
+                "        Registries.ENCHANTMENT, Identifier.fromNamespaceAndPath(\"examplemod\", \"soul_snatcher\"));\n"
+                "}\n"
+            )
+            _write_files(bad_dst, bad_files)
+            bad_rep = align_manifests(
+                src_manifest,
+                extract_tree_manifest(bad_dst, fallback_mod_id="examplemod"),
+                jar_manifest,
+                mod_id="examplemod",
+                target_minecraft="26.4",
+            )
+            self.assertEqual("failed", bad_rep["status"])
+            missing_items = next(v["items"] for v in bad_rep["violations"] if v["code"] == "missing_static_registration")
+            self.assertEqual(["bonelord", "flame_particle"], missing_items)
+
 
 # --- Source: test_neoforge_probe.py ---
 import json
@@ -516,36 +737,50 @@ from modport.neoforge_probe import (
     stage_probe_support,
 )
 
+def _find_cached_26_x_toolchain(repo_root: Path, mc_prefix: str) -> tuple[Path, list[Path]] | None:
+    cache_roots = [repo_root / "cache"]
+    runs_dir = repo_root / "runs"
+    if runs_dir.is_dir():
+        for run_p in sorted(runs_dir.iterdir()):
+            cand = run_p / "runtime-storage" / "cache"
+            if cand.is_dir():
+                cache_roots.append(cand)
+    for cache_root in cache_roots:
+        if not cache_root.is_dir():
+            continue
+        javacs = sorted(cache_root.glob("gradle/*/jdks/*25*/bin/javac"))
+        if not javacs:
+            continue
+        mc_jars = sorted((cache_root / "projects").rglob(f"minecraft-patched-{mc_prefix}*-merged.jar"))
+        if not mc_jars:
+            mc_jars = sorted((cache_root / "minecraft").rglob(f"minecraft-patched-{mc_prefix}*-merged.jar"))
+        if not mc_jars:
+            continue
+        dep_patterns = (
+            f"neoforge-{mc_prefix}*-universal.jar",
+            "loader-*.jar",
+            "bus-*.jar",
+            "mergetool-*.jar",
+            "jspecify-*.jar",
+            "datafixerupper-*.jar",
+            "fastutil-*.jar",
+            "brigadier-*.jar",
+            "netty-buffer-*.jar",
+            "netty-common-*.jar",
+            "asm-9*.jar",
+            "joml-*.jar",
+        )
+        jars = [mc_jars[0]]
+        for pattern in dep_patterns:
+            matches = sorted(cache_root.glob(f"gradle/*/caches/modules-2/**/{pattern}"))
+            if matches:
+                jars.append(matches[-1])
+        return javacs[0], jars
+    return None
+
+
 def _find_cached_26_1_toolchain(repo_root: Path) -> tuple[Path, list[Path]] | None:
-    cache_root = repo_root / "cache"
-    if not cache_root.is_dir():
-        return None
-    javacs = sorted(cache_root.glob("gradle/*/jdks/imported-25*/bin/javac"))
-    if not javacs:
-        return None
-    mc_jars = sorted((cache_root / "projects").rglob("minecraft-patched-26.1*-merged.jar"))
-    if not mc_jars:
-        return None
-    dep_patterns = (
-        "neoforge-26.1*-universal.jar",
-        "loader-11*.jar",
-        "bus-8*.jar",
-        "mergetool-2*.jar",
-        "jspecify-*.jar",
-        "datafixerupper-*.jar",
-        "fastutil-*.jar",
-        "brigadier-*.jar",
-        "netty-buffer-*.jar",
-        "netty-common-*.jar",
-        "asm-9*.jar",
-        "joml-*.jar",
-    )
-    jars = [mc_jars[0]]
-    for pattern in dep_patterns:
-        matches = sorted(cache_root.glob(f"gradle/*/caches/modules-2/**/{pattern}"))
-        if matches:
-            jars.append(matches[0])
-    return javacs[0], jars
+    return _find_cached_26_x_toolchain(repo_root, "26.1")
 
 class NeoForgeProbeTests(unittest.TestCase):
     def test_stage_probe_support_and_init_script_without_tabs(self) -> None:
@@ -561,7 +796,7 @@ class NeoForgeProbeTests(unittest.TestCase):
             self.assertNotIn("\t", (host_dir / "src/modport/probe/ModPortProbeClient.java").read_text(encoding="utf-8"))
             for token in ("ProbeNetworkInspector", "loadStatic", "handleUpdateTag", "StreamCodec"):
                 self.assertIn(token, PROBE_SERVER_JAVA)
-            for token in ("MenuScreens.getScreenFactory", "widget_overlap", "slot_overlap", "GuiGraphicsExtractor"):
+            for token in ("getScreenFactory", "getConstructor", "widget_overlap", "slot_overlap", "GuiGraphicsExtractor"):
                 self.assertIn(token, PROBE_CLIENT_JAVA)
             self.assertNotIn("\t", PROBE_SERVER_JAVA)
             self.assertNotIn("\t", PROBE_CLIENT_JAVA)
@@ -630,10 +865,65 @@ class NeoForgeProbeTests(unittest.TestCase):
             "[main/WARN] [minecraft/ModelBakery]: Unable to load model: 'examplemod:item/missing#inventory'",
             "[main/ERROR] [other]: Parsing error loading recipe othermod:unrelated",
             "[Render thread/ERROR]: Uncaught exception in thread \"Render thread\"",
+            "[modloading-worker-1/ERROR]: Failed to create mod instance. ModID: examplemod",
+            "Caused by: org.spongepowered.asm.mixin.injection.throwables.InjectionError: Critical injection failure: hookPlayStatic",
         ])
         errors = scan_log_resource_errors(noisy_log, ["examplemod"])
-        self.assertEqual(3, len(errors))
+        self.assertEqual(5, len(errors))
         self.assertFalse(any("othermod:unrelated" in row for row in errors))
+        self.assertTrue(any("Failed to create mod instance" in row for row in errors))
+        self.assertTrue(any("Critical injection failure" in row for row in errors))
+
+    def test_summarize_probe_result_reports_actual_client_stages_seen(self) -> None:
+        from modport.neoforge_probe import _summarize_probe_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run"
+            ws = Path(tmp) / "ws"
+            root.mkdir()
+            ws.mkdir()
+            absent = _summarize_probe_result(
+                root=root,
+                workspace=ws,
+                execution_id="exec-client",
+                side="client",
+                nonce="n1",
+                expected_mods=["examplemod"],
+                completed=subprocess.CompletedProcess(["gradle"], 1, "Failed to create mod instance"),
+                timed_out=False,
+                log_path=root / "logs" / "neoforge-client-probe.log",
+                include_client_diagnostics=True,
+            )
+            self.assertEqual([], absent["client_stages_seen"])
+
+            diag_lines = "\n".join([
+                "MODPORT_CLIENT_STATE " + json.dumps({
+                    "schema_version": 1, "kind": "client_diagnostic", "execution_id": "exec-client",
+                    "sequence": 0, "elapsed_ms": 5, "stage_elapsed_ms": 5, "stage": "startup",
+                    "screen": "", "overlay": "", "world_present": False, "player_present": False,
+                    "last_test": "", "error_code": "", "detail": "",
+                }),
+                "MODPORT_CLIENT_STATE " + json.dumps({
+                    "schema_version": 1, "kind": "client_diagnostic", "execution_id": "exec-client",
+                    "sequence": 1, "elapsed_ms": 25, "stage_elapsed_ms": 10, "stage": "title",
+                    "screen": "net.minecraft.client.gui.screens.TitleScreen", "overlay": "",
+                    "world_present": False, "player_present": False,
+                    "last_test": "", "error_code": "", "detail": "",
+                }),
+            ])
+            partial = _summarize_probe_result(
+                root=root,
+                workspace=ws,
+                execution_id="exec-client",
+                side="client",
+                nonce="n1",
+                expected_mods=["examplemod"],
+                completed=subprocess.CompletedProcess(["gradle"], 1, diag_lines),
+                timed_out=False,
+                log_path=root / "logs" / "neoforge-client-probe.log",
+                include_client_diagnostics=True,
+            )
+            self.assertEqual(["startup", "title"], partial["client_stages_seen"])
 
     def test_probes_invoke_root_qualified_gradle_tasks(self) -> None:
         from unittest.mock import patch
@@ -675,11 +965,11 @@ class NeoForgeProbeTests(unittest.TestCase):
             self.assertNotIn("runClient", client_cmd)
 
 class CachedNeoForgeToolchainProbeTests(unittest.TestCase):
-    def test_probe_templates_compile_against_cached_neoforge_26_1_with_jdk_25(self) -> None:
+    def _assert_probe_templates_compile(self, mc_prefix: str) -> None:
         repo_root = Path(__file__).resolve().parents[1]
-        toolchain = _find_cached_26_1_toolchain(repo_root)
+        toolchain = _find_cached_26_x_toolchain(repo_root, mc_prefix)
         if toolchain is None:
-            self.skipTest("Cached JDK 25 / NeoForge 26.1 jars are not present on this host")
+            self.skipTest(f"Cached JDK 25 / NeoForge {mc_prefix} jars are not present on this host")
         javac, jars = toolchain
         cp = ":".join(str(jar) for jar in jars)
         with tempfile.TemporaryDirectory() as tmp:
@@ -715,6 +1005,15 @@ class CachedNeoForgeToolchainProbeTests(unittest.TestCase):
             self.assertEqual(0, result.returncode, msg=result.stdout + "\n" + result.stderr)
             self.assertTrue((out_dir / "modport/probe/ModPortProbeMod.class").is_file())
             self.assertTrue((out_dir / "modport/probe/ModPortProbeClient.class").is_file())
+
+    def test_probe_templates_compile_against_cached_neoforge_26_1_with_jdk_25(self) -> None:
+        self._assert_probe_templates_compile("26.1")
+
+    def test_probe_templates_compile_against_cached_neoforge_26_3_with_jdk_25(self) -> None:
+        self._assert_probe_templates_compile("26.3")
+
+    def test_probe_templates_compile_against_cached_neoforge_26_4_with_jdk_25(self) -> None:
+        self._assert_probe_templates_compile("26.4")
 
 
 # --- Source: test_source_compile_probe.py ---
@@ -1174,7 +1473,7 @@ while True: time.sleep(1)
             existing_display.terminate()
             existing_display.wait(timeout=5)
         self.addCleanup(clean_existing)
-        result = self.run_wrapper('import os,sys; assert os.environ["DISPLAY"]==":4321"; assert os.stat(os.environ["XDG_RUNTIME_DIR"]).st_mode & 0o777 == 0o700; sys.exit(7)')
+        result = self.run_wrapper('import os,sys; assert os.environ["DISPLAY"]==":4321"; assert "SDL_VIDEO_FORCE_EGL" not in os.environ; assert "CI" not in os.environ; assert os.stat(os.environ["XDG_RUNTIME_DIR"]).st_mode & 0o777 == 0o700; sys.exit(7)')
         self.assertEqual(result.returncode, 7, result.stderr)
         value = parse_environment_report(result.stdout, 'launch-1')
         self.assertFalse(value['display_owned'])
@@ -1197,10 +1496,33 @@ while True: time.sleep(1)
     def test_owned_display_cleanup_and_diagnostic(self):
         from modport.client_harness import parse_environment_report
         self.fake_display()
-        result = self.run_wrapper('import os; assert os.environ["DISPLAY"]==":77"')
+        result = self.run_wrapper('import os; assert os.environ["DISPLAY"]==":77"; assert os.environ.get("SDL_VIDEO_FORCE_EGL")=="1"; assert os.environ.get("CI")=="true"')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(parse_environment_report(result.stdout, 'launch-1')['display_owned'])
         self.assert_display_gone()
+        self.environment['SDL_VIDEO_FORCE_EGL'] = '0'
+        override = self.run_wrapper('import os; assert os.environ["DISPLAY"]==":77"; assert os.environ.get("SDL_VIDEO_FORCE_EGL")=="0"; assert os.environ.get("CI")=="true"')
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assert_display_gone()
+
+    def test_owned_display_reaps_hung_post_crash_modal_without_workload_timeout(self):
+        import time
+        from modport.client_harness import parse_environment_report
+
+        self.fake_display()
+        started = time.monotonic()
+        result = self.run_wrapper(
+            'import sys, time; print("#@!@# Game crashed! Crash report saved to: #@!@# /workspace/run/crash.txt", flush=True); time.sleep(60)',
+            '--timeout', '10', '--crash-grace', '0.25',
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertLess(elapsed, 5.0)
+        self.assert_display_gone()
+        self.assertIn('#@!@# Game crashed! Crash report saved to: #@!@# /workspace/run/crash.txt', result.stdout)
+        env_rep = parse_environment_report(result.stdout, 'launch-1')
+        self.assertIsNotNone(env_rep)
+        self.assertEqual('', env_rep['error_code'])
 
     def test_timeout_and_signal_cleanup(self):
         import signal
@@ -1406,6 +1728,59 @@ class TreeSitterJvmAstTests(unittest.TestCase):
                 {"block_entity_type": ["hyper_be"]},
                 manifest["static_registrations"]["by_category"],
             )
+
+    def test_non_identifier_template_datapack_files_ignored_while_valid_entries_enforced(self):
+        from modport.manifest_alignment import align_manifests, extract_tree_manifest
+
+        with tempfile.TemporaryDirectory() as td:
+            src_tree = Path(td) / "src_tree"
+            (src_tree / "src/main/resources/data/demo/tags/block").mkdir(parents=True)
+            (src_tree / "src/main/resources/data/demo/tags/block/CUSTOM_WOOD_logs.template.json").write_text(
+                '{"values": []}',
+                encoding="utf-8",
+            )
+            (src_tree / "src/main/resources/data/demo/tags/block/real_logs.json").write_text(
+                '{"values": []}',
+                encoding="utf-8",
+            )
+            extracted = extract_tree_manifest(src_tree, fallback_mod_id="demo")
+            self.assertEqual({"tags/block": ["demo:real_logs"]}, extracted["datapack_entries"])
+
+            # Also verify backward-compat filtering when comparing against a frozen source-manifest.json
+            legacy_src_manifest = {
+                "declared_mod_ids": ["demo"],
+                "datapack_entries": {"tags/block": ["demo:CUSTOM_WOOD_logs.template", "demo:real_logs"]},
+            }
+            jar_manifest_ok = {
+                "class_count": 5,
+                "declared_mod_ids": ["demo"],
+                "has_neoforge_mods_toml": True,
+                "datapack_entries": {"tags/block": ["demo:real_logs"]},
+            }
+            aligned_ok = align_manifests(
+                legacy_src_manifest,
+                None,
+                jar_manifest_ok,
+                mod_id="demo",
+                target_minecraft="26.3",
+                target_loader="neoforge",
+            )
+            self.assertEqual("passed", aligned_ok["status"], aligned_ok)
+
+            jar_manifest_missing_real = {
+                **jar_manifest_ok,
+                "datapack_entries": {"tags/block": []},
+            }
+            aligned_bad = align_manifests(
+                legacy_src_manifest,
+                None,
+                jar_manifest_missing_real,
+                mod_id="demo",
+                target_minecraft="26.3",
+                target_loader="neoforge",
+            )
+            self.assertEqual("failed", aligned_bad["status"])
+            self.assertEqual(["data/tags/block/demo:real_logs"], aligned_bad["violations"][0]["items"])
 
 
 if __name__ == '__main__':

@@ -7,7 +7,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from modport.goal_planning import matches_owned_pattern, relative_path, step_goal_prepare
+from modport.development import step_plan_lock
+from modport.goal_planning import build_unit_goal_doc, matches_owned_pattern, relative_path
 from modport.working_goal import update_working_goal_workspace, validate_working_goal
 from tests.support.builders import make_run_root, make_step_context
 
@@ -20,6 +21,8 @@ class GoalPrepareStepTests(unittest.TestCase):
                 relative_path(bad)
         self.assertTrue(matches_owned_pattern("src/main/java/Mod.java", "src/main/**"))
         self.assertTrue(matches_owned_pattern("src/main/java/Mod.java", "src/main/java/*.java"))
+        self.assertFalse(matches_owned_pattern("src/main/java/sub/Sub.java", "src/main/java/*.java"))
+        self.assertTrue(matches_owned_pattern("src/main/java/sub/Sub.java", "src/main/java/**/*.java"))
         self.assertFalse(matches_owned_pattern("src/test/java/ModTest.java", "src/main/**"))
 
     def test_step_goal_prepare_projects_unit_goal_from_normalized_plan(self) -> None:
@@ -39,17 +42,24 @@ class GoalPrepareStepTests(unittest.TestCase):
             }
             ctx = make_step_context(
                 root,
-                ticket_id="goal_prepare[unit_reg]",
-                role="goal_prepare",
-                instance_key="unit_reg",
+                ticket_id="plan_lock",
+                role="plan_lock",
                 base_sha=sha,
-                input_artifacts={"development_plan": (json.dumps(plan_doc), ".modport/in/development-plan.json")},
+                input_artifacts={
+                    "development_plan_raw": (json.dumps(plan_doc), ".modport/in/development-plan.json"),
+                    "migration_plan_doc": ("# plan\n", ".modport/in/migration-plan.md"),
+                    "dependency_plan_doc": ("# dep\n", ".modport/in/dependency-plan.md"),
+                    "migration_inventory": (json.dumps({"issues": []}), ".modport/in/migration-inventory.json"),
+                    "locked_manifest": (json.dumps({"java_version": 21}), ".modport/in/locked-manifest.json"),
+                },
             )
-            out = step_goal_prepare.fn(ctx, impl=plan_doc, plan={}, deps=[], unit="unit_reg")
-            self.assertEqual("unit_reg", out["task_id"])
-            self.assertEqual(["src/main/java/reg/**"], out["owned_paths"])
-            written = json.loads((ctx.workspace / ".modport/out/coder-goal.json").read_text(encoding="utf-8"))
-            self.assertEqual("Migrate DeferredRegister entries", written["objective"])
+            out = step_plan_lock.fn(ctx, plan={"task_count": 1, "task_ids": ["unit_reg"]}, inventory={}, env={})
+            self.assertEqual(["unit_reg"], out["unit_ids"])
+            locked = json.loads((ctx.workspace / ".modport/out/development-plan.json").read_text(encoding="utf-8"))
+            goal = locked["unit_goals"]["unit_reg"]
+            self.assertEqual(["src/main/java/reg/**"], goal["owned_paths"])
+            direct = build_unit_goal_doc(ctx.workspace, plan_doc=plan_doc, unit="unit_reg")
+            self.assertEqual("Migrate DeferredRegister entries", direct["objective"])
 
 
 class WorkingGoalSessionTests(unittest.TestCase):

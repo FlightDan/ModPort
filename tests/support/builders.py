@@ -123,6 +123,8 @@ def make_step_context(
             blobs.materialize(h, ws / rel_dest, workspace_root=ws, read_only=False)
         resolved_base = base_sha
     c_obj = ALL_WORKFLOW_ROLES.get(role)
+    if c_obj is not None and hasattr(c_obj, "for_instance"):
+        c_obj = c_obj.for_instance(instance_key)
     decls = dict(c_obj.declared_artifacts) if c_obj is not None else {}
     return StepContext(
         ticket_id=ticket_id,

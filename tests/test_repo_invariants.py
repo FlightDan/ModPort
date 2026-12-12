@@ -533,6 +533,168 @@ def write_tar(path, entries):
             archive.addfile(info, io.BytesIO(data))
 
 class ReleasePackagingTests(unittest.TestCase):
+    def test_builtin_test_scripts_are_staged_and_in_the_sdist(self):
+        scripts = {'scripts/lint_repo_invariants.py', 'scripts/run_robustness.py'}
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary)
+            stage = destination / 'stage'
+            copy_project_sources(REPO_ROOT, stage)
+            for script in scripts:
+                self.assertTrue((stage / script).is_file(), script)
+            result = subprocess.run(
+                [sys.executable, '-c', 'from setuptools.build_meta import build_sdist; build_sdist("..")'],
+                cwd=stage, capture_output=True, text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            archive_path, = destination.glob('modport-*.tar.gz')
+            prefix = archive_path.name.removesuffix('.tar.gz') + '/'
+            with tarfile.open(archive_path) as archive:
+                self.assertTrue({prefix + script for script in scripts} <= set(archive.getnames()))
+
+    def test_clean_interpreter_verifies_native_binary_wheels_extras_and_pth_discovery(self):
+        import importlib.metadata as md
+        import os
+        import re
+        import venv
+        from build_desktop import project_metadata, smoke_backend
+
+        dist = md.distribution('dispatcher-sdk')
+        sdk_base = Path(dist.locate_file('')).resolve()
+        dist_info = f'dispatcher_sdk-{dist.version}.dist-info'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = root / 'bundle'
+            runtime = bundle / 'runtime'
+            python_home = bundle / 'python'
+            venv.EnvBuilder(with_pip=False, symlinks=os.name != 'nt').create(python_home)
+            clean_py = (python_home / 'Scripts' / 'python.exe') if os.name == 'nt' else (python_home / 'bin' / 'python3')
+            probe_clean = subprocess.run(
+                [str(clean_py), '-I', '-c', 'import pydantic'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(0, probe_clean.returncode)
+
+            copy_source_tree(REPO_ROOT, 'src/modport', runtime / 'modport')
+            sdk_wheel = root / f'dispatcher_sdk-{dist.version}-py3-none-any.whl'
+            with zipfile.ZipFile(sdk_wheel, 'w') as archive:
+                for rel in dist.files or ():
+                    if (not rel.parts
+                            or rel.parts[0] not in {'dispatcher_sdk', dist_info}
+                            or '__pycache__' in rel.parts
+                            or rel.suffix in {'.pyc', '.pyo'}):
+                        continue
+                    src = sdk_base / rel
+                    if src.is_file() and not src.is_symlink():
+                        archive.write(src, rel.as_posix())
+
+            app_requirements = [
+                req for req in project_metadata(REPO_ROOT).get('dependencies', [])
+                if not re.match(r'dispatcher[-_]sdk\b', req.strip(), re.IGNORECASE)
+            ]
+            with patch('build_desktop.subprocess.run', side_effect=subprocess.CalledProcessError(1, ['pip'])):
+                extract_sdk_wheel(sdk_wheel, runtime, dist.version, extra_requirements=app_requirements)
+
+            self.assertTrue((runtime / 'psycopg_binary').is_dir())
+            self.assertTrue(
+                (runtime / 'greenlet').is_dir()
+                or any(runtime.glob('greenlet*.so'))
+                or any(runtime.glob('greenlet*.pyd'))
+            )
+            self.assertFalse((runtime / 'opentelemetry').exists())
+
+            if os.name == 'nt':
+                site = python_home / 'Lib' / 'site-packages'
+                pth_target = '../../../runtime\n'
+            else:
+                site = next((python_home / 'lib').glob('python*/site-packages'))
+                pth_target = '../../../../runtime\n'
+            pth_file = site / 'modport-runtime.pth'
+            pth_file.write_text(pth_target, encoding='utf-8')
+
+            smoke_backend(clean_py, runtime)
+
+            disabled_grammar = runtime / 'tree_sitter_java.disabled'
+            (runtime / 'tree_sitter_java').rename(disabled_grammar)
+            try:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    smoke_backend(clean_py, runtime)
+            finally:
+                disabled_grammar.rename(runtime / 'tree_sitter_java')
+
+            pth_file.write_text('../../../../nonexistent\n', encoding='utf-8')
+            with self.assertRaises(subprocess.CalledProcessError):
+                smoke_backend(clean_py, runtime)
+
+    def test_joint_sdk_and_app_requirements_resolution_and_standalone_uv_lookup(self):
+        import build_desktop
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wheel = root / 'dispatcher_sdk-0.7.2-py3-none-any.whl'
+            metadata = (
+                'Metadata-Version: 2.4\nName: dispatcher-sdk\nVersion: 0.7.2\n'
+                'Requires-Dist: dbos>=3.0.0,<4\n'
+                'Requires-Dist: opensandbox==0.1.16; extra == "opensandbox"\n'
+            )
+            write_zip(wheel, {
+                'dispatcher_sdk/__init__.py': '# sdk\n',
+                'dispatcher_sdk-0.7.2.dist-info/METADATA': metadata,
+            })
+            runtime = root / 'runtime'
+            with patch('build_desktop.importlib.util.find_spec', return_value=None), \
+                    patch('build_desktop.shutil.which', return_value='/usr/local/bin/uv'), \
+                    patch('build_desktop.subprocess.run') as run_mock:
+                extract_sdk_wheel(
+                    wheel,
+                    runtime,
+                    '0.7.2',
+                    platform='windows',
+                    python_version='3.13',
+                    extra_requirements=['pydantic>=2.7,<3', 'tree-sitter>=0.23,<0.26'],
+                )
+            self.assertEqual(1, run_mock.call_count)
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual('/usr/local/bin/uv', cmd[0])
+            self.assertIn('x86_64-pc-windows-msvc', cmd)
+            self.assertIn('3.13', cmd)
+            self.assertIn('dbos>=3.0.0,<4', cmd)
+            self.assertIn('pydantic>=2.7,<3', cmd)
+            self.assertIn('tree-sitter>=0.23,<0.26', cmd)
+            self.assertNotIn('opensandbox==0.1.16; extra == "opensandbox"', cmd)
+
+            with patch('build_desktop.importlib.util.find_spec', return_value=None), \
+                    patch('build_desktop.shutil.which', return_value=None), \
+                    patch('build_desktop.subprocess.run', side_effect=FileNotFoundError('uv')):
+                with self.assertRaisesRegex(RuntimeError, "requires 'uv'"):
+                    build_desktop._install_runtime_requirements(
+                        ['pydantic>=2.7,<3'],
+                        runtime,
+                        platform='windows',
+                        python_version='3.13',
+                    )
+
+    def test_run_robustness_defaults_report_to_build_when_devdoc_is_absent(self):
+        import contextlib
+        import run_robustness as runner
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fake_repo = Path(temporary)
+            with patch.object(runner, 'REPOSITORY', fake_repo), \
+                    patch.object(runner, 'environment', return_value={'python': sys.executable}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = runner.main(['--family', 'boundary', '--match', 'boundary.source.*', '--list'])
+            self.assertEqual(0, code)
+            self.assertTrue((fake_repo / 'build' / 'robustness-latest.json').is_file())
+            self.assertFalse((fake_repo / 'devdoc').exists())
+
+            (fake_repo / 'devdoc' / 'validation').mkdir(parents=True)
+            with patch.object(runner, 'REPOSITORY', fake_repo), \
+                    patch.object(runner, 'environment', return_value={'python': sys.executable}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = runner.main(['--family', 'boundary', '--match', 'boundary.source.*', '--list'])
+            self.assertEqual(0, code)
+            self.assertTrue((fake_repo / 'devdoc' / 'validation' / 'robustness-latest.json').is_file())
+
     def test_desktop_metadata_reads_current_central_workflow_version(self):
         from modport.workflow import WORKFLOW_VERSION, compile_migration_workflow
         from modport.workflow_version import NEWEST_WORKFLOW_VERSION

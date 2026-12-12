@@ -443,16 +443,15 @@ from modport.artifact_verification import (
     _protected_tree,
     extract_binary,
     install_artifact_input,
-    step_artifact_test_execute,
     step_artifact_test_report,
 )
 from modport.evidence import file_digest, verified_path
-from modport.handlers import step_source
+from modport.handlers import step_source, step_target_verify
 from modport.models import LockedManifest, MigrationRequest
 from modport.operations import MigrationOperations
 from modport.sdk_compat import open_sdk_state_readonly, sdk_state_db_path
 from modport.workflow import ARTIFACT_VERIFICATION_STAGES, WORKFLOW_VERSION, agent_model_policy, compile_migration_workflow
-from tests.support.builders import make_run_root, make_step_context
+from tests.support.builders import init_git_repo, make_run_root, make_step_context
 from tests.support.stage_fakes import registry
 
 class ArtifactInputTests(unittest.TestCase):
@@ -507,9 +506,9 @@ class ArtifactInputTests(unittest.TestCase):
                 _protected_tree(ws)
             link.unlink()
 
-            ctx = make_step_context(root, ticket_id='artifact_test_execute', role='artifact_test_execute', base_sha=sha)
+            ctx = make_step_context(root, ticket_id='target_verify', role='target_verify', base_sha=sha)
             with self.assertRaisesRegex(ValueError, 'artifact-input.json'):
-                step_artifact_test_execute.fn(ctx, source={'mod_id': 'example'}, env={'minecraft_version': '1.21.1'})
+                step_target_verify.fn(ctx, source={'mod_id': 'example', 'workflow_mode': 'artifact_verification'}, env={'minecraft_version': '1.21.1'})
 
     def test_artifact_test_execute_enforces_26_1_manifest_alignment_gates(self):
         import struct
@@ -556,12 +555,12 @@ class ArtifactInputTests(unittest.TestCase):
                 },
             }
             install_artifact_input(root, manifest, refs)
-            ctx = make_step_context(root, ticket_id='artifact_test_execute', role='artifact_test_execute', base_sha=sha)
+            ctx = make_step_context(root, ticket_id='target_verify', role='target_verify', base_sha=sha)
             ok_probe = {'status': 'passed', 'process_executed': True, 'errors': [], 'runtime_registries': {}}
             with patch('modport.neoforge_probe.run_server_probe', return_value=ok_probe), \
                     patch('modport.neoforge_probe.run_client_probe', return_value=ok_probe):
                 with self.assertRaisesRegex(RuntimeError, 'hard gates failed'):
-                    step_artifact_test_execute.fn(ctx, source={'mod_id': 'example', 'target_minecraft': '26.1'}, env={'minecraft_version': '26.1'})
+                    step_target_verify.fn(ctx, source={'mod_id': 'example', 'target_minecraft': '26.1', 'workflow_mode': 'artifact_verification'}, env={'minecraft_version': '26.1'})
             alignment = json.loads((ctx.workspace / '.modport/out/manifest-alignment-report.json').read_text(encoding='utf-8'))
             self.assertEqual('failed', alignment['status'])
 
@@ -630,8 +629,11 @@ class ArtifactVerificationWorkflowTests(unittest.TestCase):
         self.assertEqual('succeeded', completed.status)
         application = completed.snapshot['application_state']
         self.assertEqual('unverified', application['acceptance_status'])
-        self.assertEqual(set(ARTIFACT_VERIFICATION_STAGES), set(completed.snapshot['tasks']))
-        self.assertFalse({'migration_inventory', 'migration_plan', 'implementation', 'coder', 'target_build'} & set(completed.snapshot['tasks']))
+        self.assertEqual(set(ARTIFACT_VERIFICATION_STAGES) | {'probe_prepare', 'probe_lock'}, set(completed.snapshot['tasks']))
+        self.assertFalse(
+            {'migration_inventory', 'migration_plan', 'implementation', 'coder', 'target_build', 'codemod_prepare', 'architect', 'compile_inventory', 'plan_lock', 'target_integrate_build', 'code_review', 'delivery'}
+            & set(completed.snapshot['tasks'])
+        )
 
     def test_failed_required_target_case_settles_failed(self):
         from dispatcher_sdk.workflows import Decision
@@ -640,7 +642,7 @@ class ArtifactVerificationWorkflowTests(unittest.TestCase):
         run_root = fixture.base / 'artifact-verification-fail-run'
         operations = MigrationOperations(
             handlers=registry(
-                raise_stage='artifact_test_execute',
+                raise_stage='target_verify',
                 raise_message='manifest_alignment_failed',
                 overrides={'supervisor': lambda *_a, **_kw: Decision.abort('manifest_alignment_failed')},
             ),
@@ -653,6 +655,133 @@ class ArtifactVerificationWorkflowTests(unittest.TestCase):
 
 
 from dataclasses import replace
+
+class SourceImportTests(unittest.TestCase):
+    def test_clean_checkout_filters_sensitive_files_and_rejects_nested_symlinks(self):
+        from modport.handlers import _copy_clean_checkout
+
+        with tempfile.TemporaryDirectory() as raw:
+            area = Path(raw)
+            checkout = area / 'checkout'
+            nested = checkout / 'src/main'
+            nested.mkdir(parents=True)
+            (nested / '.env').write_text('fixture')
+            (nested / 'notes.txt').write_text('example')
+            dest = area / 'clean'
+            dest.mkdir()
+            _copy_clean_checkout(checkout, dest)
+            self.assertEqual('example', (dest / 'src/main/notes.txt').read_text())
+            self.assertFalse((dest / 'src/main/.env').exists())
+            (nested / 'notes-link').symlink_to('notes.txt')
+            dest = area / 'other'
+            dest.mkdir()
+            with self.assertRaisesRegex(ValueError, 'forbidden symlink: .*notes-link'):
+                _copy_clean_checkout(checkout, dest)
+
+    def test_remote_revision_resolution_in_ordinary_and_snapshot_clones(self):
+        with tempfile.TemporaryDirectory() as raw:
+            area = Path(raw)
+            repo = area / 'upstream'
+            initial = init_git_repo(repo, {'version.txt': 'default'})
+            git(repo, 'branch', '-M', 'main')
+            git(repo, 'switch', '-c', 'release/1.20')
+            (repo / 'version.txt').write_text('release')
+            git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-am', 'release')
+            released = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'tag', 'light')
+            git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'tag', '-am', 'annotated', 'v1')
+            git(repo, 'branch', 'shared')
+            git(repo, 'switch', 'main')
+            git(repo, 'tag', 'shared')
+            cases = {
+                'release/1.20': released, 'refs/heads/release/1.20': released, 'origin/release/1.20': released,
+                'light': released, 'v1': released, 'refs/tags/v1': released, released: released, released[:12]: released,
+                'HEAD': initial, 'main': initial, 'shared': initial, 'missing': None, '-invalid': None,
+            }
+            for snapshot in (False, True):
+                for i, (ref, expected) in enumerate(cases.items()):
+                    with self.subTest(source_snapshot=snapshot, revision=ref):
+                        ctx = make_step_context(area / f'run-{snapshot}-{i}', ticket_id='source', role='source')
+                        req = MigrationRequest('demo', repo.as_uri(), '1.20.1', '1.21.1',
+                                               source_revision=ref, source_snapshot=snapshot)
+                        if expected is None:
+                            with self.assertRaisesRegex(ValueError, f'^source_ref_invalid: cannot resolve source revision {ref}$'):
+                                step_source.fn(ctx, {'request': req.to_dict()})
+                        else:
+                            result = step_source.fn(ctx, {'request': req.to_dict()})
+                            self.assertEqual(expected, result['source_commit'])
+                            self.assertEqual('release' if expected == released else 'default',
+                                             (ctx.workspace / 'version.txt').read_text())
+
+    def test_handoff_baseline_and_target_workspace_use_their_respective_commits(self):
+        with tempfile.TemporaryDirectory() as raw:
+            area = Path(raw)
+            old = area / 'old'
+            tree = old / 'worktree'
+            recipe = 'src/main/resources/data/demo/recipes/sprocket.json'
+            descriptor = '[[mods]]\nmodId="demo"\n'
+            init_git_repo(tree, {recipe: '{}', 'src/main/resources/META-INF/mods.toml': descriptor})
+            (tree / '.gitattributes').write_text('sprocket.json working-tree-encoding=UTF-16LE\n')
+            git(tree, 'add', '.gitattributes')
+            git(tree, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'source attributes')
+            source = git(tree, 'rev-parse', 'HEAD')
+            (tree / recipe).unlink()
+            (tree / 'src/main/resources/META-INF/mods.toml').rename(tree / 'src/main/resources/META-INF/neoforge.mods.toml')
+            git(tree, 'add', '-A')
+            git(tree, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'port')
+            target = git(tree, 'rev-parse', 'HEAD')
+            request = MigrationRequest('demo', tree.as_uri(), '1.20.1', '1.21.1', source_revision=source)
+            atomic_json(old / 'run.json', {'run_id': 'old', 'request': request.to_dict()})
+            atomic_json(old / 'artifacts/source.json', {
+                'source_repository': tree.as_uri(), 'requested_revision': source, 'source_commit': source,
+            })
+            jar = old / 'artifacts/demo.jar'
+            with ZipFile(jar, 'w') as archive:
+                archive.writestr('META-INF/neoforge.mods.toml', descriptor)
+                archive.writestr('Demo.class', b'class fixture')
+            atomic_json(old / 'artifacts/delivery-report.json', {
+                'status': 'succeeded', 'target_commit': target, 'jars': [{'relative_path': 'artifacts/demo.jar'}],
+            })
+            bundle = area / 'handoff'
+            prepare_handoff(old, bundle, ['artifacts/delivery-report.json', 'artifacts/demo.jar'])
+
+            for mode in ('migration', 'artifact_verification', 'skill_generation'):
+                with self.subTest(mode=mode):
+                    req = replace(request, workflow_mode=mode, source_snapshot=mode != 'migration',
+                                  skill_kind='platform' if mode == 'skill_generation' else None)
+                    run = area / mode
+                    MigrationOperations().submit(req, run_dir=run, run_id=mode, artifact_handoff=bundle)
+                    ctx = make_step_context(run, ticket_id='source', role='source')
+                    result = step_source.fn(ctx, {'request': req.to_dict()})
+                    self.assertEqual(source, result['source_commit'])
+                    self.assertEqual(target, ctx.base_sha)
+                    self.assertEqual(target, git(ctx.git.repo_path, 'rev-parse', 'refs/sdk/source'))
+                    self.assertEqual(source, git(ctx.git.repo_path, 'rev-parse', 'refs/sdk/handoff-origin'))
+                    self.assertFalse((ctx.workspace / recipe).exists())
+                    self.assertTrue((ctx.workspace / 'src/main/resources/META-INF/neoforge.mods.toml').is_file())
+                    baseline = json.loads((ctx.workspace / '.modport/out/source-manifest.json').read_text())
+                    self.assertEqual(['demo:sprocket'], baseline['datapack_entries'].get('recipe'))
+                    if req.source_snapshot:
+                        self.assertEqual([], baseline['invalid_json_paths'])
+                    if mode == 'artifact_verification':
+                        outputs = ctx.workspace / '.modport/out'
+                        verification = make_step_context(
+                            run, ticket_id='verify', role='target_verify', base_sha=ctx.base_sha,
+                            input_artifacts={
+                                'source_manifest': ((outputs / 'source-manifest.json').read_bytes(), '.modport/in/source-manifest.json'),
+                                'handoff_jar': ((outputs / 'handoff.jar').read_bytes(), '.modport/in/handoff.jar'),
+                            },
+                        )
+                        probe = {'status': 'passed', 'process_executed': True, 'reached_title': True}
+                        with (
+                            patch('modport.neoforge_probe.run_server_probe', return_value=probe),
+                            patch('modport.neoforge_probe.run_client_probe', return_value=probe),
+                            self.assertRaisesRegex(RuntimeError, 'alignment=failed, server=passed, client=passed'),
+                        ):
+                            step_target_verify.fn(verification, source=result, env={'minecraft_version': '1.21.1'})
+                        report = json.loads((verification.workspace / '.modport/out/manifest-alignment-report.json').read_text())
+                        self.assertEqual('failed', report['status'])
+                        self.assertEqual(['missing_datapack_resource'], [v['code'] for v in report['violations']])
 
 class HandoffRuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -702,6 +831,14 @@ class HandoffRuntimeTests(unittest.TestCase):
         self.assertEqual(self.request.source_repository, source['source_repository'])
         self.assertEqual(self.fixture.target_commit, source['imported_commit'])
         self.assertFalse(source['artifact_handoff']['scheduler_history_imported'])
+        self.assertEqual(self.fixture.target_commit, out['imported_commit'])
+        self.assertEqual(['src.txt'], out['handoff_changed_paths'])
+        integ = json.loads((ctx.workspace / '.modport/out/integration-report.json').read_text(encoding='utf-8'))
+        self.assertEqual(self.fixture.target_commit, integ['merged_head_sha'])
+        self.assertEqual(['src.txt'], integ['changed_paths'])
+        self.assertIn(self.fixture.target_commit, (ctx.workspace / '.modport/out/migration-plan.md').read_text(encoding='utf-8'))
+        from modport.operations import build_native_request_envelope
+        self.assertTrue(build_native_request_envelope(run.snapshot['input']).get('handoff_candidate'))
         del run
 
     def test_request_mismatch_rejected_before_creating_new_root(self):

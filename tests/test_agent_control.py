@@ -87,10 +87,18 @@ class _FakeSessionAdapter:
         })
         if request.agent == "code_review":
             return RuntimeResult(Decision.ok("approved").to_dict(), session_id)
-        if request.agent == "code_cleanup":
-            (ws / ".modport").mkdir(parents=True, exist_ok=True)
-            (ws / ".modport/code-cleanup.md").write_text("# Cleanup\nClean.\n", encoding="utf-8")
-            return RuntimeResult({"modified": False, "summary": "Clean."}, session_id)
+        if request.agent == "architect":
+            (ws / ".modport/out").mkdir(parents=True, exist_ok=True)
+            (ws / ".modport/background.md").write_text("# Background\n", encoding="utf-8")
+            (ws / ".modport/env-prepare.md").write_text("# Env Prepare\n", encoding="utf-8")
+            (ws / ".modport/out/build-preparation-result.json").write_text(
+                '{"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []}\n',
+                encoding="utf-8",
+            )
+            return RuntimeResult(
+                {"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []},
+                session_id,
+            )
         (ws / ".modport/goal-reports").mkdir(parents=True, exist_ok=True)
         (ws / ".modport/goal-reports/report.json").write_text(
             json.dumps({"unit": "core", "status": "completed", "touched_files": []}),
@@ -200,16 +208,16 @@ class MountedAgentControlTests(unittest.TestCase):
 
                 c0 = app.invoke("coder", {"unit": "u1"}, request_id="c-u1", session_key="coder:u1", workspace=coder0_ws, timeout=20.0)
                 c1 = app.invoke("coder", {"unit": "u2"}, request_id="c-u2", session_key="coder:u2", workspace=coder1_ws, timeout=20.0)
-                cc = app.invoke("code_cleanup", {}, request_id="c-clean", session_key="cleanup", workspace=cleanup_ws, timeout=20.0)
+                cc = app.invoke("architect", {}, request_id="c-arch", session_key="architect", workspace=cleanup_ws, timeout=20.0)
                 self.assertEqual("completed", c0.wait(timeout=20.0)["status"])
                 self.assertEqual("completed", c1.wait(timeout=20.0)["status"])
-                self.assertFalse(cc.wait(timeout=20.0)["modified"])
+                self.assertEqual("empty_valid", cc.wait(timeout=20.0)["product_state"])
 
                 # No scoped/ split directories or coder__slot_N synthetic roles exist in ModPort 2.0.0
                 self.assertFalse((root / ".modport" / "agents" / "scoped").exists())
                 agents = MODPORT_AGENT_SPEC["agents"]
                 self.assertIn("coder", agents)
-                self.assertIn("code_cleanup", agents)
+                self.assertIn("architect", agents)
                 self.assertNotIn("coder__slot_0", agents)
                 self.assertFalse(agents["code_review"]["tools"].get("shell", False))
                 self.assertFalse(agents["supervisor"]["tools"].get("shell", False))
@@ -572,12 +580,26 @@ class MountedAgentControlTests(unittest.TestCase):
             finally:
                 app.close()
             self.assertEqual("completed", out["status"])
-            self.assertIn(PUBLIC_TOOL_NAME, client.tool_specs_seen)
+            self.assertNotIn(PUBLIC_TOOL_NAME, client.tool_specs_seen)
             self.assertIsNotNone(client.tool_reply_seen)
             self.assertNotIn("unknown tool", client.tool_reply_seen or "")
             goal_doc = json.loads((ws / ".modport/working-goal.json").read_text(encoding="utf-8"))
             self.assertEqual("Port blocks", goal_doc["current"]["objective"])
             self.assertEqual(1, goal_doc["current"]["revision"])
+
+            from modport.agent_runtime import StructuredRoleAdapter
+
+            opt_in_client = WorkingGoalCallerClient()
+            opt_in_app = build_agent_app(
+                root,
+                model_client=opt_in_client,
+                adapter=StructuredRoleAdapter(model_client=opt_in_client, run_dir=root, expose_working_goal=True),
+            )
+            try:
+                opt_in_app.invoke("coder", {"unit": "u1"}, workspace=ws, timeout=20.0).wait(timeout=20.0)
+            finally:
+                opt_in_app.close()
+            self.assertIn(PUBLIC_TOOL_NAME, opt_in_client.tool_specs_seen)
 
 
 class ModelConfigCliTests(unittest.TestCase):
@@ -743,6 +765,33 @@ class ModelConfigCliTests(unittest.TestCase):
             self.assertEqual("{env:BAILIAN_API_KEY}", providers_env["bailian"]["options"]["apiKey"])
             _, resolved_env_key, _, _ = ModPortModelClient()._resolve_model_target("bailian/deepseek-v4-flash-0731")
             self.assertEqual("test-env-key", resolved_env_key)
+
+    def test_unlimited_budget_configures_agent_spec_adapter_and_client(self):
+        from modport.execution_budget import (
+            UNLIMITED_ADAPTER_MAX_TURNS,
+            UNLIMITED_AGENT_SPEC_SECONDS,
+            UNLIMITED_MODEL_HTTP_TIMEOUT,
+        )
+
+        spec = build_spec_with_model_policy(unlimited_budget=True)
+        self.assertEqual(
+            {
+                "seconds": UNLIMITED_AGENT_SPEC_SECONDS,
+                "agent_calls": None,
+                "model_turns": None,
+                "tokens": None,
+                "call_depth": 8,
+            },
+            spec["defaults"]["budget"],
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run"
+            root.mkdir()
+            app = build_agent_app(root, unlimited_budget=True, start_triggers=False)
+            self.addCleanup(app.close)
+            adapter = app._adapters["bash"]
+            self.assertEqual(adapter._max_turns, UNLIMITED_ADAPTER_MAX_TURNS)
+            self.assertEqual(adapter._client._default_timeout, UNLIMITED_MODEL_HTTP_TIMEOUT)
 
 
 if __name__ == "__main__":

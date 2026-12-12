@@ -19,6 +19,7 @@ import time
 from types import SimpleNamespace
 
 import unittest
+import uuid
 
 from unittest.mock import patch
 
@@ -391,6 +392,13 @@ class DesktopLocalizationTests(unittest.TestCase):
             self.assertEqual(checks['supervisor']['detail'], 'systemd persistent service supervision is available' if locale == 'en' else 'systemd 持久服务监督可用')
             self.assertEqual(checks['workspace']['label'], 'Separate instance directories' if locale == 'en' else '独立实例目录')
             self.assertEqual(checks['workspace']['action'], 'prepare_workspace')
+
+    def test_create_operation_validation_precedes_allocation_in_both_languages(self):
+        for locale, expected in (('en', 'valid operation_id'), ('zh-CN', '有效的 operation_id')):
+            for body in ({'project_name': 'Test'}, {'project_name': 'Test', 'operation_id': 'invalid'}):
+                code, response = self.request(locale, method='POST', path='/api/runs', body=body)
+                self.assertEqual(code, 400)
+                self.assertIn(expected, response['error'])
 
     def test_validation_authentication_and_unsupported_language_fallback(self):
         english = self.request('fr-FR', method='POST', path='/api/runs', body={})
@@ -872,7 +880,7 @@ class DesktopWorkspaceBackendTests(unittest.TestCase):
     @staticmethod
     def body(token, *, mode='direct', confirmed=False):
         return {
-            'project_name': 'Workspace test',
+            'operation_id': uuid.uuid4().hex, 'project_name': 'Workspace test',
             'source_mode': 'local',
             'local_source_token': token,
             'local_workspace_mode': mode,
@@ -934,7 +942,7 @@ class DesktopWorkspaceBackendTests(unittest.TestCase):
 
     def test_remote_mode_rejects_all_local_workspace_parameters(self):
         application, _, _ = self.application()
-        base = {'project_name': 'Remote test', 'source_mode': 'remote'}
+        base = {'operation_id': uuid.uuid4().hex, 'project_name': 'Remote test', 'source_mode': 'remote'}
         for name, value in [
             ('local_source_token', 'token'),
             ('local_workspace_mode', 'direct'),
@@ -967,7 +975,9 @@ class DesktopWorkspaceBackendTests(unittest.TestCase):
                 'state': 'succeeded', 'revision': 1, 'generation': 0,
                 'tasks': {}, 'waits': {}, 'application_state': {},
             }
-            with patch('modport.desktop_driver.restore_host_environment'), \
+            with patch('modport.desktop_state.read_driver_observation_readonly', return_value={'run_id': first_id, 'status': 'succeeded', 'reopen_epoch': 0}), \
+                    patch('modport.native_projection.read_run_snapshot_readonly', return_value=operations.terminal_snapshot), \
+                    patch('modport.desktop_driver.restore_host_environment'), \
                     patch('modport.desktop_driver.read_run_availability', return_value=SimpleNamespace(run_state='running', run_revision=0)), \
                     patch('modport.sdk_compat.inspect_runtime', return_value={}), \
                     patch('modport.sdk_compat.require_compatible_storage'), \
@@ -1482,6 +1492,59 @@ class DesktopClickEntrypointTests(unittest.TestCase):
         self.assertEqual(desktop_service.main(["--help"]), 0)
         self.assertEqual(desktop_service.main(["--data-root", "/tmp/mp-data"]), 2)
         self.assertEqual(desktop_service.main(["--data-root", "relative/path", "--token-stdin"]), 2)
+
+
+class DesktopBudgetSettingsTests(unittest.TestCase):
+    def test_budget_settings_persistence_backward_compat_and_unlimited_create_run(self):
+        from modport.desktop_model_settings import ModelSettingsStore
+        from modport.desktop_service import DesktopApplication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "desktop-data"
+            store = ModelSettingsStore(root)
+            # Legacy settings.json without unlimited_budget loads cleanly as False.
+            initial = store.read()
+            clean_providers = [{k: v for k, v in item.items() if k != "api_key_configured"} for item in initial["providers"]]
+            legacy_payload = {"providers": clean_providers, "model_config": initial["model_config"]}
+            store._write_settings(legacy_payload)
+            self.assertFalse(store.read()["unlimited_budget"])
+
+            saved = store.save_budget_settings({"unlimited_budget": True})
+            self.assertEqual(saved, {"unlimited_budget": True})
+            self.assertTrue(ModelSettingsStore(root).read()["unlimited_budget"])
+            with self.assertRaises(ValueError):
+                store.save_budget_settings({"unlimited_budget": "yes"})
+
+            # Model settings save without unlimited_budget preserves existing switch.
+            store.save({"providers": clean_providers, "model_config": initial["model_config"]})
+            self.assertTrue(store.read()["unlimited_budget"])
+
+            operations = InertOperations()
+            supervisor = InertSupervisor()
+            app = DesktopApplication(root, operations=operations, supervisor=supervisor)
+            with patch.object(app, "environment", return_value={"ready": True, "checks": []}):
+                boot = app.request("GET", "/api/bootstrap")
+                self.assertTrue(boot["defaults"]["unlimited_budget"])
+                self.assertEqual(app.request("GET", "/api/budget-settings"), {"unlimited_budget": True})
+                app.request("POST", "/api/budget-settings", {"unlimited_budget": False})
+                self.assertFalse(app.request("GET", "/api/budget-settings")["unlimited_budget"])
+
+                created = app.request("POST", "/api/runs", {
+                    "operation_id": uuid.uuid4().hex,
+                    "project_name": "Local AI Unlimited",
+                    "source_repository": "https://github.com/example/sample",
+                    "source_minecraft": "1.20.1",
+                    "target_minecraft": "1.21.1",
+                    "unlimited_budget": True,
+                    "max_seconds": None,
+                    "max_tokens": None,
+                    "model_config": initial["model_config"],
+                })
+                self.assertTrue(created["id"].startswith("desktop-"))
+                submitted_req = operations.submissions[0][1]
+                self.assertIsNone(submitted_req.budget.max_seconds)
+                self.assertIsNone(submitted_req.budget.max_tokens)
+                self.assertIsNone(submitted_req.budget.max_agent_assignments)
 
 
 if __name__ == '__main__':

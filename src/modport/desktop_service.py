@@ -30,8 +30,10 @@ from .desktop_i18n import (t, stage_label, language_scope, request_language,
                            git_reason_display, warning_display)
 from .desktop_driver import PersistentSupervisor
 from .desktop_model_settings import ModelSettingsStore
-from .desktop_local_source import inspect_local_source, prepare_local_workspace
+from .desktop_local_source import inspect_local_source, prepare_local_workspace, validate_new_workspace_branch, workspace_destination
 from .desktop_state import DesktopState, INSTANCE_ID, read_json, publish_snapshot_safely
+from .execution_budget import unlimited_budget_from_env
+from .platform_files import FileLock
 from .model_policy import validate_model_config, resolve_model_selection, ROLE_STAGES
 from .models import Budget, MigrationRequest
 from .workflow import WORKFLOW_VERSION, AGENT_STAGES, REVIEW_STAGES
@@ -106,10 +108,34 @@ def detect_versions(documents):
     neo = next((values[key] for key in ['neo_version', 'neoforge_version'] if key in values), None)
     forge = values.get('forge_version')
     fabric = values.get('fabric_loader_version') or values.get('loader_version')
+    quilt = values.get('quilt_loader_version')
     direct = re.search(r'net\.minecraftforge:forge:([0-9.]+)-([0-9.]+)', text)
     if direct:
         minecraft = minecraft or direct.group(1)
         forge = forge or direct.group(2)
+
+    raw_fabric = documents.get('src/main/resources/fabric.mod.json', '')
+    if raw_fabric:
+        try:
+            fdoc = json.loads(raw_fabric)
+        except ValueError:
+            fdoc = None
+        if isinstance(fdoc, dict):
+            fid = fdoc.get('id')
+            if isinstance(fid, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', fid) and 'mod_id' not in result:
+                result['mod_id'] = fid
+            fdeps = fdoc.get('depends') if isinstance(fdoc.get('depends'), dict) else {}
+            raw_mc = fdeps.get('minecraft')
+            if isinstance(raw_mc, str):
+                m_mc = re.search(r'([0-9]+\.[0-9]+(?:\.[0-9]+)?)', raw_mc)
+                if m_mc:
+                    minecraft = minecraft or m_mc.group(1)
+            raw_fl = fdeps.get('fabricloader')
+            if isinstance(raw_fl, str):
+                m_fl = re.search(r'([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)', raw_fl)
+                if m_fl:
+                    fabric = fabric or m_fl.group(1)
+
     if minecraft:
         result['source_minecraft'] = minecraft
     if neo or 'net.neoforged' in text:
@@ -120,10 +146,14 @@ def detect_versions(documents):
         result['source_loader'] = 'forge'
         if forge:
             result['source_loader_version'] = forge
-    elif 'fabric-loom' in text or 'net.fabricmc' in text or values.get('fabric_loader_version'):
+    elif raw_fabric or 'fabric-loom' in text or 'net.fabricmc' in text or values.get('fabric_loader_version'):
         result['source_loader'] = 'fabric'
         if fabric:
             result['source_loader_version'] = fabric
+    elif documents.get('src/main/resources/quilt.mod.json') or 'org.quiltmc' in text or quilt:
+        result['source_loader'] = 'quilt'
+        if quilt:
+            result['source_loader_version'] = quilt
     return result
 
 
@@ -158,7 +188,11 @@ def inspect_repository(repository, revision=None, *, cwd, reader=_read_remote):
     detected = {}
     if selected:
         ref = quote(selected, safe='')
-        paths = ['gradle.properties', 'build.gradle', 'build.gradle.kts', 'gradle/libs.versions.toml', 'src/main/resources/META-INF/mods.toml', 'src/main/resources/META-INF/neoforge.mods.toml']
+        paths = [
+            'gradle.properties', 'build.gradle', 'build.gradle.kts', 'gradle/libs.versions.toml',
+            'src/main/resources/META-INF/mods.toml', 'src/main/resources/META-INF/neoforge.mods.toml',
+            'src/main/resources/fabric.mod.json', 'src/main/resources/quilt.mod.json',
+        ]
         prefix = f'https://raw.githubusercontent.com/{owner}/{name}/{ref}/' if host == 'github.com' else f'https://gitee.com/{owner}/{name}/raw/{ref}/'
         def read(path):
             try:
@@ -182,7 +216,7 @@ class DesktopApplication:
         self.model_settings = ModelSettingsStore(self.state.root)
         self.operations = operations
         self.supervisor = supervisor or PersistentSupervisor(self.state)
-        self._creation = threading.Lock()
+        self._settings_lock = threading.Lock()
         self._repository_cache = {}
         self._repository_lock = threading.Lock()
         self._local_sources = {}
@@ -214,7 +248,9 @@ class DesktopApplication:
         return {'ready': all(check['ready'] for check in checks), 'checks': checks}
 
     def bootstrap(self):
-        config = self.model_settings.read()['model_config']
+        settings = self.model_settings.read()
+        config = settings['model_config']
+        unlimited = bool(settings.get('unlimited_budget', False) or unlimited_budget_from_env())
         roles = [{'id': 'default', 'label': t('默认任务'), 'group': 'author', 'target': 'default', 'selection': config['default']}]
         names = {'planner': t('规划'), 'coder': t('代码编写'), 'supervisor': t('监督'), 'contract_review': t('需求审查'), 'summary': t('上下文整理'), 'subagent': t('子任务')}
         for identifier in ROLE_STAGES:
@@ -222,16 +258,61 @@ class DesktopApplication:
         owned = set().union(*ROLE_STAGES.values())
         for stage in sorted(AGENT_STAGES - owned):
             roles.append({'id': 'stage:' + stage, 'stage': stage, 'label': stage_label(stage), 'group': 'review' if stage in REVIEW_STAGES else 'author', 'target': 'stage', 'selection': resolve_model_selection(config, stage)})
-        return {'workflow_version': WORKFLOW_VERSION, 'platform': platform.system(), 'defaults': {'max_seconds': Budget().max_seconds, 'max_tokens': 2000000, 'source_loader': 'forge', 'target_loader': 'neoforge'}, 'model_config': config, 'roles': roles, 'environment': self.environment(), 'recent_runs': self.state.recent()}
+        return {'workflow_version': WORKFLOW_VERSION, 'platform': platform.system(), 'defaults': {'max_seconds': Budget().max_seconds, 'max_tokens': 2000000, 'unlimited_budget': unlimited, 'source_loader': 'forge', 'target_loader': 'neoforge'}, 'model_config': config, 'roles': roles, 'environment': self.environment(), 'recent_runs': self.state.recent()}
+
+    def _resolve_create_unlimited(self, body):
+        if 'unlimited_budget' in body:
+            if type(body['unlimited_budget']) is not bool:
+                raise ValueError(t('无限预算开关必须是布尔值。'))
+            return body['unlimited_budget']
+        if body.get('max_seconds') is None and body.get('max_tokens') is None and ('max_seconds' in body or 'max_tokens' in body):
+            return True
+        if 'max_seconds' not in body and 'max_tokens' not in body and (
+            bool(self.model_settings.read().get('unlimited_budget', False)) or unlimited_budget_from_env()
+        ):
+            return True
+        return False
 
     def create_run(self, body):
-        from .operations import MigrationOperations
-        allowed = {'project_name', 'source_mode', 'local_source_token', 'source_repository', 'source_revision', 'source_minecraft', 'target_minecraft', 'source_loader', 'target_loader', 'source_loader_version', 'target_loader_version', 'max_seconds', 'max_tokens', 'model_config', 'max_parallel_coders', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed'}
+        allowed = {'operation_id', 'project_name', 'source_mode', 'local_source_token', 'source_repository', 'source_revision', 'source_minecraft', 'target_minecraft', 'source_loader', 'target_loader', 'source_loader_version', 'target_loader_version', 'max_seconds', 'max_tokens', 'unlimited_budget', 'model_config', 'max_parallel_coders', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed'}
         if set(body) - allowed:
             raise ValueError(t('不支持的项目参数：{fields}', fields=', '.join(sorted(set(body) - allowed))))
         name = body.get('project_name')
         if not isinstance(name, str) or not name.strip() or len(name) > 120 or any(ord(c) < 32 for c in name):
             raise ValueError(t('项目名称须包含 1–120 个字符。'))
+        op_id = body.get('operation_id')
+        if not isinstance(op_id, str) or not re.fullmatch(r'(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})', op_id):
+            raise ValueError(t('必须提供有效的 operation_id（小写 UUID 或 32 位十六进制标识）。'))
+        if body.get('source_mode', 'remote') == 'remote' and any(
+            key in body for key in ('local_source_token', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed')
+        ):
+            raise ValueError(t('远程模式不接受本地目录参数。'))
+        unlimited = self._resolve_create_unlimited(body)
+        params = {**body, 'project_name': name.strip(), 'source_mode': body.get('source_mode', 'remote'),
+                  'source_loader': body.get('source_loader', 'forge'), 'target_loader': body.get('target_loader', 'neoforge'),
+                  'max_parallel_coders': body.get('max_parallel_coders', 3),
+                  'model_config': validate_model_config(body.get('model_config'))}
+        if unlimited:
+            params['unlimited_budget'] = True
+            params['max_seconds'] = None
+            params['max_tokens'] = None
+        params.pop('operation_id')
+        if params['source_mode'] == 'remote':
+            host, owner, repository = repository_address(body.get('source_repository'))
+            params.update(source_repository=f'https://{host}/{owner}/{repository}.git',
+                          source_revision=revision_name(body.get('source_revision')))
+        for key in ('target_loader_version', 'source_loader_version'):
+            params[key] = params.get(key) or None
+        encoded = json.dumps(params, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        # This lock has one owner per logical action, including after a service restart.
+        with FileLock(self.state.root / f'create-{op_id}.lock'):
+            op = self.state.creation(op_id, encoded)
+            if op is None:
+                op = self._prepare_creation(body, op_id, encoded, unlimited=unlimited)
+            return self._finish_creation(op)
+
+    def _prepare_creation(self, body, op_id, encoded, *, unlimited=False):
+        name = body['project_name'].strip()
         source_mode = body.get('source_mode', 'remote')
         if source_mode not in ('remote', 'local'):
             raise ValueError(t('请选择远程仓库或本地代码库。'))
@@ -259,17 +340,19 @@ class DesktopApplication:
             repository = inspected['name']
             source_repository, revision = Path(inspected['path']).as_uri(), None
         else:
-            if any(key in body for key in ('local_source_token', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed')):
-                raise ValueError(t('远程模式不接受本地目录参数。'))
             host, owner, repository = repository_address(body.get('source_repository'))
             source_repository = f'https://{host}/{owner}/{repository}.git'
             revision = revision_name(body.get('source_revision'))
             with self._repository_lock:
                 cached = self._repository_cache.get((host, owner, repository, revision))
             detected = cached['detected'] if cached and time.time() - cached['observed_at'] < 3600 else {}
-        for field in ('max_seconds', 'max_tokens'):
-            if type(body.get(field)) is not int or not 0 < body[field] <= 2 ** 53 - 1:
-                raise ValueError(t('{field} 必须是正整数。', field=field))
+        if unlimited:
+            budget = Budget(max_seconds=None, max_tokens=None, max_agent_assignments=None)
+        else:
+            for field in ('max_seconds', 'max_tokens'):
+                if type(body.get(field)) is not int or not 0 < body[field] <= 2 ** 53 - 1:
+                    raise ValueError(t('{field} 必须是正整数。', field=field))
+            budget = Budget(max_seconds=body['max_seconds'], max_tokens=body['max_tokens'])
         selected = validate_model_config(body.get('model_config'))
         parallel = body.get('max_parallel_coders', 3)
         if type(parallel) is not int or not 1 <= parallel <= 16:
@@ -281,50 +364,109 @@ class DesktopApplication:
                                    source_loader=body.get('source_loader', 'forge'), target_loader=body.get('target_loader', 'neoforge'),
                                    source_loader_version=body.get('source_loader_version') or None, target_loader_version=body.get('target_loader_version') or None,
                                    skill_store=str(configured_path(os.environ.get('MODPORT_SKILL_STORE') or self.state.root / 'migration-skills')),
-                                   budget=Budget(max_seconds=body['max_seconds'], max_tokens=body['max_tokens']), max_parallel_coders=parallel)
+                                   budget=budget, max_parallel_coders=parallel)
         request.validate()
         if request.source_loader not in {'forge', 'neoforge', 'fabric'} or request.target_loader not in {'forge', 'neoforge', 'fabric'}:
             raise ValueError(t('加载器须为 Forge、NeoForge 或 Fabric。'))
-        with self._creation:
-            environment = self.environment()
-            if not environment['ready']:
-                raise ValueError(t('运行环境尚未就绪，请先查看运行环境。'))
-            instance_id = 'desktop-' + uuid.uuid4().hex
-            root = self.state.run_dir(instance_id)
-            source_details = None
-            try:
-                if local is not None:
-                    # Reserve originals before preparation so two desktop windows
-                    # cannot submit writers for overlapping direct workspaces.
-                    if workspace_mode == 'direct':
-                        self.state.reserve_workspace(instance_id, local['path'])
-                    source_details = prepare_local_workspace(local['path'], application_root=self.state.root,
-                        snapshot_id=instance_id, mode=workspace_mode, branch=branch)
-                    self.state.reserve_workspace(instance_id, source_details['workspace']['path'])
-                    request = replace(request, source_repository=source_details['source_repository'],
-                                      source_revision=source_details['source_revision'],
-                                      source_snapshot=source_details['source_snapshot'],
-                                      local_workspace=source_details['workspace'])
-                    request.validate()
-                    notices = [identity_notice, f"本地源码快照包含 {source_details['file_count']} 个文件，已排除 {source_details['excluded_count']} 项。", *source_details['warnings']]
-                    identity_notice = '\n'.join(note for note in notices if note)
+        if local and workspace_mode == 'git_worktree':
+            if not inspected['git']['can_branch']:
+                raise ValueError(inspected['git']['reason'])
+            validate_new_workspace_branch(local['path'], branch)
+        if not self.environment()['ready']:
+            raise ValueError(t('运行环境尚未就绪，请先查看运行环境。'))
+        instance = 'desktop-' + uuid.uuid4().hex
+        plan = {'request': request.to_dict(), 'selected': selected, 'notice': identity_notice, 'name': name,
+                'path': local['path'] if local else None, 'workspace_mode': workspace_mode if local else None,
+                'branch': branch if local else None}
+        plan['destination'] = str(workspace_destination(plan['path'], instance, workspace_mode)) if local else None
+        self.state.begin_creation(op_id, encoded, instance, name, plan, plan['destination'])
+        return self.state.creation(op_id, encoded)
+
+    def _finish_creation(self, op):
+        from .operations import MigrationOperations
+
+        instance = op['instance']
+        record = self.state.get(instance)
+        plan = json.loads(op['plan_json'])
+        root = self.state.run_dir(instance)
+        phase = record['phase']
+        if phase == 'preparing_workspace':
+            # This operation lock proves the preparer exited. No SDK Run has been submitted yet.
+            self.state.abandon_preparation(instance)
+            phase = 'abandoned'
+        if phase == 'abandoned':
+            raise RuntimeError(t('工作区准备已中断；请使用新的创建操作。'))
+        if phase == 'preparing':
+            details = None
+            if plan['path']:
+                self.state.set_phase(instance, 'preparing_workspace')
+                try:
+                    details = prepare_local_workspace(plan['path'], application_root=self.state.root,
+                        snapshot_id=instance, mode=plan['workspace_mode'], branch=plan['branch'],
+                        **({'destination': plan['destination']} if plan['workspace_mode'] != 'direct' else {}))
+                    self.state.reserve_workspace(instance, details['workspace']['path'])
+                except Exception as error:
+                    self.state.abandon_preparation(instance)
+                    raise RuntimeError(str(error)) from error
+            marker = json.loads(record['marker_json'])
+            if details:
+                notices = [plan['notice'], f"本地源码快照包含 {details['file_count']} 个文件，已排除 {details['excluded_count']} 项。", *details['warnings']]
+                marker.update(source_identity_notice='\n'.join(n for n in notices if n), source_details=details)
+            with self.state.transaction() as db:
+                db.execute("UPDATE instances SET phase='submitting', marker_json=? WHERE id=?", (json.dumps(marker), instance))
+            phase = 'submitting'
+        record = self.state.get(instance)
+        marker = json.loads(record['marker_json'])
+        if phase == 'submitting':
+            if not (root / 'run.json').is_file():
+                if self.state.get(instance)['desired_state'] == 'stopped':
+                    self.state.abandon_preparation(instance)
+                    raise RuntimeError(t('工作区准备已中断；请使用新的创建操作。'))
+                request = MigrationRequest.from_mapping(plan['request'])
+                details = marker['source_details']
+                if details:
+                    request = replace(request, source_repository=details['source_repository'],
+                                      source_revision=details['source_revision'], source_snapshot=details['source_snapshot'],
+                                      local_workspace=details['workspace'])
                 operations = self.operations or MigrationOperations()
-                run = operations.submit(request, run_dir=root, run_id=instance_id, model_policy=selected)
-                self.state.register(instance_id, name.strip(), source_identity_notice=identity_notice, source_details=source_details)
-            except BaseException:
-                self.state.release_workspace(instance_id)
-                raise
+                try:
+                    run = operations.submit(request, run_dir=root, run_id=instance, model_policy=plan['selected'])
+                except Exception:
+                    if not (root / 'run.json').is_file():
+                        self.state.abandon_preparation(instance)
+                    raise
+            else:
+                from .native_projection import read_run_snapshot_readonly
+                run = None
+            self.state.register(instance, plan['name'], source_identity_notice=marker['source_identity_notice'],
+                                source_details=marker['source_details'])
             header = read_json(root / 'run.json')
-            publish_snapshot_safely(header, run.snapshot, force=True)
-            try:
-                environment = {**self.model_settings.runtime_environment(),
-                               'MODPORT_DATA_ROOT': str(self.state.root)}
-                self.supervisor.launch(instance_id, environment=environment)
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-                self.state.update_launch(instance_id, error='持久监督器启动失败：' + str(error))
-                raise RuntimeError(t('实例 {instance_id} 已保存，但持久驱动未能启动：{detail}', instance_id=instance_id, detail=error)) from error
-            status = self.state.status(instance_id)
-            return {key: status[key] for key in ('id', 'project_name', 'status')}
+            snapshot = run.snapshot if run else read_run_snapshot_readonly(root, instance)
+            publish_snapshot_safely(header, snapshot, force=True)
+            self.state.set_phase(instance, 'launching')
+            phase = 'launching'
+        if phase == 'launching':
+            with FileLock(self.state.root / f'control-{instance}.lock'):
+                record = self.state.get(instance)
+                if record['desired_state'] == 'stopped':
+                    operations = self.operations or MigrationOperations()
+                    if self.state._authoritative_sdk_status(instance) not in {'succeeded', 'cancelled'}:
+                        operations.cancel(root, instance)
+                    self.state.set_phase(instance, 'ready')
+                elif json.loads(record['supervisor'] or '{}').get('supervision_ready'):
+                    self.state.set_phase(instance, 'ready')
+                else:
+                    try:
+                        environment = {**self.model_settings.runtime_environment(), 'MODPORT_DATA_ROOT': str(self.state.root)}
+                        self.supervisor.launch(instance, environment=environment)
+                    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                        self.state.update_launch(instance, error='持久监督器启动失败：' + str(error))
+                        raise RuntimeError(t('实例 {instance_id} 已保存，但持久驱动未能启动：{detail}', instance_id=instance, detail=error)) from error
+                    with self.state.transaction() as db:
+                        db.execute("UPDATE instances SET phase='ready',launch_error=NULL WHERE id=? AND control_rev=?",
+                                   (instance, record['control_rev']))
+        status = self.state.status(instance)
+        return {key: status[key] for key in ('id', 'project_name', 'status')}
 
     def setup(self, body):
         if set(body) != {'action'} or body['action'] not in {'prepare_workspace', 'check_environment'}:
@@ -388,12 +530,17 @@ class DesktopApplication:
             return self.bootstrap()
         if method == 'GET' and path == '/api/model-settings':
             return self.model_settings.read()
+        if method == 'GET' and path == '/api/budget-settings':
+            return {'unlimited_budget': bool(self.model_settings.read().get('unlimited_budget', False) or unlimited_budget_from_env())}
         if method == 'POST':
             if not isinstance(body, dict):
                 raise ValueError(t('请求必须是 JSON 对象。'))
             if path == '/api/model-settings':
-                with self._creation:
+                with self._settings_lock:
                     return self.model_settings.save(body)
+            if path == '/api/budget-settings':
+                with self._settings_lock:
+                    return self.model_settings.save_budget_settings(body)
             if path == '/api/local-source':
                 # Native main process only: excluded from the renderer's API allowlist.
                 if set(body) != {'path'}:
@@ -423,7 +570,7 @@ class DesktopApplication:
                 return self.create_run(body)
             if path == '/api/setup':
                 return self.setup(body)
-        match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})(?:/(chat|cancel))?', path)
+        match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})(?:/(chat|cancel|rework))?', path)
         if not match:
             raise KeyError(t('Unknown application endpoint'))
         instance_id, action = match.groups()
@@ -432,11 +579,51 @@ class DesktopApplication:
             return localize_run_display(self.state.status(instance_id))
         if method == 'POST' and action == 'chat' and set(body) == {'message'}:
             return self.state.enqueue_message(instance_id, body['message'])
+        if method == 'POST' and action == 'rework':
+            allowed = {'target_ticket_ids', 'instructions', 'resume_only', 'operation_id'}
+            if set(body) - allowed:
+                raise ValueError(t('Unsupported lifecycle request'))
+            root = self.state.run_dir(instance_id)
+            if not (root / 'run.json').is_file():
+                raise ValueError(t('实例尚未准备好执行返工或恢复操作。'))
+            from .lifecycle import ensure_run_driver_active, submit_rework_or_unblock
+            from .native_projection import read_run_snapshot_readonly
+            with FileLock(self.state.root / f'control-{instance_id}.lock'):
+                header = read_json(root / 'run.json')
+                submit_rework_or_unblock(
+                    root,
+                    header['run_id'],
+                    target_ticket_ids=body.get('target_ticket_ids'),
+                    instructions=body.get('instructions'),
+                    resume_only=body.get('resume_only', False),
+                    reason='desktop operator rework',
+                    operation_id=body.get('operation_id'),
+                )
+                environment = {**self.model_settings.runtime_environment(), 'MODPORT_DATA_ROOT': str(self.state.root)}
+                ensure_run_driver_active(root, header['run_id'], supervisor=self.supervisor, environment=environment)
+                header = read_json(root / 'run.json')
+                snap = read_run_snapshot_readonly(root, header['run_id'])
+                publish_snapshot_safely(header, snap, force=True)
+                return localize_run_display(self.state.status(instance_id))
         if method == 'POST' and action == 'cancel' and set(body) == {'confirmed'} and body['confirmed'] is True:
+            from .atomic_resource import hold_flock
             from .operations import MigrationOperations
             operations = self.operations or MigrationOperations()
-            with self._creation:
+            with FileLock(self.state.root / f'control-{instance_id}.lock'):
+                self.state.request_stop(instance_id)
                 root = self.state.run_dir(instance_id)
+                if not (root / 'run.json').is_file():
+                    op_id = self.state.creation_operation_id(instance_id)
+                    if op_id:
+                        with hold_flock(self.state.root / f'create-{op_id}.lock', blocking=False) as creator_idle:
+                            if not creator_idle:
+                                return {"id": instance_id, "status": "cancelling"}
+                            if not (root / 'run.json').is_file():
+                                self.state.abandon_preparation(instance_id)
+                                return localize_run_display(self.state.status(instance_id))
+                    else:
+                        self.state.abandon_preparation(instance_id)
+                        return localize_run_display(self.state.status(instance_id))
                 header = read_json(root / 'run.json')
                 run = operations.cancel(root, header['run_id'])
                 snap_state = (run.snapshot or {}).get('state') if isinstance(run.snapshot, dict) else None

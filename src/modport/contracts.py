@@ -39,17 +39,42 @@ class RetryPolicy:
 
 
 def target_build_requirements(manifest: Any) -> dict[str, Any]:
-    return {
-        "build_file": "build.gradle",
-        "properties_file": "gradle.properties",
-        "properties": {
-            "minecraft_version": manifest.minecraft_version or manifest.request.target_minecraft,
-            "neo_version": manifest.neoforge_version,
-        },
-        "property_aliases": {
+    req = getattr(manifest, "request", None)
+    loader = str(
+        getattr(manifest, "effective_target_loader", None)
+        or (getattr(req, "target_loader", None) if req is not None else None)
+        or "neoforge"
+    ).strip().lower()
+    mc_ver = getattr(manifest, "minecraft_version", None) or (getattr(req, "target_minecraft", None) if req is not None else None)
+    loader_ver = str(
+        getattr(manifest, "effective_loader_version", None)
+        or getattr(manifest, "neoforge_version", "")
+    )
+    if loader == "fabric":
+        props = {"minecraft_version": mc_ver, "loader_version": loader_ver}
+        aliases = {
+            "minecraft_version": ["minecraft_version", "mc_version"],
+            "loader_version": ["loader_version", "fabric_loader_version"],
+        }
+    elif loader == "forge":
+        props = {"minecraft_version": mc_ver, "forge_version": loader_ver}
+        aliases = {
+            "minecraft_version": ["minecraft_version", "mc_version"],
+            "forge_version": ["forge_version"],
+        }
+    else:
+        props = {"minecraft_version": mc_ver, "neo_version": loader_ver}
+        aliases = {
             "minecraft_version": ["minecraft_version", "mc_version"],
             "neo_version": ["neo_version", "neoforge_version"],
-        },
+        }
+    return {
+        "target_loader": loader,
+        "build_file": "build.gradle",
+        "build_files": ("build.gradle", "build.gradle.kts"),
+        "properties_file": "gradle.properties",
+        "properties": props,
+        "property_aliases": aliases,
         "java_version": str(manifest.java_version),
     }
 

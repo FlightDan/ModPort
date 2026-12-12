@@ -34,14 +34,20 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _GIT_COMMIT = re.compile(r"[0-9a-f]{40}")
 _SUPPORTED_MDK_PATHS = frozenset({
     "build.gradle",
+    "build.gradle.kts",
     "settings.gradle",
+    "settings.gradle.kts",
     "gradle.properties",
+    "gradle/libs.versions.toml",
     "gradle/wrapper/gradle-wrapper.properties",
     "gradlew",
     "gradlew.bat",
     "gradle/wrapper/gradle-wrapper.jar",
     "src/main/resources/META-INF/neoforge.mods.toml",
     "src/main/templates/META-INF/neoforge.mods.toml",
+    "src/main/resources/META-INF/mods.toml",
+    "src/main/templates/META-INF/mods.toml",
+    "src/main/resources/fabric.mod.json",
 })
 _REQUIRED_MDK_PATHS = frozenset({
     "build.gradle",
@@ -313,10 +319,51 @@ def _configuration_sha(files: tuple[BuildFileDigest, ...]) -> str:
 
 
 def _required_gradle_properties(manifest: LockedManifest) -> tuple[tuple[str, str], ...]:
-    version = manifest.neoforge_version
+    loader = manifest.effective_target_loader
+    version = manifest.effective_loader_version
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version):
-        raise BuildPreparationIntegrityError("neoforge_version is unsafe for a Gradle property")
+        raise BuildPreparationIntegrityError(f"{loader} loader version is unsafe for a Gradle property")
+    if loader == "fabric":
+        return (("loader_version", version),)
+    if loader == "forge":
+        return (("forge_version", version),)
     return (("neo_version", version),)
+
+
+def _read_bounded_mdk_entry(
+    mdk_root: Path,
+    relative: str,
+    *,
+    total: int,
+    expected_sha256: str | None = None,
+) -> tuple[bytes, int, bool, int]:
+    supported_path = relative in _SUPPORTED_MDK_PATHS
+    path = _checked_path(mdk_root, relative)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MDK_FILE_BYTES:
+        raise BuildPreparationIntegrityError(f"locked MDK file is not a bounded regular file: {relative}")
+    data = path.read_bytes()
+    if expected_sha256 is not None:
+        checksum = expected_sha256.lower()
+        if not _SHA256.fullmatch(checksum):
+            raise BuildPreparationIntegrityError(f"invalid locked MDK SHA-256: {relative}")
+        if sha256(data).hexdigest() != checksum:
+            raise BuildPreparationIntegrityError(f"locked MDK SHA-256 mismatch: {relative}")
+    new_total = total + len(data)
+    if new_total > MAX_MDK_TOTAL_BYTES:
+        raise BuildPreparationIntegrityError("locked MDK files exceed total size limit")
+    if supported_path and relative != "gradle/wrapper/gradle-wrapper.jar":
+        if b"\0" in data:
+            raise BuildPreparationIntegrityError(
+                f"binary MDK file is outside the supported subset: {relative}"
+            )
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise BuildPreparationIntegrityError(
+                f"non-UTF-8 MDK file is outside the supported subset: {relative}"
+            ) from error
+    return data, (0o755 if relative == "gradlew" else 0o644), supported_path, new_total
 
 
 def _locked_mdk_files(
@@ -326,44 +373,44 @@ def _locked_mdk_files(
     selected: dict[str, tuple[bytes, int]] = {}
     diagnostics: list[str] = []
     total = 0
-    for key, expected in sorted(manifest.checksums.items()):
-        if not key.startswith("mdk:"):
-            continue
-        relative = _safe_relative(key.removeprefix("mdk:"))
-        supported_path = relative in _SUPPORTED_MDK_PATHS
-        if not supported_path:
-            diagnostics.append(f"unsupported locked MDK path: {relative}")
-        checksum = expected.lower()
-        if not _SHA256.fullmatch(checksum):
-            raise BuildPreparationIntegrityError(f"invalid locked MDK SHA-256: {relative}")
-        path = _checked_path(mdk_root, relative)
-        info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MDK_FILE_BYTES:
-            raise BuildPreparationIntegrityError(f"locked MDK file is not a bounded regular file: {relative}")
-        data = path.read_bytes()
-        actual = sha256(data).hexdigest()
-        if actual != checksum:
-            raise BuildPreparationIntegrityError(f"locked MDK SHA-256 mismatch: {relative}")
-        total += len(data)
-        if total > MAX_MDK_TOTAL_BYTES:
-            raise BuildPreparationIntegrityError("locked MDK files exceed total size limit")
-        if not supported_path:
-            continue
-        if relative != "gradle/wrapper/gradle-wrapper.jar":
-            if b"\0" in data:
-                raise BuildPreparationIntegrityError(
-                    f"binary MDK file is outside the supported subset: {relative}"
-                )
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError as error:
-                raise BuildPreparationIntegrityError(
-                    f"non-UTF-8 MDK file is outside the supported subset: {relative}"
-                ) from error
-        mode = 0o755 if relative == "gradlew" else 0o644
-        selected[relative] = (data, mode)
-    for relative in sorted(_REQUIRED_MDK_PATHS - set(selected)):
-        diagnostics.append(f"locked MDK checksum is unavailable; publication is report-only: {relative}")
+    checksum_entries = sorted((k, v) for k, v in manifest.checksums.items() if k.startswith("mdk:"))
+    if checksum_entries or not manifest.files:
+        for key, expected in checksum_entries:
+            relative = _safe_relative(key.removeprefix("mdk:"))
+            data, mode, supported_path, total = _read_bounded_mdk_entry(
+                mdk_root, relative, total=total, expected_sha256=expected,
+            )
+            if not supported_path:
+                diagnostics.append(f"unsupported locked MDK path: {relative}")
+                continue
+            selected[relative] = (data, mode)
+        for relative in sorted(_REQUIRED_MDK_PATHS - set(selected)):
+            diagnostics.append(f"locked MDK checksum is unavailable; publication is report-only: {relative}")
+    else:
+        for raw_rel in sorted(set(manifest.files)):
+            relative = _safe_relative(raw_rel)
+            data, mode, supported_path, total = _read_bounded_mdk_entry(
+                mdk_root, relative, total=total, expected_sha256=None,
+            )
+            if not supported_path:
+                diagnostics.append(f"unsupported locked MDK path: {relative}")
+                continue
+            selected[relative] = (data, mode)
+        present = set(selected)
+        required_fixed = (
+            "gradle.properties",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "gradle/wrapper/gradle-wrapper.jar",
+            "gradlew",
+            "gradlew.bat",
+        )
+        for relative in required_fixed:
+            if relative not in present:
+                diagnostics.append(f"locked MDK file is missing; publication is report-only: {relative}")
+        if not ({"build.gradle", "build.gradle.kts"} & present):
+            diagnostics.append("locked MDK file is missing; publication is report-only: build.gradle")
+        if not ({"settings.gradle", "settings.gradle.kts"} & present):
+            diagnostics.append("locked MDK file is missing; publication is report-only: settings.gradle")
     files = tuple(BuildFileDigest(path, sha256(data).hexdigest())
                   for path, (data, _) in sorted(selected.items()))
     return selected, files, tuple(diagnostics)

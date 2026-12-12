@@ -31,6 +31,7 @@ test('native Wiki routes forward canonical draft UUIDs and bounded edited JSON',
     await context.apiRequest({method: 'POST', path: route, body: {content: 'x'.repeat(70000)}});
     await context.apiRequest({method: 'POST', path: route + '/submit', body: {expected_login: 'contributor'}});
     await context.apiRequest({method: 'POST', path: '/api/wiki/update', body: {}});
+    await context.apiRequest({method: 'POST', path: '/api/runs/desktop-' + 'a'.repeat(32) + '/rework', body: {}});
     assert.equal(forwarded[0].options.path, route);
     assert.equal(forwarded[0].options.headers.Authorization, 'Bearer host-owned-test-credential');
     assert.equal(JSON.parse(forwarded[1].body).content.length, 70000);
@@ -39,5 +40,5 @@ test('native Wiki routes forward canonical draft UUIDs and bounded edited JSON',
     }
     await assert.rejects(context.apiRequest({method: 'POST', path: '/api/setup', body: {value: 'x'.repeat(70000)}}), /requestTooLarge/);
     await assert.rejects(context.apiRequest({method: 'POST', path: route, body: {content: 'x'.repeat(2 * 1024 * 1024)}}), /requestTooLarge/);
-    assert.equal(forwarded.length, 4);
+    assert.equal(forwarded.length, 5);
 });

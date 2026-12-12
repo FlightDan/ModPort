@@ -230,6 +230,9 @@
         "直接修改所选目录，不新建分支、不复制备份；运行期间请勿同时编辑": "The selected folder will be modified directly, with no new branch or backup. Do not edit it during the run.",
         "我已了解，并会在运行期间停止同时编辑此目录。": "I understand and will stop editing this folder while the run is in progress.",
         "执行预算": "Run budget",
+        "无限预算（全局开关）": "Unlimited budget (global switch)",
+        "开启后不限制总时长、总 Token 与 Agent 调用轮数，适合测试与本地 AI；设置会自动保存。": "Removes total time, total token, and agent turn limits for testing and local AI. Saved automatically.",
+        "不限": "Unlimited",
         "总时间限制": "Total time limit",
         "小时": "hours",
         "所有任务共享本次执行的总时间。": "All tasks share this run's total time limit.",
@@ -399,7 +402,11 @@
         "服务连接失败": "Service connection failed",
         "无法读取本机实例。请检查服务并点击刷新。": "Could not load local instances. Check the service and click Refresh.",
         "OpenAI Responses": "OpenAI Responses",
-        "LOCAL WORKSPACE": "LOCAL WORKSPACE"
+        "LOCAL WORKSPACE": "LOCAL WORKSPACE",
+        "提交返工 / 阻塞修复": "Submit rework / unblock",
+        "提交返工到 {0}": "Submit rework to {0}",
+        "阻塞修复并继续": "Unblock and continue",
+        "已提交返工并恢复后台执行。": "Rework submitted and background execution resumed."
     };
     if(typeof module==='object' && module.exports) module.exports=messages;
     else root.ModPortEnglish=messages;

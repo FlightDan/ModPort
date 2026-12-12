@@ -64,7 +64,7 @@ class SDKBoundaryCase(unittest.TestCase):
     def runTest(self) -> None:
         c_obj = ALL_WORKFLOW_ROLES[self.stage]
         tid = f"matrix/{self.stage}/{self.event}"
-        is_decision = self.stage in {"code_review", "platform_skill_review", "java_skill_review", "supervisor"}
+        is_decision = self.stage in {"code_review", "skill_review", "supervisor"}
         ctx = make_step_context(
             self.root,
             ticket_id=tid,

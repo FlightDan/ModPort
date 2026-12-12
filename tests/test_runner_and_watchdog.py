@@ -1170,7 +1170,7 @@ class ManagedContinuationTests(unittest.TestCase):
                                 id="tc-1",
                                 name="file_write",
                                 arguments={
-                                    "path": ".modport/out/platform-manifest.json",
+                                    "path": ".modport/out/skill-manifest.json",
                                     "content": '{"skill_id": "platform-skill", "rules": []}\n',
                                 },
                             ),
@@ -1178,7 +1178,7 @@ class ManagedContinuationTests(unittest.TestCase):
                                 id="tc-2",
                                 name="file_write",
                                 arguments={
-                                    "path": ".modport/out/platform-skill/SKILL.md",
+                                    "path": ".modport/out/skill/SKILL.md",
                                     "content": "# Platform Skill\n",
                                 },
                             ),
@@ -1194,7 +1194,7 @@ class ManagedContinuationTests(unittest.TestCase):
                 )
 
             handlers = registry()
-            handlers.pop("platform_diff", None)
+            handlers.pop("skill_diff", None)
             client = _SimpleModelClient(_sequenced_turn)
             ops = MigrationOperations(handlers=handlers, model_client=client, isolation_mode="thread")
             req = MigrationRequest(
@@ -1205,7 +1205,7 @@ class ManagedContinuationTests(unittest.TestCase):
             sub = ops.submit(req, run_dir=root, run_id="r-mounted-1")
             res = ops.execute(sub)
             self.assertEqual("succeeded", res.status)
-            self.assertEqual("succeeded", res.snapshot["tasks"]["platform_diff"]["attempts"][-1]["state"])
+            self.assertEqual("succeeded", res.snapshot["tasks"]["skill_diff.platform"]["attempts"][-1]["state"])
             self.assertGreaterEqual(call_count[0], 2)
 
     def test_modport_untracked_clean_checks_and_probe_java_home(self):
@@ -1307,7 +1307,7 @@ class ManagedContinuationTests(unittest.TestCase):
                 del messages, tools, kwargs
                 tok = tokens_seq.pop(0) if tokens_seq else 10
                 return ModelTurnResponse(
-                    text='{"summary_written": true}',
+                    text='{"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []}',
                     tool_calls=[],
                     input_tokens=tok,
                     output_tokens=0,
@@ -1325,11 +1325,12 @@ class ManagedContinuationTests(unittest.TestCase):
                 ws_agent = root / "workspaces" / "agent-bp"
                 (ws_agent / ".modport").mkdir(parents=True, exist_ok=True)
                 (ws_agent / ".modport/background.md").write_text("# Background\n", encoding="utf-8")
+                (ws_agent / ".modport/env-prepare.md").write_text("# Env Prepare\n", encoding="utf-8")
 
                 app.ask(
-                    "background",
+                    "architect",
                     {"source": {"source_commit": "a" * 40, "file_count": 1}},
-                    request_id="r-bp-1:background:1",
+                    request_id="r-bp-1:architect:1",
                     parent_budget_scope_id="run:r-bp-1",
                     root_run_id="r-bp-1",
                     workspace=ws_agent,
@@ -1341,9 +1342,9 @@ class ManagedContinuationTests(unittest.TestCase):
                 self.assertFalse(snap1["exhausted"])
 
                 app.ask(
-                    "background",
+                    "architect",
                     {"source": {"source_commit": "a" * 40, "file_count": 1}},
-                    request_id="r-bp-1:background:2",
+                    request_id="r-bp-1:architect:2",
                     parent_budget_scope_id="run:r-bp-1",
                     root_run_id="r-bp-1",
                     workspace=ws_agent,
@@ -1355,9 +1356,9 @@ class ManagedContinuationTests(unittest.TestCase):
 
                 with self.assertRaisesRegex(Exception, r"tokens budget (exceeded|exhausted)"):
                     app.ask(
-                        "background",
+                        "architect",
                         {"source": {"source_commit": "a" * 40, "file_count": 1}},
-                        request_id="r-bp-1:background:3",
+                        request_id="r-bp-1:architect:3",
                         parent_budget_scope_id="run:r-bp-1",
                         root_run_id="r-bp-1",
                         workspace=ws_agent,

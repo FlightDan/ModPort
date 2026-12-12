@@ -319,10 +319,13 @@ def main():
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--rules', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path, help='new directory outside source root')
-    for side, default in (('source', 'forge'), ('target', 'neoforge')):
+    for side, default, loader_choices in (
+        ('source', 'forge', ('forge', 'neoforge', 'fabric', 'quilt')),
+        ('target', 'neoforge', ('forge', 'neoforge', 'fabric')),
+    ):
         parser.add_argument(f'--{side}-minecraft')
         parser.add_argument(f'--{side}-java')
-        parser.add_argument(f'--{side}-loader', choices=('forge', 'neoforge'))
+        parser.add_argument(f'--{side}-loader', choices=loader_choices)
         parser.add_argument(f'--{side}-loader-version')
     parser.add_argument('--exclude-dir', action='append', default=[])
     parser.add_argument('--include-generated', action='store_true')

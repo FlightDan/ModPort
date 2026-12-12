@@ -66,6 +66,7 @@ ENGLISH = {
     "help.continue_no_assignment_limit": "removing the original assignment limit is unsupported",
     "help.continue_progress": "continue for 8h; extend only on observed progress within a 12h cap",
     "help.retry_dependency_cache": "explicit verified dependency store for the new Run",
+    "help.unlimited_budget": "remove time, token, and agent call/turn limits (retains rework round and disk safety guards; also via MODPORT_UNLIMITED_BUDGET=1)",
     "help.argparse_help": "show this help message and exit",
     "help.argparse_usage": "usage:",
     "help.argparse_positionals": "positional arguments:",

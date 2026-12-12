@@ -30,8 +30,8 @@ function validRequest(input) {
   if (!input || !['GET', 'POST'].includes(input.method) || typeof input.path !== 'string') return false;
   const route = input.path;
   return input.method === 'GET'
-    ? /^\/api\/(bootstrap|model-settings|runs\/[A-Za-z0-9_-]{1,96}|github\/(status|login)|wiki\/contributions(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?)$/.test(route)
-    : /^\/api\/(repository|runs|setup|model-settings|runs\/[A-Za-z0-9_-]{1,96}\/(chat|cancel)|github\/login(?:\/cancel)?|wiki\/(export|update|contributions\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/submit)?))$/.test(route);
+    ? /^\/api\/(bootstrap|model-settings|budget-settings|runs\/[A-Za-z0-9_-]{1,96}|github\/(status|login)|wiki\/contributions(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?)$/.test(route)
+    : /^\/api\/(repository|runs|setup|model-settings|budget-settings|runs\/[A-Za-z0-9_-]{1,96}\/(chat|cancel|rework)|github\/login(?:\/cancel)?|wiki\/(export|update|contributions\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/submit)?))$/.test(route);
 }
 
 function apiRequest(input, nativeFolderSelection = false) {

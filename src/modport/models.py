@@ -218,6 +218,9 @@ class _LockedManifestSchema(_StrictModel):
     source_commit: StrictStr | None = None
     neoforge_channel: StrictStr = "stable"
     minecraft_version: StrictStr | None = None
+    target_loader: StrictStr | None = None
+    loader_version: StrictStr | None = None
+    build_system: StrictStr | None = None
     java_version: StrictStr = "25"
     java_toolchain: dict[StrictStr, StrictStr] = Field(default_factory=dict)
     gradle_version: StrictStr | None = None
@@ -236,7 +239,7 @@ class _LockedManifestSchema(_StrictModel):
     def _req_nonblank(cls, v: str, info: Any) -> str:
         return _nonblank(v, info.field_name)
 
-    @field_validator("source_commit", "gradle_version", "mdk_repository", "mdk_commit", "minecraft_version")
+    @field_validator("source_commit", "gradle_version", "mdk_repository", "mdk_commit", "minecraft_version", "target_loader", "loader_version", "build_system")
     @classmethod
     def _opt_nonblank(cls, v: str | None, info: Any) -> str | None:
         if v is not None and not v.strip():
@@ -536,6 +539,9 @@ class LockedManifest:
     source_commit: str | None = None
     neoforge_channel: str = "stable"
     minecraft_version: str | None = None
+    target_loader: str | None = None
+    loader_version: str | None = None
+    build_system: str | None = None
     java_version: str = "25"
     java_toolchain: Mapping[str, str] = field(default_factory=dict)
     gradle_version: str | None = None
@@ -556,6 +562,15 @@ class LockedManifest:
         object.__setattr__(self, "dependencies", tuple(_freeze(item) for item in self.dependencies))
         object.__setattr__(self, "files", tuple(self.files))
 
+    @property
+    def effective_target_loader(self) -> str:
+        raw = self.target_loader or self.request.target_loader or "neoforge"
+        return str(raw).strip().lower()
+
+    @property
+    def effective_loader_version(self) -> str:
+        return self.loader_version or self.neoforge_version
+
     def validate(self) -> None:
         if not isinstance(self.request, MigrationRequest):
             raise ValueError("request must be a MigrationRequest")
@@ -574,6 +589,9 @@ class LockedManifest:
                 source_commit=self.source_commit,
                 neoforge_channel=self.neoforge_channel,
                 minecraft_version=self.minecraft_version,
+                target_loader=self.target_loader,
+                loader_version=self.loader_version,
+                build_system=self.build_system,
                 java_version=self.java_version,
                 java_toolchain=dict(self.java_toolchain),
                 gradle_version=self.gradle_version,
@@ -605,7 +623,7 @@ class LockedManifest:
             "dependencies": list(self.dependencies),
             "files": list(self.files),
         }
-        for name in ("source_commit", "gradle_version", "mdk_repository", "mdk_commit", "minecraft_version", "mappings_version"):
+        for name in ("source_commit", "gradle_version", "mdk_repository", "mdk_commit", "minecraft_version", "mappings_version", "target_loader", "loader_version", "build_system"):
             value = getattr(self, name)
             if value is not None:
                 result[name] = value
@@ -637,6 +655,9 @@ class LockedManifest:
             source_commit=value.get("source_commit"),
             neoforge_channel=str(value.get("neoforge_channel", "stable")),
             minecraft_version=value.get("minecraft_version"),
+            target_loader=value.get("target_loader"),
+            loader_version=value.get("loader_version"),
+            build_system=value.get("build_system"),
             java_version=str(value.get("java_version", "25")),
             java_toolchain=dict(value.get("java_toolchain", {})),
             gradle_version=value.get("gradle_version"),

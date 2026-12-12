@@ -24,7 +24,7 @@
     }
 
     function create(providers, policy) {
-        const difficultSelection = policy.stages?.migration_plan || policy.roles?.planner || policy.default;
+        const difficultSelection = policy.stages?.architect || policy.roles?.planner || policy.default;
         const routineSelection = policy.stages?.coder || policy.roles?.coder || policy.default;
         const difficultReference = reference(difficultSelection);
         const routineReference = reference(routineSelection);

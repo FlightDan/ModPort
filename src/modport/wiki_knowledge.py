@@ -31,10 +31,8 @@ MAX_DOCUMENT = 512 * 1024
 MAX_PAGES = 8
 MAX_PACK_BYTES = 64 * 1024 * 1024
 RESEARCH_STAGES = frozenset({
-    'skill_resolve', 'skill_lookup', 'platform_diff', 'java_diff',
-    'platform_skill_review', 'java_skill_review', 'background',
-    'research_cleanup', 'migration_inventory', 'migration_plan', 'mod_analysis',
-    'gap_research', 'research_review', 'admin_review', 'knowledge_publish',
+    'codemod_prepare', 'compile_inventory', 'architect',
+    'skill_lookup', 'skill_diff', 'skill_review', 'skill_publish',
 })
 
 
@@ -548,7 +546,7 @@ def identities_for(command):
 
 
 def finding_path(command):
-    prefix = '.modport/gap-research/contributions' if command.stage_id == 'gap_research' else '.modport/wiki-contributions'
+    prefix = '.modport/wiki-contributions'
     identifier = command.command_id
     if not isinstance(identifier, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}', identifier):
         raise ValueError('Contribution execution identifier is invalid')
@@ -593,9 +591,8 @@ def export_run_findings(root, *, store_root=None):
     root = _contained(root)
     header = _read(root / 'run.json')
     drafts, diagnostics = [], []
-    locations = [(root / 'baseline', 'background', '.modport/wiki-contributions'),
-                 (root / 'baseline', 'gap_research', '.modport/gap-research/contributions')]
-    locations.extend((root / 'workspaces' / 'skills' / kind, kind + '_diff', '.modport/wiki-contributions')
+    locations = [(root / 'baseline', 'architect', '.modport/wiki-contributions')]
+    locations.extend((root / 'workspaces' / 'skills' / kind, 'skill_diff', '.modport/wiki-contributions')
                      for kind in ('platform', 'java'))
     for workspace, stage, relative in locations:
         directory = workspace / relative

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import threading
 import unittest
 
@@ -107,6 +108,8 @@ class _ScriptedRoleModelClient:
         "locked_manifest": ".modport/out/locked-manifest.json",
         "manifest_alignment_report": ".modport/out/manifest-alignment-report.json",
         "target_build_log": ".modport/out/target-build.log",
+        "neoforge_server_probe_report": ".modport/out/neoforge-server-probe-report.json",
+        "neoforge_client_probe_report": ".modport/out/neoforge-client-probe-report.json",
     },
     produces_git_commit=True,
 )
@@ -117,6 +120,8 @@ def _seed_dev(ctx) -> dict:
         (".modport/out/locked-manifest.json", '{"minecraft_version": "1.21.1"}\n'),
         (".modport/out/manifest-alignment-report.json", '{"status": "passed"}\n'),
         (".modport/out/target-build.log", "BUILD SUCCESSFUL\n"),
+        (".modport/out/neoforge-server-probe-report.json", '{"status": "unverified"}\n'),
+        (".modport/out/neoforge-client-probe-report.json", '{"status": "unverified"}\n'),
         ("README.txt", "base\n"),
     ):
         p = ctx.workspace / rel
@@ -127,9 +132,14 @@ def _seed_dev(ctx) -> dict:
         "preparation_status": "applied",
         "changed_paths": ["README.txt"],
         "status": "passed",
+        "needs_integration_fix": False,
+        "merged_head_sha": "a" * 40,
         "primary_jar_rel": "build/libs/mod.jar",
         "jar_count": 1,
         "alignment_status": "passed",
+        "preflight_status": "passed",
+        "server_probe_status": "unverified",
+        "client_probe_status": "unverified",
         "impl": {
             "development_base": "a" * 40,
             "tasks": [
@@ -153,7 +163,6 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             seed = await _seed_dev()
             c1_t = role_coder["u1"](
                 impl=seed.data["impl"],
-                goal={"task_id": "u1", "owned_paths": ["src/u1/**"], "acceptance_count": 1, "check_count": 1},
                 deps=[],
                 env=seed.data["env"],
                 unit="u1",
@@ -161,7 +170,6 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             )
             c2_t = role_coder["u2"](
                 impl=seed.data["impl"],
-                goal={"task_id": "u2", "owned_paths": ["src/u2/**"], "acceptance_count": 1, "check_count": 1},
                 deps=[],
                 env=seed.data["env"],
                 unit="u2",
@@ -169,7 +177,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             )
             for turn in ctx.converge("mini_conv", max_rounds=3):
                 snaps = await ctx.all([c1_t, c2_t])
-                if await turn.decide(role_review, build=seed, coders=snaps, candidate={"modified": True, "summary": "ok"}):
+                if await turn.decide(role_review, build=seed, verify=seed, coders=snaps, base_commit=seed):
                     break
             final_snaps = await ctx.all([c1_t, c2_t])
             return {"u1": final_snaps[0].data, "u2": final_snaps[1].data}
@@ -204,7 +212,6 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             seed = await _seed_dev()
             c1 = await role_coder["u1"](
                 impl=seed.data["impl"],
-                goal={"task_id": "u1", "owned_paths": ["src/u1/**"], "acceptance_count": 1, "check_count": 1},
                 deps=[],
                 env=seed.data["env"],
                 unit="u1",
@@ -273,6 +280,980 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(AdapterError, "owned_paths"):
                 StructuredRoleAdapter()._finalize_output(req, '{"unit":"u1","touched_files":["src/u1/Ok.java"]}')
+
+    def test_supervisor_branch_fault_receives_submit_decision_and_recovers(self) -> None:
+        class _RetrySupervisorClient:
+            def __init__(self) -> None:
+                self.seen_tools: list[list[str]] = []
+                self.faults: list[str] = []
+
+            def complete_turn(self, messages, tools, *, model: str, **kwargs) -> ModelTurnResponse:
+                del model, kwargs
+                self.seen_tools.append([str(t.get("name") or "") for t in (tools or ())])
+                if messages[-1].get("role") == "user":
+                    self.faults.append(str(messages[-1].get("content") or ""))
+                    return ModelTurnResponse(
+                        text="",
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="tc-sup-retry",
+                                name="submit_decision",
+                                arguments={"action": "retry", "reason": "recover faulted step"},
+                            )
+                        ],
+                        input_tokens=30,
+                        output_tokens=15,
+                    )
+                return ModelTurnResponse(text="", tool_calls=[], input_tokens=10, output_tokens=5)
+
+        attempts = [0]
+
+        @step(name="flaky_build_step")
+        def _flaky_step(ctx) -> dict:
+            del ctx
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("target_build_failed: synthetic failure")
+            return {"status": "passed"}
+
+        @workflow(supervision=SupervisionPolicy(supervisor=AGENT_ROLES["supervisor"], max_retries=2))
+        async def _wf(ctx: WorkflowContext) -> dict:
+            del ctx
+            snap = await _flaky_step()
+            return snap.data
+
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run-sup"
+            run_dir.mkdir()
+            client = _RetrySupervisorClient()
+            app = build_agent_app(run_dir, model_client=client)
+            engine = WorkflowEngine(app.state_dir, agent_app=app, enable_dbos=True)
+            try:
+                wf_run = engine.run(_wf, run_id="run-sup-retry")
+                self.assertEqual("succeeded", wf_run.status, wf_run.error)
+                self.assertEqual(2, attempts[0])
+                self.assertTrue(client.seen_tools)
+                self.assertIn("submit_decision", client.seen_tools[0])
+                self.assertIn("target_build_failed: synthetic failure", client.faults[0])
+            finally:
+                engine.close()
+                app.close()
+
+    def test_coder_prose_touched_files_summary_does_not_trigger_false_owned_paths_violation(self) -> None:
+        import json
+        from dispatcher_sdk.agents.ports import RuntimeRequest
+        from dispatcher_sdk.core.errors import AdapterError
+        from modport.agent_runtime import StructuredRoleAdapter
+
+        with TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            (ws / ".modport/in").mkdir(parents=True)
+            (ws / ".modport/goal-reports").mkdir(parents=True)
+            (ws / ".modport/in/coder-goal.json").write_text(
+                '{"task_id": "u1", "owned_paths": ["src/u1/**"]}',
+                encoding="utf-8",
+            )
+            (ws / ".modport/goal-reports/report.json").write_text(
+                '{"unit": "u1", "status": "completed", "touched_files": ["src/u1/Alpha.java", "src/u1/Beta.java"]}',
+                encoding="utf-8",
+            )
+            req = RuntimeRequest(
+                invocation_id="inv-prose-1",
+                agent="coder",
+                config={},
+                prompt="",
+                input={"unit": "u1"},
+                workspace=ws,
+                state_dir=Path(tmp) / "sdk",
+                session_id="s1",
+                deadline=None,
+                metadata={},
+            )
+            prose = "62 owned Java files; full list recorded in .modport/goal-reports/report.json"
+            out = StructuredRoleAdapter()._finalize_output(
+                req,
+                json.dumps({"unit": "u1", "status": "completed", "touched_files": prose}),
+            )
+            self.assertEqual("u1", out["unit"])
+            self.assertEqual(["src/u1/Alpha.java", "src/u1/Beta.java"], out["touched_files"])
+
+            (ws / ".modport/goal-reports/report.json").write_text(
+                '{"unit": "u1", "status": "completed", "touched_files": ["src/other/Rogue.java"]}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(AdapterError) as bad_err:
+                StructuredRoleAdapter()._finalize_output(
+                    req,
+                    json.dumps({"unit": "u1", "status": "completed", "touched_files": prose}),
+                )
+            self.assertEqual("owned_paths_violation", bad_err.exception.code)
+
+    def test_embedded_vendor_skills_and_escalation_audit_model_policy_and_blob_evidence(self) -> None:
+        from modport.agent_runtime import AgentRuntimeContext, build_spec_with_model_policy
+        from modport.model_policy import load_model_config, resolve_model
+        from modport.opencode_shell_mcp import execute_workspace_tool
+        from modport.prompts import READONLY_ROLES, STAGE_PROMPTS, role_prompt_text
+        from modport.sdk_workflows import open_modport_workflow_engine
+
+        for role_name in STAGE_PROMPTS:
+            prompt = role_prompt_text(role_name)
+            self.assertLessEqual(len(prompt), 12_000, f"{role_name} exceeded prompt budget")
+            if role_name in READONLY_ROLES:
+                self.assertNotIn("MODPORT_TARGET_RUNTIME_DIR", prompt)
+            if role_name == "coder":
+                self.assertIn("Preserve observable behavior", prompt)
+            self.assertNotIn("superpowers-handoff", prompt)
+            self.assertNotIn("artifacts/diagnostics/target-build.log", prompt)
+            self.assertNotIn("MODPORT_GRADLE_LAUNCHER", prompt)
+
+        with TemporaryDirectory() as cfg_tmp:
+            cfg_file = Path(cfg_tmp) / "test-modport-models.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "default": {"model": "openai/gpt-5.4", "reasoning_effort": "medium"},
+                        "roles": {"supervisor": {"model": "openai/gpt-5.4", "reasoning_effort": "medium"}},
+                        "stages": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_model_config(cfg_file)
+        self.assertEqual(("openai/gpt-5.4", "medium"), resolve_model(cfg, "supervisor"))
+        spec = build_spec_with_model_policy(cfg)
+        self.assertEqual("openai/gpt-5.4", spec["agents"]["supervisor"]["runtime"]["model"])
+        self.assertEqual("medium", spec["agents"]["supervisor"]["runtime"]["reasoning"])
+        self.assertNotIn("escalation_audit", spec["agents"])
+
+        with TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run-blob-ev"
+            ws = run_dir / "workspaces" / "audit"
+            ws.mkdir(parents=True)
+            eng = open_modport_workflow_engine(run_dir, enable_dbos=False)
+            try:
+                eng.store.create_or_get_run("r-blob-ev", "modport_migration_workflow", {})
+                trow, _ = eng.store.register_or_invalidate_ticket(
+                    run_id="r-blob-ev",
+                    ticket_id="root/coder[__integrate__]",
+                    scope_path="root",
+                    role="coder",
+                    instance_key="__integrate__",
+                    kind="role",
+                    reworkable=True,
+                    owner_loop_key=None,
+                    input_digest="d1",
+                    input_lineage=[],
+                    payload={},
+                )
+                handle = eng.blobs.put_text(
+                    '{"unit": "__integrate__", "summary": "target error belongs to unit u2"}\n',
+                    name="coder_goal_report",
+                    source_path=".modport/goal-reports/report.json",
+                )
+                eng.store.settle_ticket(
+                    run_id="r-blob-ev",
+                    ticket_id="root/coder[__integrate__]",
+                    rev=int(trow["current_rev"]),
+                    role="coder",
+                    instance_key="__integrate__",
+                    input_digest="d1",
+                    input_lineage=[],
+                    data={"unit": "__integrate__", "status": "completed", "touched_files": []},
+                    artifacts={"coder_goal_report": handle.to_dict()},
+                    git_commit=None,
+                    session_id=None,
+                    invocation_id=None,
+                )
+            finally:
+                eng.close()
+
+            rt_ctx = AgentRuntimeContext(run_dir=run_dir)
+            ev = execute_workspace_tool(
+                rt_ctx,
+                ws,
+                "retrieve_producer_evidence",
+                {"producer_id": "coder[__integrate__]", "path": ".modport/goal-reports/report.json"},
+                agent="supervisor",
+            )
+            self.assertIn("belongs to unit u2", ev["content"])
+
+    def test_phase1_d3_d4_tool_whitelist_readonly_shell_and_anthropic_settings(self) -> None:
+        import json
+        import os
+        from unittest.mock import patch
+
+        from dispatcher_sdk.agents.model_client import ModelTurnResponse, ToolCallRequest
+        from modport.agent_runtime import (
+            AgentRuntimeContext,
+            ROLE_ALLOWED_CUSTOM_TOOLS,
+            build_agent_app,
+            build_custom_tools,
+        )
+        from modport.desktop_model_settings import provider_key_environment, validate_providers
+        from modport.opencode_provider import managed_provider_config
+        from modport.opencode_shell_mcp import _READ_ONLY_ROLES
+        from modport.triad_contracts import MODPORT_AGENT_SPEC
+        from modport.working_goal import working_goal_schema
+
+        # D3.5: Readonly judge/supervisor roles disable shell in both spec and MCP dispatcher
+        for ro_role in ("code_review", "skill_review", "supervisor"):
+            self.assertEqual({"shell": False}, MODPORT_AGENT_SPEC["agents"][ro_role].get("tools"))
+            self.assertIn(ro_role, _READ_ONLY_ROLES)
+
+        # D3.6: Desktop settings accept native anthropic provider and map ANTHROPIC_API_KEY
+        self.assertEqual("ANTHROPIC_API_KEY", provider_key_environment("anthropic"))
+        validated = validate_providers(
+            [
+                {
+                    "id": "anthropic",
+                    "name": "Anthropic",
+                    "api_type": "anthropic",
+                    "base_url": "https://api.anthropic.com/v1",
+                    "models": [
+                        {
+                            "id": "claude-opus-4-6",
+                            "context_window": 200000,
+                            "max_output_tokens": 32000,
+                            "reasoning_efforts": ["medium", "high", "max"],
+                        }
+                    ],
+                }
+            ]
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "MODPORT_DESKTOP_PROVIDER_CONFIG": json.dumps(validated),
+                "ANTHROPIC_API_KEY": "sk-ant-test",
+            },
+            clear=False,
+        ):
+            cat = managed_provider_config()
+            self.assertEqual("@ai-sdk/anthropic", cat["anthropic"]["npm"])
+
+        # D4: Legacy in-process keys remain intact while exposed custom_tool_specs are deduplicated per role
+        with TemporaryDirectory() as tmp:
+            root = (Path(tmp) / "run-d4").resolve()
+            root.mkdir(parents=True)
+            tools_dict = build_custom_tools(AgentRuntimeContext(run_dir=root))
+            for compat_key in ("retrieve_producer_evidence", "read_run_artifact", "update_working_goal"):
+                self.assertIn(compat_key, tools_dict)
+            self.assertEqual(working_goal_schema(), tools_dict["update_working_goal"]["parameters"])
+            self.assertIn("context", tools_dict["read_source_archive"]["parameters"]["properties"])
+            self.assertIn("source_kind", tools_dict["read_source_archive"]["parameters"]["properties"])
+            self.assertIn("/modport-minecraft-artifacts", tools_dict["read_source_archive"]["description"])
+            self.assertIn("seed_ids", tools_dict["query_context_graph"]["parameters"]["properties"])
+            self.assertIn("output", tools_dict["retrieve_producer_evidence"]["parameters"]["properties"])
+
+            seen_tools: dict[str, list[str]] = {}
+
+            class _InspectToolsClient:
+                def complete_turn(self, messages, tools, **_kw) -> ModelTurnResponse:
+                    sys_txt = str(messages[0].get("content") or "")
+                    tool_names = [str(t["name"]) for t in tools]
+                    if "Inspect branch fault diagnostics" in sys_txt:
+                        seen_tools["supervisor"] = tool_names
+                        if messages[-1].get("role") == "user":
+                            return ModelTurnResponse(
+                                text="",
+                                tool_calls=[
+                                    ToolCallRequest(id="d1", name="submit_decision", arguments={"action": "ok"})
+                                ],
+                            )
+                        return ModelTurnResponse(text="", tool_calls=[])
+                    if "Audit the migrated code tree" in sys_txt:
+                        seen_tools["code_review"] = tool_names
+                        if messages[-1].get("role") == "user":
+                            return ModelTurnResponse(
+                                text="",
+                                tool_calls=[
+                                    ToolCallRequest(id="d2", name="submit_decision", arguments={"action": "ok"})
+                                ],
+                            )
+                        return ModelTurnResponse(text="", tool_calls=[])
+                    if "Migrate ONLY files matching your assigned unit" in sys_txt:
+                        seen_tools["coder"] = tool_names
+                        return ModelTurnResponse(text='{"unit": "u1", "status": "completed", "touched_files": []}')
+                    return ModelTurnResponse(text='{"ok": true}', tool_calls=[])
+
+            app = build_agent_app(root, model_client=_InspectToolsClient())
+            try:
+                ws_sup = root / "workspaces" / "sup"
+                ws_sup.mkdir(parents=True)
+                app.invoke(
+                    "supervisor",
+                    {"kind": "escalation_audit"},
+                    workspace=ws_sup,
+                    metadata={"decision_context": {"kind": "escalation_audit"}},
+                ).wait(timeout=10.0)
+
+                ws_ro = root / "workspaces" / "ro"
+                ws_ro.mkdir(parents=True)
+                app.invoke(
+                    "code_review",
+                    {"build": {}, "verify": {}},
+                    workspace=ws_ro,
+                    metadata={"decision_context": {"loop_key": "dev"}},
+                ).wait(timeout=10.0)
+
+                ws_c = root / "workspaces" / "c1"
+                (ws_c / ".modport/goal-reports").mkdir(parents=True)
+                (ws_c / ".modport/goal-reports/report.json").write_text(
+                    '{"unit": "u1", "status": "completed", "touched_files": []}',
+                    encoding="utf-8",
+                )
+                app.invoke("coder", {"unit": "u1"}, workspace=ws_c).wait(timeout=10.0)
+            finally:
+                app.close()
+
+            self.assertIn("retrieve_producer_evidence", seen_tools["supervisor"])
+            self.assertIn("submit_decision", seen_tools["supervisor"])
+            self.assertNotIn("modport_sandbox_run_project_command", seen_tools["supervisor"])
+            self.assertNotIn("bash", seen_tools["code_review"])
+            self.assertNotIn("modport_sandbox_run_project_command", seen_tools["code_review"])
+            self.assertNotIn("retrieve_producer_evidence", seen_tools["code_review"])
+            for expected_ro in ROLE_ALLOWED_CUSTOM_TOOLS["code_review"]:
+                self.assertIn(expected_ro, seen_tools["code_review"])
+            self.assertNotIn("retrieve_producer_evidence", seen_tools["coder"])
+            self.assertNotIn("modport_goal_update_working_goal", seen_tools["coder"])
+            self.assertNotIn("update_working_goal", seen_tools["coder"])
+            for coord_tool in ("agent_send", "agent_call", "agent_wait", "agent_cancel"):
+                self.assertNotIn(coord_tool, seen_tools["coder"])
+                self.assertNotIn(coord_tool, seen_tools["code_review"])
+                self.assertNotIn(coord_tool, seen_tools["supervisor"])
+            for expected_c in ROLE_ALLOWED_CUSTOM_TOOLS["coder"]:
+                self.assertIn(expected_c, seen_tools["coder"])
+
+    def test_phase1_d5_head_tail_truncation_and_triad_safe_unit_compile_slicing(self) -> None:
+        import json
+        import sys
+
+        from dispatcher_sdk.agents.model_client import ModelTurnResponse
+        from dispatcher_sdk.workflows import StepContext
+        from dispatcher_sdk.workspace.blobs import BlobStore
+        from dispatcher_sdk.workspace.git_store import GitStore
+        from modport.agent_runtime import build_agent_app
+        from modport.goal_planning import build_unit_goal_doc, slice_unit_compiler_diagnostics
+        from modport.handlers import _bounded_failure_tail
+        from modport.opencode_shell_mcp import _bounded_command
+
+        # 1. _bounded_command retains both head and tail with inline [TRUNCATED ...] marker
+        with TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "cmd-ws"
+            ws.mkdir()
+            py_cmd = [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.write('HEAD_ERR_MARKER\\n' + ('x' * 45000) + '\\nTAIL_SUMMARY_MARKER\\n')",
+            ]
+            res = _bounded_command(py_cmd, ws, timeout=10.0)
+            self.assertTrue(res["stdout_truncated"])
+            self.assertIn("HEAD_ERR_MARKER", res["stdout"])
+            self.assertIn("TAIL_SUMMARY_MARKER", res["stdout"])
+            self.assertIn("[TRUNCATED", res["stdout"])
+
+            # 2. _bounded_failure_tail preserves head and tail
+            big_log = Path(tmp) / "target-build.log"
+            big_log.write_text("FIRST_JAVAC_ERROR\n" + ("y" * 50000) + "\nGRADLE_BUILD_FAILED_TAIL\n", encoding="utf-8")
+            tail_txt = _bounded_failure_tail("", big_log, max_chars=2000)
+            self.assertIn("FIRST_JAVAC_ERROR", tail_txt)
+            self.assertIn("GRADLE_BUILD_FAILED_TAIL", tail_txt)
+            self.assertIn("[TRUNCATED", tail_txt)
+
+            # 3. slice_unit_compiler_diagnostics filters owned multi-line javac/kotlinc blocks
+            sample_log = (
+                "/workspace/src/main/java/com/mod/core/CoreApi.java:14: error: cannot find symbol\n"
+                "    MissingType x;\n"
+                "    ^\n"
+                "  symbol:   class MissingType\n"
+                "  location: class CoreApi\n"
+                "/workspace/src/main/java/com/mod/feature/Feat.java:28: error: incompatible types: int cannot be converted to String\n"
+                "    String s = 42;\n"
+                "               ^\n"
+                "> Task :compileJava FAILED\n"
+            )
+            sliced = slice_unit_compiler_diagnostics(sample_log, ["src/main/java/com/mod/feature/**"])
+            self.assertEqual(1, sliced["owned_error_count"])
+            self.assertEqual(1, sliced["other_error_count"])
+            self.assertEqual(1, len(sliced["owned_blocks"]))
+            self.assertIn("Feat.java:28: error:", sliced["owned_blocks"][0])
+            self.assertIn("String s = 42;", sliced["owned_blocks"][0])
+            self.assertNotIn("CoreApi.java", sliced["owned_blocks"][0])
+
+            # 4. build_unit_goal_doc embeds owned initial_compile_errors
+            step_ws = Path(tmp) / "goal-ws"
+            (step_ws / ".modport/in").mkdir(parents=True)
+            plan_sample = {"tasks": [{"id": "u_feat", "owned_paths": ["src/main/java/com/mod/feature/**"]}]}
+            (step_ws / ".modport/in/migration-inventory.json").write_text(
+                json.dumps(
+                    {
+                        "issues": [
+                            {"kind": "compiler_error", "path": "src/main/java/com/mod/core/CoreApi.java", "line": 14, "summary": "cannot find symbol"},
+                            {"kind": "compiler_error", "path": "src/main/java/com/mod/feature/Feat.java", "line": 28, "summary": "incompatible types"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            goal_written = build_unit_goal_doc(step_ws, plan_doc=plan_sample, unit="u_feat")
+            self.assertEqual(1, len(goal_written["initial_compile_errors"]))
+            self.assertEqual("src/main/java/com/mod/feature/Feat.java", goal_written["initial_compile_errors"][0]["path"])
+
+            # 5. StructuredRoleAdapter injects _modport_unit_compile_diagnostics without dirtying .modport/in/**
+            run_root = (Path(tmp) / "run-d5").resolve()
+            (run_root / "artifacts/diagnostics").mkdir(parents=True)
+            (run_root / "artifacts/diagnostics/target-build.log").write_text(sample_log, encoding="utf-8")
+            c_ws = run_root / "workspaces" / "c_feat"
+            (c_ws / ".modport/in").mkdir(parents=True)
+            (c_ws / ".modport/in/coder-goal.json").write_text(
+                json.dumps({"task_id": "u_feat", "owned_paths": ["src/main/java/com/mod/feature/**"]}),
+                encoding="utf-8",
+            )
+            (c_ws / ".modport/goal-reports").mkdir(parents=True)
+            (c_ws / ".modport/goal-reports/report.json").write_text(
+                json.dumps({"unit": "u_feat", "status": "completed", "touched_files": []}),
+                encoding="utf-8",
+            )
+            before_in_files = sorted(p.name for p in (c_ws / ".modport/in").iterdir())
+            seen_user_payloads: list[str] = []
+
+            class _DiagCaptureClient:
+                def complete_turn(self, messages, tools, **_kw) -> ModelTurnResponse:
+                    del tools
+                    seen_user_payloads.append(str(messages[-1].get("content") or ""))
+                    return ModelTurnResponse(text='{"unit": "u_feat", "status": "completed", "touched_files": []}')
+
+            app = build_agent_app(run_root, model_client=_DiagCaptureClient())
+            try:
+                app.invoke(
+                    "coder",
+                    {"unit": "u_feat", "_sdk_rework_feedback": {"instructions": "fix compile"}},
+                    workspace=c_ws,
+                ).wait(timeout=10.0)
+            finally:
+                app.close()
+
+            after_in_files = sorted(p.name for p in (c_ws / ".modport/in").iterdir())
+            self.assertEqual(before_in_files, after_in_files)
+            self.assertIn("_modport_unit_compile_diagnostics", seen_user_payloads[0])
+            self.assertIn("Feat.java:28: error:", seen_user_payloads[0])
+            self.assertNotIn("CoreApi.java", seen_user_payloads[0])
+
+    def test_phase3_step4_default_meter_stripped_report_canonicalized_and_plan_self_repair(self) -> None:
+        """Step 4 encoded invariants: default tool_result omits countdown, report.json canonicalizes 5 fields, and migration_plan self-repairs once."""
+        import json
+        from dispatcher_sdk.agents.model_client import ModelTurnResponse, ToolCallRequest
+        from modport.agent_runtime import build_agent_app
+
+        with TemporaryDirectory() as tmp:
+            run_root = (Path(tmp) / "run-p3s4").resolve()
+            seen_tool_msgs: list[str] = []
+            seen_tool_names: list[set[str]] = []
+            plan_turns = {"n": 0}
+
+            class _Step4Client:
+                def complete_turn(self, messages, tools, **_kw) -> ModelTurnResponse:
+                    seen_tool_names.append(
+                        {str(t.get("name") or (t.get("function") or {}).get("name") or "") for t in (tools or [])}
+                    )
+                    sys_txt = str(messages[0].get("content") or "")
+                    if ".modport/development-plan.json" in sys_txt and "migration-plan.md" in sys_txt:
+                        plan_turns["n"] += 1
+                        last_user = str(messages[-1].get("content") or "")
+                        if plan_turns["n"] == 1:
+                            # First attempt writes invalid empty owned_paths task
+                            return ModelTurnResponse(
+                                text="",
+                                tool_calls=[
+                                    ToolCallRequest(
+                                        id="p-w1",
+                                        name="file_write",
+                                        arguments={
+                                            "path": ".modport/development-plan.json",
+                                            "content": json.dumps({"tasks": [{"id": "bad-meta", "dependencies": [], "owned_paths": []}]}),
+                                        },
+                                    )
+                                ],
+                            )
+                        if plan_turns["n"] == 2 and "invalid_plan_tasks" not in last_user:
+                            return ModelTurnResponse(text='{"task_count": 1, "task_ids": ["bad-meta"]}')
+                        if "invalid_plan_tasks" in last_user:
+                            return ModelTurnResponse(
+                                text="",
+                                tool_calls=[
+                                    ToolCallRequest(
+                                        id="p-w2",
+                                        name="file_write",
+                                        arguments={
+                                            "path": ".modport/development-plan.json",
+                                            "content": json.dumps({"tasks": [{"id": "core", "dependencies": [], "owned_paths": ["src/main/**"]}]}),
+                                        },
+                                    )
+                                ],
+                            )
+                        return ModelTurnResponse(text='{"task_count": 1, "task_ids": ["core"]}')
+
+                    # coder path
+                    t_msgs = [m for m in messages if m.get("role") == "tool"]
+                    if not t_msgs:
+                        return ModelTurnResponse(
+                            text="",
+                            tool_calls=[
+                                ToolCallRequest(
+                                    id="c-rep",
+                                    name="file_write",
+                                    arguments={
+                                        "path": ".modport/goal-reports/report.json",
+                                        "content": json.dumps({"unit": "core", "validation": "compileJava passed"}),
+                                    },
+                                )
+                            ],
+                        )
+                    seen_tool_msgs.append(str(t_msgs[-1].get("content") or ""))
+                    return ModelTurnResponse(text='{"unit": "core", "status": "completed", "touched_files": []}')
+
+            app = build_agent_app(run_root, model_client=_Step4Client())
+            try:
+                p_ws = run_root / "workspaces" / "plan1"
+                (p_ws / ".modport").mkdir(parents=True)
+                (p_ws / ".modport/dependency-plan.md").write_text("# dep\n", encoding="utf-8")
+                (p_ws / ".modport/migration-plan.md").write_text("# plan\n", encoding="utf-8")
+                p_out = app.invoke("architect", {"phase": "plan_author", "inventory": {}}, workspace=p_ws).wait(timeout=10.0)
+                self.assertEqual({"task_count": 1, "task_ids": ["core"]}, p_out)
+
+                c_ws = run_root / "workspaces" / "coder1"
+                c_ws.mkdir(parents=True)
+                app.invoke("coder", {"unit": "core"}, workspace=c_ws).wait(timeout=10.0)
+            finally:
+                app.close()
+
+            self.assertTrue(seen_tool_names)
+            for names in seen_tool_names:
+                self.assertNotIn("agent_call", names)
+                self.assertNotIn("agent_send", names)
+            self.assertTrue(seen_tool_msgs)
+            self.assertNotIn("budget_left:", seen_tool_msgs[-1])
+            norm_rep = json.loads((c_ws / ".modport/goal-reports/report.json").read_text(encoding="utf-8"))
+            self.assertEqual("core", norm_rep["unit"])
+            self.assertEqual("completed", norm_rep["status"])
+            self.assertEqual([], norm_rep["touched_files"])
+            self.assertEqual("compileJava passed", norm_rep["verification_evidence"])
+            self.assertEqual([], norm_rep["external_blockers"])
+
+    def test_architect_continuous_shared_session_and_on_demand_integration_cleanup(self) -> None:
+        """Architect inherits one continuous session across compile_inventory; coder[__integrate__] runs only on seam failure."""
+        import json
+        from modport import Budget, MigrationOperations, MigrationRequest
+        from modport.sdk_workflows import open_modport_workflow_engine
+        from tests.support.stage_fakes import registry, write_fixture_declared_artifacts
+
+        seen_sys: list[str] = []
+        seen_tools: list[str] = []
+        plan_phase_history: list[str] = []
+
+        class _ArchitectSharedClient:
+            def complete_turn(self, messages, tools, **_kw) -> ModelTurnResponse:
+                seen_sys.append(str(messages[0].get("content") or ""))
+                seen_tools.append(json.dumps(tools, sort_keys=True))
+                t_msgs = [m for m in messages if m.get("role") == "tool"]
+                last_user = next((str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"), "")
+                is_plan = '"phase": "plan_author"' in last_user or "migration-inventory.json" in last_user
+                if not is_plan:
+                    if not t_msgs:
+                        return ModelTurnResponse(
+                            text="ENV_ADAPT_MEMORY_ANCHOR",
+                            tool_calls=[
+                                ToolCallRequest(id="ea-bg", name="file_write", arguments={"path": ".modport/background.md", "content": "# BG\n"}),
+                                ToolCallRequest(id="ea-ep", name="file_write", arguments={"path": ".modport/env-prepare.md", "content": "# EP\n"}),
+                            ],
+                        )
+                    return ModelTurnResponse(text='{"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []}')
+                if not plan_phase_history:
+                    plan_phase_history.append(json.dumps(messages, ensure_ascii=False))
+                if len(t_msgs) <= 2:
+                    plan_json = json.dumps(
+                        {
+                            "tasks": [
+                                {"id": "u_a", "dependencies": [], "owned_paths": ["src/a/**"]},
+                                {"id": "u_b", "dependencies": [], "owned_paths": ["src/b/**"]},
+                            ]
+                        }
+                    )
+                    return ModelTurnResponse(
+                        text="",
+                        tool_calls=[
+                            ToolCallRequest(id="pa-dep", name="file_write", arguments={"path": ".modport/dependency-plan.md", "content": "# Dep\n"}),
+                            ToolCallRequest(id="pa-mp", name="file_write", arguments={"path": ".modport/migration-plan.md", "content": "# Plan\n"}),
+                            ToolCallRequest(id="pa-dp", name="file_write", arguments={"path": ".modport/development-plan.json", "content": plan_json}),
+                        ],
+                    )
+                return ModelTurnResponse(text='{"task_count": 2, "task_ids": ["u_a", "u_b"]}')
+
+        with TemporaryDirectory() as tmp:
+            # Case A: Clean multi-unit integration -> continuous architect session + 0 coder[__integrate__] calls
+            coder_units_clean: list[str] = []
+
+            def track_coder_clean(ctx, *, unit: str, **_kw):
+                coder_units_clean.append(unit)
+                write_fixture_declared_artifacts(ctx)
+                return {"unit": unit, "status": "completed", "touched_files": []}
+
+            h_clean = registry(overrides={"coder": track_coder_clean})
+            h_clean.pop("architect", None)
+            h_clean.pop("plan_lock", None)
+            root_clean = Path(tmp) / "run-clean"
+            ops_clean = MigrationOperations(handlers=h_clean, model_client=_ArchitectSharedClient(), isolation_mode="thread")
+            req = MigrationRequest(
+                "demo", "https://example.invalid/demo.git", "1.20.1", "1.21.1",
+                source_revision="a" * 40, validation_scope="compile_package", budget=Budget(max_seconds=600),
+            )
+            res_clean = ops_clean.run(req, run_dir=root_clean, run_id="arch-clean-1")
+            self.assertEqual("succeeded", res_clean.status)
+            self.assertEqual(["u_a", "u_b"], sorted(coder_units_clean))
+            self.assertNotIn("__integrate__", coder_units_clean)
+            self.assertGreaterEqual(len(seen_sys), 4)
+            self.assertEqual(1, len(set(seen_sys)))
+            self.assertEqual(1, len(set(seen_tools)))
+            self.assertTrue(plan_phase_history)
+            self.assertIn("ENV_ADAPT_MEMORY_ANCHOR", plan_phase_history[0])
+
+            eng = open_modport_workflow_engine(root_clean, enable_dbos=False)
+            try:
+                s_env = eng.store.get_snapshot("arch-clean-1", "root/architect[env_adapt]", 1)
+                s_plan = eng.store.get_snapshot("arch-clean-1", "root/architect[plan_author]", 1)
+                self.assertIsNotNone(s_env)
+                self.assertIsNotNone(s_plan)
+                self.assertTrue(s_env["session_id"])
+                self.assertEqual(s_env["session_id"], s_plan["session_id"])
+            finally:
+                eng.close()
+
+            # Case B: Cross-unit seam failure on soft build -> invokes coder[__integrate__] on demand
+            coder_units_seam: list[str] = []
+            build_calls = [0]
+
+            def track_coder_seam(ctx, *, unit: str, **_kw):
+                coder_units_seam.append(unit)
+                write_fixture_declared_artifacts(ctx)
+                return {"unit": unit, "status": "completed", "touched_files": []}
+
+            def soft_then_pass_build(ctx, *, allow_soft_build_failure: bool = False, **_kw):
+                build_calls[0] += 1
+                write_fixture_declared_artifacts(ctx)
+                if build_calls[0] == 1 and allow_soft_build_failure:
+                    return {
+                        "status": "needs_fix",
+                        "needs_integration_fix": True,
+                        "merged_head_sha": ctx.base_sha or ("a" * 40),
+                        "primary_jar_rel": "pending",
+                        "jar_count": 0,
+                        "alignment_status": "failed",
+                    }
+                return {
+                    "status": "passed",
+                    "needs_integration_fix": False,
+                    "merged_head_sha": ctx.base_sha or ("a" * 40),
+                    "primary_jar_rel": "build/libs/demo.jar",
+                    "jar_count": 1,
+                    "alignment_status": "passed",
+                }
+
+            def two_unit_plan(ctx, **_kw):
+                ws = ctx.workspace
+                (ws / ".modport").mkdir(parents=True, exist_ok=True)
+                (ws / ".modport/dependency-plan.md").write_text("# Dep\n", encoding="utf-8")
+                (ws / ".modport/migration-plan.md").write_text("# Plan\n", encoding="utf-8")
+                (ws / ".modport/development-plan.json").write_text(
+                    json.dumps(
+                        {
+                            "tasks": [
+                                {"id": "u_a", "dependencies": [], "owned_paths": ["src/a/**"]},
+                                {"id": "u_b", "dependencies": [], "owned_paths": ["src/b/**"]},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return {"task_count": 2, "task_ids": ["u_a", "u_b"]}
+
+            h_seam = registry(
+                overrides={
+                    "architect[plan_author]": two_unit_plan,
+                    "coder": track_coder_seam,
+                    "target_integrate_build": soft_then_pass_build,
+                }
+            )
+            h_seam.pop("plan_lock", None)
+            root_seam = Path(tmp) / "run-seam"
+            ops_seam = MigrationOperations(handlers=h_seam, isolation_mode="thread")
+            res_seam = ops_seam.run(req, run_dir=root_seam, run_id="arch-seam-1")
+            self.assertEqual("succeeded", res_seam.status)
+            self.assertIn("__integrate__", coder_units_seam)
+            self.assertEqual(2, build_calls[0])
+
+    def test_coder_integrate_rework_injects_compile_and_probe_gate_diagnostics_cleanly(self) -> None:
+        import json
+
+        from dispatcher_sdk.agents.ports import RuntimeRequest
+        from modport.agent_runtime import StructuredRoleAdapter
+        from modport.handlers import _clear_failure_diagnostic, _publish_failure_diagnostic
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run-int-diag"
+            ws = root / "workspaces" / "int-ws"
+            (ws / ".modport/in").mkdir(parents=True)
+            _publish_failure_diagnostic(
+                root,
+                "target-build.log",
+                "/workspace/src/main/java/demo/BrokenMixin.java:14: error: cannot find symbol\n  Foo.bar();\n     ^\n",
+            )
+            _publish_failure_diagnostic(
+                root,
+                "neoforge-server-probe-report.json",
+                json.dumps(
+                    {
+                        "status": "failed",
+                        "errors": ["missing valid NeoForge server probe report in log"],
+                        "log_tail": "Caused by: org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError",
+                    }
+                ),
+            )
+            adapter = StructuredRoleAdapter(run_dir=root)
+            req = RuntimeRequest(
+                invocation_id="inv-int-1",
+                agent="coder",
+                config={},
+                prompt="p",
+                input={
+                    "unit": "__integrate__",
+                    "_sdk_rework_feedback": {"instructions": "Fix server mixin crash"},
+                },
+                workspace=ws,
+                state_dir=root / "state",
+                session_id="s-int",
+                deadline=None,
+                metadata={},
+            )
+            prepared = adapter._prepare_role_request(req)
+            self.assertIn("_modport_unit_compile_diagnostics", prepared.input)
+            self.assertEqual(1, prepared.input["_modport_unit_compile_diagnostics"]["owned_error_count"])
+            self.assertIn("_modport_gate_diagnostics", prepared.input)
+            self.assertIn("server_probe", prepared.input["_modport_gate_diagnostics"])
+            self.assertIn(
+                "MixinTransformerError",
+                prepared.input["_modport_gate_diagnostics"]["server_probe"]["log_tail"],
+            )
+            self.assertEqual([], list((ws / ".modport/in").iterdir()))
+
+            # Clearing diagnostics after gate passes prevents stale leakage on subsequent rounds
+            _clear_failure_diagnostic(root, "target-build.log")
+            _clear_failure_diagnostic(root, "neoforge-server-probe-report.json")
+            prepared_clean = adapter._prepare_role_request(req)
+            self.assertNotIn("_modport_unit_compile_diagnostics", prepared_clean.input)
+            self.assertNotIn("_modport_gate_diagnostics", prepared_clean.input)
+
+    def test_code_review_original_mod_source_reader_and_context_injection(self) -> None:
+        from contextlib import closing
+        import json
+
+        from dispatcher_sdk.agents.ports import RuntimeRequest
+        from dispatcher_sdk.workflows import Decision
+        from dispatcher_sdk.workflows.convergence import apply_unified_decision
+        from dispatcher_sdk.workspace.git_store import GitStore
+        from modport.agent_runtime import AgentRuntimeContext, StructuredRoleAdapter
+        from modport.opencode_shell_mcp import SOURCE_ARCHIVE_MOUNT, execute_workspace_tool
+        from modport.sdk_compat import open_sdk_state_readonly, sdk_state_db_path
+        from modport.sdk_workflows import open_modport_workflow_engine
+
+        with TemporaryDirectory() as tmp:
+            root = (Path(tmp) / "run-review-ctx").resolve()
+            (root / "artifacts").mkdir(parents=True)
+            gstore = GitStore(root / ".modport/sdk/.sdk/git/repo.git")
+            orig_text = "package demo;\n// 原始注释\npublic class Feature {\n    int scale() { return (int) 1.5; }\n}\n"
+            orig_commit = gstore.commit_synthetic(
+                base_sha=None,
+                files={
+                    "src/main/java/demo/Feature.java": orig_text,
+                    "README.md": "# Original Mod\n",
+                },
+                ticket_id="source",
+                rev=1,
+            )
+            mod_commit = gstore.commit_synthetic(
+                base_sha=orig_commit.head_sha,
+                files={
+                    "src/main/java/demo/Feature.java": "package demo;\npublic class Feature { /* edited */ }\n",
+                },
+                ticket_id="coder",
+                rev=2,
+            )
+            ws = root / "workspaces" / "review-ws"
+            gstore.checkout_workspace(ws, mod_commit.head_sha)
+            (root / "artifacts" / "source.json").write_text(
+                json.dumps(
+                    {
+                        "source_commit": orig_commit.head_sha,
+                        "source_loader_version": "0.15.11",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "request.json").write_text(
+                json.dumps(
+                    {
+                        "source_minecraft": "1.21",
+                        "source_loader": "fabric",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Record one applied review decision in state.sqlite3 via public SDK convergence API
+            eng = open_modport_workflow_engine(root, enable_dbos=False)
+            try:
+                eng.store.create_or_get_run("r-rev-ctx", "modport_migration_workflow", {})
+                target_tid = "root/converge:development_convergence/coder[__integrate__]"
+                trow, _ = eng.store.register_or_invalidate_ticket(
+                    run_id="r-rev-ctx",
+                    ticket_id=target_tid,
+                    scope_path="root",
+                    role="coder",
+                    instance_key="__integrate__",
+                    kind="role",
+                    reworkable=True,
+                    owner_loop_key="root/converge:development_convergence",
+                    input_digest="d1",
+                    input_lineage=[],
+                    payload={},
+                )
+                eng.store.settle_ticket(
+                    run_id="r-rev-ctx",
+                    ticket_id=target_tid,
+                    rev=int(trow["current_rev"]),
+                    role="coder",
+                    instance_key="__integrate__",
+                    input_digest="d1",
+                    input_lineage=[],
+                    data={"unit": "__integrate__", "status": "completed", "touched_files": []},
+                    artifacts={},
+                    git_commit=None,
+                    session_id=None,
+                    invocation_id=None,
+                )
+                apply_unified_decision(
+                    eng.store,
+                    run_id="r-rev-ctx",
+                    decision_key="root/converge:development_convergence:r1:code_review",
+                    source_kind="review",
+                    reviewer_ticket_id="root/converge:development_convergence/code_review",
+                    decision=Decision.rework(
+                        target_tid,
+                        instructions="Preserve original Feature.scale behavior.",
+                        reason="Target regression found",
+                    ),
+                    allowed_target_ids=[target_tid],
+                    loop_key="root/converge:development_convergence",
+                    round_num=1,
+                )
+            finally:
+                eng.close()
+
+            rt_ctx = AgentRuntimeContext(run_dir=root)
+            listing = execute_workspace_tool(
+                rt_ctx,
+                ws,
+                "read_source_archive",
+                {
+                    "path": SOURCE_ARCHIVE_MOUNT,
+                    "context": "original",
+                    "source_kind": "mod",
+                    "query": "Feature.java",
+                },
+                agent="code_review",
+            )
+            self.assertEqual("locked_original_mod_source", listing["kind"])
+            self.assertEqual(orig_commit.head_sha, listing["source_commit"])
+            self.assertEqual(["src/main/java/demo/Feature.java"], [m["member"] for m in listing["members"]])
+
+            first_slice = execute_workspace_tool(
+                rt_ctx,
+                ws,
+                "read_source_archive",
+                {
+                    "path": SOURCE_ARCHIVE_MOUNT,
+                    "context": "original",
+                    "source_kind": "mod",
+                    "member": "src/main/java/demo/Feature.java",
+                    "offset": 0,
+                    "limit": 20,
+                },
+                agent="code_review",
+            )
+            second_slice = execute_workspace_tool(
+                rt_ctx,
+                ws,
+                "read_source_archive",
+                {
+                    "path": SOURCE_ARCHIVE_MOUNT,
+                    "context": "original",
+                    "source_kind": "mod",
+                    "member": "src/main/java/demo/Feature.java",
+                    "offset": first_slice["next_offset"],
+                },
+                agent="code_review",
+            )
+            self.assertEqual(orig_text, first_slice["content_utf8"] + second_slice["content_utf8"])
+            self.assertEqual("1.21", first_slice["stack"]["source_minecraft"])
+            self.assertEqual("fabric", first_slice["stack"]["source_loader"])
+
+            with self.assertRaisesRegex(RuntimeError, "requires context='original'"):
+                execute_workspace_tool(
+                    rt_ctx,
+                    ws,
+                    "read_source_archive",
+                    {
+                        "path": SOURCE_ARCHIVE_MOUNT,
+                        "context": "target",
+                        "source_kind": "mod",
+                    },
+                    agent="code_review",
+                )
+
+            # StructuredRoleAdapter._prepare_role_request injects baseline + prior review decisions read-only
+            db_path = sdk_state_db_path(root)
+            before_bytes = db_path.read_bytes()
+            adapter = StructuredRoleAdapter(run_dir=root)
+            req = RuntimeRequest(
+                invocation_id="inv-rev-ctx",
+                agent="code_review",
+                config={},
+                prompt="p",
+                input={
+                    "_sdk_decision_context": {
+                        "loop_key": "root/converge:development_convergence",
+                        "round": 2,
+                    },
+                    "build": {},
+                    "verify": {},
+                },
+                workspace=ws,
+                state_dir=root / ".modport/sdk",
+                session_id="s-rev-ctx",
+                deadline=None,
+                metadata={},
+            )
+            prepared = adapter._prepare_role_request(req)
+            self.assertEqual(orig_commit.head_sha, prepared.input["_modport_source_baseline"]["source_commit"])
+            self.assertEqual("1.21", prepared.input["_modport_source_baseline"]["source_minecraft"])
+            self.assertIn("source_kind='mod'", prepared.input["_modport_source_baseline"]["read_tool"])
+            prior = prepared.input["_modport_prior_review_decisions"]
+            self.assertEqual(1, len(prior))
+            self.assertEqual(1, prior[0]["round"])
+            self.assertEqual("rework", prior[0]["action"])
+            self.assertIn("Preserve original Feature.scale behavior.", prior[0]["instructions_excerpt"])
+            with closing(open_sdk_state_readonly(db_path)) as conn:
+                self.assertEqual(1, conn.execute("SELECT COUNT(*) FROM wf_decisions").fetchone()[0])
+            self.assertEqual(before_bytes, db_path.read_bytes())
 
 
 if __name__ == "__main__":

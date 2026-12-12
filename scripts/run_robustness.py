@@ -190,7 +190,8 @@ def main(argv=None):
     if args.report is None:
         suffix = ('-shard' + str(args.shard[0]) + '-of' + str(args.shard[1])
                   if args.shard else '')
-        args.report = REPOSITORY / ('devdoc/validation/robustness-latest' + suffix + '.json')
+        report_dir = 'devdoc/validation' if (REPOSITORY / 'devdoc' / 'validation').is_dir() else 'build'
+        args.report = REPOSITORY / (f'{report_dir}/robustness-latest' + suffix + '.json')
     families = args.family or list(FAMILIES)
     report = {'schema_version': 1, 'started_at': datetime.now(timezone.utc).isoformat(),
         'state': 'initializing', 'environment': {}, 'families': families,

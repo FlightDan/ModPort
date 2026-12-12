@@ -13,7 +13,7 @@ from dispatcher_sdk.workflows import Decision
 from dispatcher_sdk.workflows.contracts import ContractError, validate_schema
 
 from modport.agent_runtime import StructuredRoleAdapter
-from modport.development import _normalize_plan_tasks, step_implementation
+from modport.development import _normalize_plan_tasks, step_plan_lock
 from modport.triad_contracts import AGENT_ROLES, STEPS
 from tests.support.builders import make_run_root, make_step_context
 from tests.support.handoff_contracts import DEGENERATE_HANDOFF_CASES, mutate_snapshot_payload
@@ -43,24 +43,25 @@ class HandoffContractCase(unittest.TestCase):
         mutated = mutate_snapshot_payload(self.spec.mutation)
         if cid == "empty_list_implementation_snapshot":
             with self.assertRaises(ContractError):
-                validate_schema(mutated, STEPS["implementation"].output_schema, path="implementation.output")
+                validate_schema(mutated, STEPS["plan_lock"].output_schema, path="plan_lock.output")
         elif cid == "empty_plan_tasks_fallback":
             with TemporaryDirectory(prefix="modport-hc-plan-") as raw:
                 root, sha = make_run_root(Path(raw), run_id="hc-plan", with_git=True)
                 ctx = make_step_context(
                     root,
-                    ticket_id="root/implementation",
-                    role="implementation",
+                    ticket_id="root/plan_lock",
+                    role="plan_lock",
                     base_sha=sha,
                     input_artifacts={
-                        "development_plan": (json.dumps({"tasks": []}), ".modport/in/development-plan.json"),
+                        "development_plan_raw": (json.dumps({"tasks": []}), ".modport/in/development-plan.json"),
                         "migration_plan_doc": ("# Plan\n", ".modport/in/migration-plan.md"),
+                        "dependency_plan_doc": ("# Dep\n", ".modport/in/dependency-plan.md"),
                         "migration_inventory": (json.dumps({"issues": []}), ".modport/in/migration-inventory.json"),
                         "locked_manifest": (json.dumps({"java_version": 21}), ".modport/in/locked-manifest.json"),
                     },
                 )
                 with self.assertRaisesRegex(ValueError, "non-empty tasks"):
-                    step_implementation.fn(ctx, plan={"task_count": 1, "task_ids": ["unit_core"]}, inventory={}, env={})
+                    step_plan_lock.fn(ctx, plan={"task_count": 1, "task_ids": ["unit_core"]}, inventory={}, env={})
         elif cid == "null_task_dependencies":
             norm = _normalize_plan_tasks(mutated)
             self.assertEqual([], norm[0]["dependencies"])
@@ -90,16 +91,17 @@ class HandoffContractCase(unittest.TestCase):
                 root, sha = make_run_root(Path(raw), run_id="rw-hc", with_git=True)
                 ctx = make_step_context(
                     root,
-                    ticket_id="platform_diff",
-                    role="platform_diff",
+                    ticket_id="skill_diff[platform]",
+                    role="skill_diff",
+                    instance_key="platform",
                     rev=2,
                     base_sha=sha,
-                    session_id="sess-platform-diff-1",
+                    session_id="sess-skill-diff-1",
                     rework_feedback={"instructions": "Fix it"},
                 )
                 self.assertEqual({"instructions": "Fix it"}, ctx.rework_feedback)
-                self.assertEqual("sess-platform-diff-1", ctx.session_id)
-                self.assertEqual("keyed", AGENT_ROLES["platform_diff"].session_mode)
+                self.assertEqual("sess-skill-diff-1", ctx.session_id)
+                self.assertEqual("keyed", AGENT_ROLES["skill_diff"].session_mode)
         else:
             self.fail(f"Unhandled handoff contract case {cid!r}")
 

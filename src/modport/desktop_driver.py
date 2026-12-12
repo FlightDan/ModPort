@@ -32,9 +32,10 @@ from .desktop_state import (
 )
 from .evidence import atomic_json
 from .lifecycle import (
-    read_business_progress_key_readonly,
+    breaker_open, decode_crash_tracker, read_business_progress_key_readonly,
     read_driver_observation_readonly,
     read_run_availability,
+    read_sql_run_config_readonly,
 )
 from .platform_runtime import driver_namespace_match, pid_namespace, process_identity_state
 from .runner import DriverLeaseBusyError, is_driver_lease_held
@@ -49,6 +50,7 @@ HOST_ENV_KEYS = frozenset({
     "MODPORT_RUN_STORAGE_LIMIT_MIB", "MODPORT_STORAGE_MIN_FREE_MIB", "MODPORT_ENV_FILE",
     "OPENCODE_BIN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_ORGANIZATION",
     "OPENAI_PROJECT_ID", "OPENAI_PROJECT", "BAILIAN_BASE_URL", "BAILIAN_API_KEY",
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
     "SystemRoot", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "JAVA_HOME",
 })
 _HOST_PATH_OVERRIDES = frozenset({
@@ -131,7 +133,7 @@ def restore_host_environment(store: DesktopState, instance_id: str) -> dict[str,
         load_provider_env_file(values[ENV_FILE_ENV], override=False)
     elif ENV_FILE_ENV in values and not values[ENV_FILE_ENV].strip():
         pass
-    elif not any(k in values for k in ("OPENAI_API_KEY", "BAILIAN_API_KEY", "MODPORT_DESKTOP_PROVIDER_CONFIG")):
+    elif not any(k in values for k in ("OPENAI_API_KEY", "BAILIAN_API_KEY", "ANTHROPIC_API_KEY", "MODPORT_DESKTOP_PROVIDER_CONFIG")):
         load_provider_env_file(override=False)
     return values
 
@@ -661,7 +663,7 @@ class PersistentSupervisor:
         st = str(obs.get("status") or "")
         effective_state = st if st in TERMINAL else ("cancelled" if reason == "user_cancelled" else None)
         if effective_state is not None:
-            self.state.release_workspace_if_quiescent(instance_id, run_root, state=effective_state, watchdog_terminal=True)
+            self.state.release_workspace_if_quiescent(instance_id, run_root, state=effective_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
 
     def stop_driver(self, instance_id: str) -> dict[str, Any]:
         self.state.get(instance_id)
@@ -729,15 +731,15 @@ class DesktopWatchdog:
         self.driver_restart_retry: dict[str, Any] | None = (
             saved.get("driver_restart_retry") if same_run and isinstance(saved.get("driver_restart_retry"), dict) else None
         )
-        saved_tracker = saved.get("crash_tracker") if same_run and isinstance(saved.get("crash_tracker"), dict) else None
-        self.crash_tracker: dict[str, Any] = (
-            dict(saved_tracker)
-            if saved_tracker is not None
-            else {"progress_key": None, "crashes": 0, "restarts": 0, "seen_dead": [], "backoff_until": 0.0, "cooldown_until": 0.0}
-        )
+        self.crash_tracker = decode_crash_tracker(saved if same_run else {})
         self.budget_settlement_driver: str | None = saved.get("budget_settlement_driver") if same_run and isinstance(saved.get("budget_settlement_driver"), str) else None
         saved_rec = saved.get("recovery") if same_run and isinstance(saved.get("recovery"), dict) else None
         self.last_recovery_block: dict[str, Any] | None = saved_rec if (saved_rec or {}).get("status") == "blocked" else None
+        if same_run and isinstance(saved.get("reopen_epoch"), int):
+            self.observed_reopen_epoch = int(saved["reopen_epoch"])
+        else:
+            init_obs = read_driver_observation_readonly(self.root, self.run_id)
+            self.observed_reopen_epoch = int(init_obs.get("reopen_epoch", 0) or 0)
 
     def _get_operations(self) -> Any:
         if self._operations is None:
@@ -796,6 +798,7 @@ class DesktopWatchdog:
             "last_driver_restart": self.last_restart,
             "driver_restart_retry": self.driver_restart_retry,
             "budget_settlement_driver": self.budget_settlement_driver,
+            "reopen_epoch": self.observed_reopen_epoch,
             "at": now,
         }
         if recovery is not None:
@@ -829,17 +832,58 @@ class DesktopWatchdog:
             generation = int(obs.get("reopen_epoch", 0) or 0)
             revision = int(obs.get("revision", 0) or 0)
 
+        obs_reopen_epoch = int(obs.get("reopen_epoch", 0) or 0)
+        sql_cfg = read_sql_run_config_readonly(self.root, self.run_id)
+        if obs_reopen_epoch > self.observed_reopen_epoch:
+            state_file = self.root / "desktop-watchdog-state.json"
+            saved_wd = read_json(state_file, limit=65536) if state_file.is_file() and not state_file.is_symlink() else {}
+            auth_cont = sql_cfg.get("continuation") if isinstance(sql_cfg.get("continuation"), Mapping) else {}
+            auth_reset = bool(auth_cont.get("reset_watchdog"))
+            file_reset = (
+                isinstance(saved_wd, Mapping)
+                and saved_wd.get("execution_run_id") == self.run_id
+                and saved_wd.get("state") == "reopened"
+                and int(saved_wd.get("reopen_epoch", 0) or 0) > self.observed_reopen_epoch
+            )
+            if auth_reset or file_reset:
+                file_epoch = int(saved_wd.get("reopen_epoch", 0) or 0) if isinstance(saved_wd, Mapping) else 0
+                self.observed_reopen_epoch = max(obs_reopen_epoch, file_epoch) if file_reset else obs_reopen_epoch
+                self.header = read_json(self.root / "run.json")
+                self.crash_tracker = {}
+                self.last_restart = None
+                self.driver_restart_retry = None
+                self.last_recovery_block = None
+                self.budget_settlement_driver = None
+            else:
+                self.observed_reopen_epoch = obs_reopen_epoch
+
         if self._is_suppressed():
             return self._publish(state="terminal", reason="user_suppressed", now=now, business_state=run_state)
 
         if run_state in {"succeeded", "cancelled"}:
             out = self._publish(state="terminal", reason=f"sdk_{run_state}", now=now, business_state=run_state)
-            self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+            self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
             return out
 
         if run_state == "waiting" or workflow_status in {"waiting", "parked_action_required"} or bool(obs.get("open_waits")):
             return self._publish(state="running", reason="open_coordination_wait", now=now, business_state=run_state)
 
+        prog_key = business_progress_key(self.root, self.run_id, summary)
+        if self.crash_tracker.get("progress_key") != prog_key:
+            self.crash_tracker = {
+                "progress_key": prog_key,
+                "crashes": 0,
+                "restarts": 0,
+                "seen_dead": [],
+                "backoff_until": 0.0,
+                "cooldown_until": 0.0,
+            }
+
+        if breaker_open(self.crash_tracker, prog_key):
+            out = self._publish(state="terminal", reason="zero_progress_crash_circuit_breaker", now=now,
+                                business_state=run_state, driver_identity="dead")
+            self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
+            return out
         driver_state, driver_marker = self._driver_identity(obs)
         if driver_state in {"alive", "unknown"} or driver_marker is None:
             return self._publish(
@@ -851,7 +895,7 @@ class DesktopWatchdog:
             )
 
         dead_id = f"{driver_marker['pid']}:{driver_marker['birth']}"
-        deadline = self.header.get("deadline_epoch")
+        deadline = sql_cfg["deadline_epoch"] if "deadline_epoch" in sql_cfg else self.header.get("deadline_epoch")
         deadline_exhausted = isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and now >= float(deadline)
         token_exhausted = bool(read_sdk_token_budget_readonly(self.root, self.run_id).get("exhausted"))
         if deadline_exhausted or token_exhausted:
@@ -864,7 +908,7 @@ class DesktopWatchdog:
                     driver_identity="dead",
                 )
                 if run_state in TERMINAL:
-                    self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+                    self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
                 return out
             if self.budget_settlement_driver == dead_id:
                 return self._publish(
@@ -926,17 +970,6 @@ class DesktopWatchdog:
                 driver_identity="dead",
             )
 
-        prog_key = business_progress_key(self.root, self.run_id, summary)
-        if self.crash_tracker.get("progress_key") != prog_key:
-            self.crash_tracker = {
-                "progress_key": prog_key,
-                "crashes": 0,
-                "restarts": 0,
-                "seen_dead": [],
-                "backoff_until": 0.0,
-                "cooldown_until": 0.0,
-            }
-
         seen_dead = list(self.crash_tracker.get("seen_dead") or [])
         restarts = int(self.crash_tracker.get("restarts", 0))
         crashes = int(self.crash_tracker.get("crashes", 0))
@@ -954,7 +987,7 @@ class DesktopWatchdog:
                         business_state=run_state,
                         driver_identity="dead",
                     )
-                    self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+                    self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
                     return out
                 if crashes == 3:
                     cooldown_until = now + 1800.0
@@ -1028,7 +1061,7 @@ class DesktopWatchdog:
                     driver_identity="dead",
                     recovery=rec,
                 )
-                self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True)
+                self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
                 return out
             if rec.get("status") == "blocked":
                 block = {**rec, "generation": generation, "revision": revision, "recheck_after": now + 60.0}
@@ -1230,6 +1263,27 @@ def _result_marker(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _publish_worker_terminal(store, header, snapshot):
+    from .evidence import workspace_lock
+    from .native_projection import read_run_snapshot_readonly
+    from .desktop_state import publish_snapshot
+
+    root = Path(header["run_dir"])
+    instance = root.name
+    outcome = _result_marker(snapshot)
+    with workspace_lock(root / ".locks" / "continuation"):
+        current = read_run_snapshot_readonly(root, header["run_id"])
+        keys = ("run_id", "generation", "revision", "state")
+        if any(current.get(key) != snapshot.get(key) for key in keys):
+            return outcome["exit_code"]
+        published = publish_snapshot(header, current, force=True)
+        if published and outcome["exit_code"] in {0, 78}:
+            PersistentSupervisor(store).disable_terminal_driver_unit(instance)
+    store.release_workspace_if_quiescent(instance, root, state=current["state"],
+        watchdog_terminal=_watchdog_terminal_or_suppressed(root, instance, header), expected_epoch=current.get("sdk_reopen_epoch"))
+    return outcome["exit_code"]
+
+
 def run_instance(data_root: str | Path, instance_id: str, *, operations: Any = None) -> int:
     store = DesktopState(data_root)
     store.get(instance_id)
@@ -1248,53 +1302,20 @@ def run_instance(data_root: str | Path, instance_id: str, *, operations: Any = N
     try:
         observed = read_run_availability(root, execution_run_id, sample_limit=0, effect_scan_limit=0)
         if observed.run_state in TERMINAL:
-            if any(m["state"] in {"queued", "running"} for m in store.messages(instance_id)):
-                try:
-                    msg_state = read_run_availability(root, execution_run_id, sample_limit=1000, effect_scan_limit=0)
-                    task_ids = {s.task_id for s in msg_state.summaries}
-                    complete = not msg_state.summaries_truncated and msg_state.missing_executions == 0
-                except (OSError, ValueError, RuntimeError, KeyError) as error:
-                    note_desktop_error(header, "terminal_messages", error, revision=observed.run_revision)
-                    task_ids, complete = set(), False
-                store.settle_terminal_messages(instance_id, task_ids=task_ids, task_scan_complete=complete, terminal_state=observed.run_state)
-            projection = root / "desktop-status.json"
-            value = read_json(projection) if projection.exists() else store.status(instance_id)
-            same_segment = value.get("execution_run_id", value.get("id")) == execution_run_id
-            if not same_segment:
-                value["acceptance_status"] = "unverified"
-                value["notice"] = None
-                for group in value.get("stages", {}).values():
-                    group.update(state="pending", items=[])
-            value.update(
-                id=instance_id, execution_run_id=execution_run_id, status=observed.run_state,
-                sdk_state=observed.run_state, sdk_revision=observed.run_revision, observed_at=time.time(),
-            )
-            atomic_json(projection, value)
-            store.release_workspace_if_quiescent(
-                instance_id, root, state=observed.run_state,
-                watchdog_terminal=_watchdog_terminal_or_suppressed(root, instance_id, header),
-            )
-            outcome = _result_marker({"state": observed.run_state, "revision": observed.run_revision})
-            if same_segment:
-                outcome["acceptance_status"] = value.get("acceptance_status", "unverified")
-            if outcome["exit_code"] in {0, 78}:
-                PersistentSupervisor(store).disable_terminal_driver_unit(instance_id)
-            return outcome["exit_code"]
+            from .native_projection import read_run_snapshot_readonly
+            snap = read_run_snapshot_readonly(root, execution_run_id)
+            if snap["state"] in TERMINAL:
+                return _publish_worker_terminal(store, header, snap)
 
         restore_host_environment(store, instance_id)
         operations = operations or MigrationOperations()
         result = operations.resume(root, execution_run_id)
         if result.snapshot.get("run_id", execution_run_id) != execution_run_id:
             raise ValueError("SDK result belongs to a different execution Run")
-        publish_snapshot_safely(header, result.snapshot, force=True)
         if result.snapshot["state"] in TERMINAL:
-            store.release_workspace_if_quiescent(
-                instance_id, root, state=result.snapshot["state"],
-                watchdog_terminal=_watchdog_terminal_or_suppressed(root, instance_id, header),
-            )
+            return _publish_worker_terminal(store, header, result.snapshot)
+        publish_snapshot_safely(header, result.snapshot, force=True)
         outcome = _result_marker(result.snapshot)
-        if outcome["exit_code"] in {0, 78} and result.snapshot["state"] in TERMINAL:
-            PersistentSupervisor(store).disable_terminal_driver_unit(instance_id)
         if outcome["exit_code"] == 1:
             error = (
                 "Driver returned with unresolved SDK execution recovery"

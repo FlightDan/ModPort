@@ -6,7 +6,7 @@
     const {setText, bindText} = i18n;
     const labels = {pending: '未开始', queued: '排队中', running: '运行中', waiting: '等待处理', completed: '已完成', succeeded: '执行完成', failed: '失败', issues: '有失败项', cancelled: '已取消', cancelling: '取消处理中', planned: '准备中', unknown: '未知'};
     const groups = [{id: 'author', label: '编写与执行', code: 'AUTHOR / EXECUTION'}, {id: 'review', label: '审查与监督', code: 'REVIEW / SUPERVISION'}];
-    const stageRoles = {migration_plan: 'planner', contract_repair_plan: 'planner', target_repair_plan: 'planner', coder_revival_plan: 'planner', behavior_extract: 'planner', coder: 'coder', agent_rework: 'coder', contract_draft: 'coder', artifact_test_design: 'coder', test_design: 'coder', code_cleanup: 'coder', supervisor: 'supervisor', contract_review: 'contract_review', behavior_review: 'contract_review', prompt_summary: 'summary'};
+    const stageRoles = {architect: 'planner', skill_diff: 'planner', coder: 'coder', supervisor: 'supervisor', code_review: 'contract_review', skill_review: 'contract_review', prompt_summary: 'summary'};
     const clone = value => JSON.parse(JSON.stringify(value));
     const knownNumber = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
     const endedRun = run => ['succeeded', 'completed', 'failed', 'cancelled'].includes(run?.status);
@@ -53,6 +53,24 @@
     let sourceMode = 'remote';
     let fallbackSetup = null, updateStatus = null;
     let warningDisplay = null;
+    let createAttempt = null;
+    function resetCreateAttempt() { createAttempt = null; }
+    function creationId(params) {
+        const normalized = JSON.stringify(params, (_, value) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+            return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+        });
+        if (createAttempt?.params !== normalized) {
+            const bytes = crypto.getRandomValues(new Uint8Array(16));
+            createAttempt = {params: normalized, id: Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')};
+        }
+        return createAttempt.id;
+    }
+    for (const event of ['input', 'change']) {
+        document.addEventListener(event, e => {
+            if (e.target.closest('#project-form, #settings-form, #model-settings-form')) resetCreateAttempt();
+        }, true);
+    }
     function renderWarnings() {
         if (!warningDisplay) return;
         const {result, extra} = warningDisplay;
@@ -111,12 +129,21 @@
         if (name === 'run') {requestAnimationFrame(restoreChatScroll); if (state.runId) schedulePoll();}
         if (focus) $('main').focus({preventScroll: true});
     }
+    function syncUnlimitedBudgetInputs() {
+        const unlimited = Boolean($('unlimited-budget')?.checked);
+        for (const id of ['max-hours', 'max-tokens']) {
+            $(id).disabled = unlimited;
+            $(id).required = !unlimited;
+        }
+    }
     function fillDefaults(defaults = {}) {
         for (const input of $('project-form').elements) if (input.name && defaults[input.name] !== undefined && !input.value) input.value = defaults[input.name] ?? '';
         if (defaults.source_loader) $('source-loader').value = defaults.source_loader;
         if (defaults.target_loader) $('target-loader').value = defaults.target_loader;
         if (knownNumber(defaults.max_seconds) && defaults.max_seconds > 0) $('max-hours').value = defaults.max_seconds / 3600;
         if (knownNumber(defaults.max_tokens) && defaults.max_tokens > 0) $('max-tokens').value = defaults.max_tokens;
+        if ($('unlimited-budget')) $('unlimited-budget').checked = defaults.unlimited_budget === true;
+        syncUnlimitedBudgetInputs();
     }
     function renderEnvironment(environment) {
         const ready = environment?.ready;
@@ -228,7 +255,7 @@
                 if (row.id === 'subagent') {
                     const inherit = element('button', '', t('沿用代码编写模型'));
                     inherit.type = 'button';
-                    inherit.addEventListener('click', () => {delete state.modelConfig.roles.subagent; renderModels();});
+                    inherit.addEventListener('click', () => {resetCreateAttempt(); delete state.modelConfig.roles.subagent; renderModels();});
                     name.append(inherit);
                 }
                 for (const [field, title, list] of [['model', t('模型'), 'models-list'], ['reasoning_effort', t('推理强度'), 'effort-list']]) {
@@ -246,7 +273,7 @@
     }
     function modelSummary() {
         const policy = state.modelConfig;
-        const difficult = policy?.stages?.migration_plan || policy?.roles?.planner || policy?.default;
+        const difficult = policy?.stages?.architect || policy?.roles?.planner || policy?.default;
         const routine = policy?.stages?.coder || policy?.roles?.coder || policy?.default;
         setText($('model-summary'), difficult && routine ? [t('困难任务：{0} · {1}', difficult.model, difficult.reasoning_effort), t('常规 Coder：{0} · {1}', routine.model, routine.reasoning_effort)].join('\n') : t('尚未读取模型配置'));
     }
@@ -652,6 +679,7 @@
         for (const id of fields) $(id).value = sourceDrafts[mode]?.[id] ?? (id === 'source-loader' ? 'forge' : '');
         $('repository-warnings').hidden = true;
         warningDisplay = null;
+        resetCreateAttempt();
         state.project = null;
         renderWorkspaceSettings();
         feedback('');
@@ -676,6 +704,7 @@
             if (input && value !== null && value !== undefined) input.value = value;
         }
         showWarnings(selected, selected.detected?.source_minecraft ? [] : ['未能可靠识别 Minecraft 版本，请手动填写。']);
+        resetCreateAttempt();
         state.project = null;
         renderWorkspaceSettings();
         feedbackTranslated(() => t('已选择本地代码库。请确认源版本和本地工作区策略。'));
@@ -798,15 +827,24 @@
         const status = badge(run.status); $('run-status').className = status.className; setText($('run-status'), status.textContent);
         setText($('run-id'), run.id);
         setText($('elapsed-time'), duration(run.elapsed_seconds));
-        setText($('time-limit'), ` / ${duration(run.budget?.max_seconds)}`);
+        const timeLimit = run.budget && run.budget.max_seconds === null ? t('不限') : duration(run.budget?.max_seconds);
+        setText($('time-limit'), ` / ${timeLimit}`);
         const used = run.budget?.used_tokens;
         setText($('used-tokens'), number(used));
-        setText($('token-limit'), ` / ${number(run.budget?.max_tokens)}${run.budget?.token_usage_complete === false ? knownNumber(used) ? t(' · 已知用量，统计未完整') : t(' · 用量统计未完整') : ''}`);
+        const tokenCap = run.budget && run.budget.max_tokens === null ? t('不限') : number(run.budget?.max_tokens);
+        setText($('token-limit'), ` / ${tokenCap}${run.budget?.token_usage_complete === false ? knownNumber(used) ? t(' · 已知用量，统计未完整') : t(' · 用量统计未完整') : ''}`);
         renderSync();
         $('run-notice').hidden = !run.notice;
         setText($('run-notice'), run.notice || '');
         renderRunWorkspace(run.workspace);
         $('cancel-button').disabled = ['succeeded', 'completed', 'failed', 'cancelled', 'cancelling'].includes(run.status);
+        const canUnblock = run.unblock_action?.can_unblock === true;
+        $('rework-button').hidden = !canUnblock;
+        $('rework-button').disabled = !canUnblock;
+        if (canUnblock) {
+            const rec = run.unblock_action.recommended_displays || [];
+            setText($('rework-button'), rec.length ? t('提交返工到 {0}', rec.join(', ')) : t('阻塞修复并继续'));
+        }
         renderStages(run.stages); renderMessages(run.messages);
         const ended = endedRun(run);
         setText($('supervisor-status'), ended ? t('实例已结束') : run.supervisor?.busy ? t('正在处理对话') : t('可发送消息'));
@@ -841,7 +879,7 @@
         setText($('sync-state'), t('尚无执行数据'));
         setText($('run-notice'), t('可以先检查执行界面；配置完成并开始迁移后，这里会显示真实任务和进度。'));
         $('run-notice').hidden = false; $('run-workspace').hidden = true;
-        $('cancel-button').disabled = true; $('run-refresh').disabled = true; $('run-contributions-button').disabled = true;
+        $('cancel-button').disabled = true; $('rework-button').hidden = true; $('rework-button').disabled = true; $('run-refresh').disabled = true; $('run-contributions-button').disabled = true;
         $('chat-send').disabled = true; $('chat-message').disabled = true;
         setText($('supervisor-status'), t('开始迁移后可对话'));
         $('messages').replaceChildren(element('p', 'empty', t('Supervisor 对话将在实例启动后启用。')));
@@ -859,7 +897,7 @@
         if (!state.run) {
             $('stage-board').replaceChildren(); $('messages').replaceChildren(element('p', 'empty', t('正在读取对话…')));
             bindText($('elapsed-time'), () => t('未知')); bindText($('used-tokens'), () => t('未知')); setText($('time-limit'), ''); setText($('token-limit'), '');
-            $('run-status').className = 'badge'; bindText($('run-status'), () => t('读取中')); $('run-notice').hidden = true; $('cancel-button').disabled = true; $('chat-send').disabled = true;
+            $('run-status').className = 'badge'; bindText($('run-status'), () => t('读取中')); $('run-notice').hidden = true; $('cancel-button').disabled = true; $('rework-button').hidden = true; $('rework-button').disabled = true; $('chat-send').disabled = true;
             bindText($('sync-state'), () => t('正在读取')); setText($('sync-time'), ''); bindText($('supervisor-status'), () => t('读取中'));
         }
         await refreshRun();
@@ -888,6 +926,15 @@
     $('direct-workspace-confirmed').addEventListener('change', () => {
         if ($('direct-workspace-confirmed').checked) {$('workspace-direct-error').hidden = true; $('direct-workspace-confirmed').removeAttribute('aria-invalid');}
     });
+    $('unlimited-budget')?.addEventListener('change', () => {
+        syncUnlimitedBudgetInputs();
+        const enabled = $('unlimited-budget').checked;
+        void request('POST', '/api/budget-settings', {unlimited_budget: enabled}).then(saved => {
+            if (state.bootstrap?.defaults) state.bootstrap.defaults.unlimited_budget = Boolean(saved.unlimited_budget);
+        }).catch(error => {
+            feedback(error.message || String(error), 'error');
+        });
+    });
     $('settings-form').addEventListener('submit', event => {
         event.preventDefault();
         if (!$('project-form').checkValidity() || (sourceMode === 'local' && !$('local-source-token').value)) {
@@ -899,16 +946,25 @@
         if (!state.bootstrap?.environment?.ready) {feedbackTranslated(() => t('请先确认项目，并完成运行环境准备。'), 'warning'); return;}
         if (!validateWorkspaceSettings()) {location.hash = 'project'; showScreen('project'); document.querySelector('#local-workspace-settings [aria-invalid="true"]')?.focus(); return;}
         void busy($('launch-button'), t('正在启动…'), async () => {
-            const maxSeconds = Math.ceil(Number($('max-hours').value) * 3600);
-            const maxTokens = Number($('max-tokens').value);
-            if (!Number.isSafeInteger(maxSeconds) || maxSeconds <= 0 || !Number.isSafeInteger(maxTokens) || maxTokens <= 0) throw new Error(t('请输入有效的总时间和 Token 限制。'));
+            const unlimited = Boolean($('unlimited-budget')?.checked);
+            let budgetParams;
+            if (unlimited) {
+                budgetParams = {unlimited_budget: true, max_seconds: null, max_tokens: null};
+            } else {
+                const maxSeconds = Math.ceil(Number($('max-hours').value) * 3600);
+                const maxTokens = Number($('max-tokens').value);
+                if (!Number.isSafeInteger(maxSeconds) || maxSeconds <= 0 || !Number.isSafeInteger(maxTokens) || maxTokens <= 0) throw new Error(t('请输入有效的总时间和 Token 限制。'));
+                budgetParams = {max_seconds: maxSeconds, max_tokens: maxTokens};
+            }
             const workspace = state.project.source_mode === 'local' ? {
                 local_workspace_mode: state.workspaceMode,
                 direct_workspace_confirmed: state.workspaceMode === 'direct' && $('direct-workspace-confirmed').checked,
                 ...(state.workspaceMode === 'git_worktree' ? {local_branch_name: $('local-workspace-branch').value.trim()} : {})
             } : {};
-            const run = await request('POST', '/api/runs', {...state.project, ...workspace, max_seconds: maxSeconds, max_tokens: maxTokens, model_config: clone(state.modelConfig)});
+            const params = {...state.project, ...workspace, ...budgetParams, model_config: clone(state.modelConfig)};
+            const run = await request('POST', '/api/runs', {...params, operation_id: creationId(params)});
             if (!run.id) throw new Error(t('服务未返回实例编号。'));
+            resetCreateAttempt();
             await openRun(run.id);
         });
     });
@@ -926,6 +982,15 @@
         if (state.runId) window.dispatchEvent(new CustomEvent('modport:contributions-open', {detail: {runId: state.runId}}));
     });
     $('cancel-button').addEventListener('click', () => {setText($('cancel-instance'), `${state.run?.project_name || ''} · ${state.runId}`); $('cancel-dialog').dataset.runId = state.runId; $('cancel-dialog').showModal();});
+    $('rework-button').addEventListener('click', () => {
+        const id = state.runId;
+        if (!id || state.run?.unblock_action?.can_unblock !== true) return;
+        void busy($('rework-button'), t('正在请求…'), async () => {
+            await request('POST', `/api/runs/${encodeURIComponent(id)}/rework`, {});
+            feedbackTranslated(() => t('已提交返工并恢复后台执行。'));
+            if (state.runId === id) await refreshRun();
+        });
+    });
     $('confirm-cancel').addEventListener('click', () => busy($('confirm-cancel'), t('正在请求…'), async () => {
         const id = $('cancel-dialog').dataset.runId;
         await request('POST', `/api/runs/${encodeURIComponent(id)}/cancel`, {confirmed: true});
@@ -1019,7 +1084,7 @@
         else {location.hash = button.dataset.screen; showScreen(button.dataset.screen);}
     }));
     document.querySelector('.brand').addEventListener('click', () => showScreen('project'));
-    $('new-project').addEventListener('click', () => {location.hash = 'project'; showScreen('project'); void bootstrap(false).catch(error => feedback(error.message, 'error'));});
+    $('new-project').addEventListener('click', () => {resetCreateAttempt(); location.hash = 'project'; showScreen('project'); void bootstrap(false).catch(error => feedback(error.message, 'error'));});
     $('run-refresh').addEventListener('click', () => busy($('run-refresh'), t('读取中…'), refreshRun));
     $('open-workspace').addEventListener('click', () => busy($('open-workspace'), t('正在打开…'), async () => {
         if (!state.runId || typeof window.modport?.openWorkspace !== 'function') throw new Error(t('只能在 ModPort 桌面窗口中打开实例工作区。'));
