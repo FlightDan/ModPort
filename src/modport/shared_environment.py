@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from typing import Any
+from uuid import uuid4
 
 from .atomic_resource import atomic_publish_file, hold_flock, read_bounded_bytes, read_bounded_json
 from .platform_files import assert_host_owned, assert_no_reparse, make_private_directory
@@ -467,30 +468,106 @@ def _local_wrapper_tree_dead(occupied: Mapping[str, Any]) -> bool:
     if (
         namespace is None
         or occupied.get("pid_ns_ino") != namespace
-        or occupied.get("env_tagged") is not True
         or type(pid) is not int
         or not isinstance(birth, str)
         or not birth
     ):
         return False
+    lease_tag = occupied.get("lease_tag")
+    has_lease_tag = isinstance(lease_tag, str) and bool(lease_tag)
+    env_tagged = occupied.get("env_tagged") is True
+    if not has_lease_tag and not env_tagged:
+        return False
     if process_birth(pid) == birth:
         return False
-    owner = occupied.get("owner")
-    execution = owner.get("execution_id") if isinstance(owner, Mapping) else None
-    if not isinstance(execution, str) or not execution:
+    needles: list[bytes] = []
+    if has_lease_tag:
+        needles.append(b"MODPORT_LEASE_TAG=" + str(lease_tag).encode())
+    if env_tagged:
+        owner = occupied.get("owner")
+        execution = owner.get("execution_id") if isinstance(owner, Mapping) else None
+        if not isinstance(execution, str) or not execution:
+            if not needles:
+                return False
+        else:
+            needles.append(b"MODPORT_EXECUTION_ID=" + execution.encode())
+    if not needles:
         return False
-    needle = b"MODPORT_EXECUTION_ID=" + execution.encode()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         try:
-            if needle in (entry / "environ").read_bytes().split(b"\0"):
+            env_items = (entry / "environ").read_bytes().split(b"\0")
+            if any(needle in env_items for needle in needles):
                 return False
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
             return False
     return True
+
+
+def _verify_probe_tx_output(
+    probe_ver: Mapping[str, Any],
+    stdout_text: str,
+    *,
+    stderr_text: str = "",
+) -> list[str]:
+    from .client_harness import CLIENT_STAGES, collect_client_diagnostics
+    from .neoforge_probe import parse_probe_report, scan_log_resource_errors
+    from .probe_contract import validate_probe_report_against_contract
+
+    side = str(probe_ver.get("side") or "server")
+    execution_id = str(probe_ver.get("execution_id") or "")
+    nonce = str(probe_ver.get("nonce") or "")
+    expected_mods = [str(m) for m in (probe_ver.get("expected_mods") or ()) if str(m)]
+    target_loader = str(probe_ver.get("target_loader") or "neoforge")
+    target_mc = str(probe_ver.get("target_minecraft") or "").strip() or None
+    fatal_only = bool(probe_ver.get("fatal_only_log_scan"))
+    reasons: list[str] = []
+    try:
+        parsed = parse_probe_report(stdout_text, side=side, execution_id=execution_id, nonce=nonce)
+    except ValueError as exc:
+        return [f"probe report invalid: {exc}"]
+    contract_errs = validate_probe_report_against_contract(
+        parsed,
+        side=side,
+        expected_mods=expected_mods,
+        target_loader=target_loader,
+        target_minecraft=target_mc,
+        expect_pass=True,
+    )
+    if contract_errs:
+        reasons.append(f"probe contract errors ({len(contract_errs)}): {contract_errs[0]}")
+    loaded_set = {str(m).strip() for m in (parsed.get("loaded_mods") or ()) if str(m).strip()}
+    reported_missing = [str(m).strip() for m in (parsed.get("missing_mods") or ()) if str(m).strip()]
+    unreported_missing = [m for m in expected_mods if m not in loaded_set and m not in reported_missing]
+    if reported_missing or unreported_missing:
+        reasons.append(f"probe missing expected mods: {[*reported_missing, *unreported_missing]}")
+    if parsed.get("errors"):
+        reasons.append("probe reported runtime errors")
+    if parsed.get("status") != "passed":
+        reasons.append(f"probe status {parsed.get('status')!r}")
+    if side == "client":
+        if not parsed.get("reached_title"):
+            reasons.append("client probe did not reach TitleScreen")
+        client_diag = collect_client_diagnostics(stdout_text, execution_id=execution_id)
+        seen_stages: list[str] = []
+        for rec in client_diag.get("records") or ():
+            if isinstance(rec, Mapping) and rec.get("stage") in CLIENT_STAGES and rec["stage"] not in seen_stages:
+                seen_stages.append(str(rec["stage"]))
+        if (
+            client_diag.get("status") != "finished"
+            or int(client_diag.get("error_count") or 0) > 0
+            or "title" not in seen_stages
+            or "finished" not in seen_stages
+        ):
+            reasons.append(f"client lifecycle diagnostics incomplete (status={client_diag.get('status')!r})")
+    combined_text = f"{stdout_text}\n{stderr_text}" if stderr_text else stdout_text
+    res_errors = scan_log_resource_errors(combined_text, expected_mods, fatal_only=fatal_only)
+    if res_errors:
+        reasons.append(f"probe log resource errors ({len(res_errors)})")
+    return reasons
 
 
 @contextmanager
@@ -637,86 +714,118 @@ def run_leased_command(spec: Mapping[str, Any]) -> int:
         shared_paths = [_safe_path(path) for path in (spec.get("shared_lease_paths") or ())]
         deadline = _deadline(spec["deadline_epoch"])
         runtime_tx_spec = spec.get("runtime_tx")
-        with ExitStack() as run_stack:
-            locks = run_stack.enter_context(
-                shared_environment_lease(
-                    root, paths, deadline_epoch=deadline,
-                    is_active=lambda: not cancelled.is_set(), shared_paths=shared_paths,
+        lease_tag = uuid4().hex
+        try:
+            with ExitStack() as run_stack:
+                locks = run_stack.enter_context(
+                    shared_environment_lease(
+                        root, paths, deadline_epoch=deadline,
+                        is_active=lambda: not cancelled.is_set(), shared_paths=shared_paths,
+                    )
                 )
-            )
-            if isinstance(runtime_tx_spec, Mapping) and runtime_tx_spec.get("readonly") is True:
-                from .runtime_cow import hold_baseline_read_lock
-                run_stack.enter_context(
-                    hold_baseline_read_lock(Path(runtime_tx_spec["scope_root"]), int(runtime_tx_spec["base_seq"]))
-                )
-            markers = [path.with_name("occupied.json") for path in locks]
-            for marker in markers:
-                atomic_publish_file(
-                    marker,
-                    json.dumps({
-                        "wrapper_pid": os.getpid(), "wrapper_birth": process_birth(os.getpid()),
-                        "pid_ns_ino": _pid_namespace(), "env_tagged": spec.get("env_tagged") is True,
-                        "cleanup_confirmed": False, "owner": _owner(spec.get("owner")),
-                    }).encode("utf-8"),
-                )
-            confirmed = False
-            exit_code, timed_out = None, False
-            capture_started = capture_completed = False
-            monitor_stop = threading.Event()
-            watcher = None
-            try:
-                _check_authority(deadline, lambda: not cancelled.is_set())
-                process = spawn_trusted(spec["argv"], cwd=_safe_path(spec["cwd"]))
-
-                def watch_cancel() -> None:
-                    while not monitor_stop.wait(0.05):
-                        if cancelled.is_set():
-                            terminate_tree(process)
-                            return
-
-                watcher = threading.Thread(target=watch_cancel, daemon=True)
-                watcher.start()
-
-                def stream(name: str, data: bytes) -> None:
-                    target = sys.stdout.buffer if name == "stdout" else sys.stderr.buffer
-                    target.write(data)
-                    target.flush()
-
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    raise TimeoutError("original command deadline expired before launch capture")
-                capture_started = True
-                capture = capture_started_process(process, timeout=remaining, max_output_bytes=0, on_chunk=stream)
-                capture_completed = True
-                exit_code, timed_out = capture.returncode, bool(capture.timed_out)
-                if cancelled.is_set():
-                    raise SharedEnvironmentCancelled("shared environment command cancelled")
-                if capture.timed_out:
-                    raise TimeoutError("original command deadline expired during execution")
-                return capture.returncode if capture.returncode is not None else 1
-            finally:
-                monitor_stop.set()
-                if watcher is not None:
-                    watcher.join(timeout=5.0)
-                if process is not None and not capture_started:
-                    terminate_tree(process)
-                    if os.name == "nt":
-                        process.close()
-                confirmed = _cleanup_descendants() if os.name != "nt" else (capture_completed or not capture_started)
-                if spec.get("runtime_tx") is not None:
-                    try:
-                        from .runtime_cow import settle_spec
-                        settle_spec(
-                            spec["runtime_tx"], exit_code=exit_code, timed_out=timed_out,
-                            cancelled=cancelled.is_set(), cleanup_confirmed=confirmed,
+                if isinstance(runtime_tx_spec, Mapping) and runtime_tx_spec.get("readonly") is True:
+                    from .runtime_cow import hold_baseline_read_lock, release_readonly_pin
+                    run_stack.enter_context(
+                        hold_baseline_read_lock(Path(runtime_tx_spec["scope_root"]), int(runtime_tx_spec["base_seq"]))
+                    )
+                    release_readonly_pin(runtime_tx_spec["scope_root"], runtime_tx_spec.get("nonce"))
+                elif isinstance(runtime_tx_spec, Mapping) and runtime_tx_spec.get("tx_dir"):
+                    from .runtime_cow import _active_tx_lock_path
+                    run_stack.enter_context(
+                        hold_flock(
+                            _active_tx_lock_path(Path(runtime_tx_spec["scope_root"]), Path(str(runtime_tx_spec["tx_dir"])).name),
+                            blocking=False,
                         )
-                    except Exception as error:
-                        print(f"runtime transaction settlement failed: {error}", file=sys.stderr, flush=True)
-                if confirmed:
-                    for marker in markers:
-                        marker.unlink()
-                else:
-                    raise SharedEnvironmentOccupied("shared command descendant cleanup is unconfirmed; occupied markers retained")
+                    )
+                markers = [path.with_name("occupied.json") for path in locks]
+                for marker in markers:
+                    atomic_publish_file(
+                        marker,
+                        json.dumps({
+                            "wrapper_pid": os.getpid(), "wrapper_birth": process_birth(os.getpid()),
+                            "pid_ns_ino": _pid_namespace(), "env_tagged": spec.get("env_tagged") is True,
+                            "lease_tag": lease_tag,
+                            "cleanup_confirmed": False, "owner": _owner(spec.get("owner")),
+                        }).encode("utf-8"),
+                    )
+                confirmed = False
+                exit_code, timed_out = None, False
+                capture = None
+                capture_started = capture_completed = False
+                monitor_stop = threading.Event()
+                watcher = None
+                probe_ver = runtime_tx_spec.get("probe_verification") if isinstance(runtime_tx_spec, Mapping) else None
+                max_capture_bytes = 16 * 1024 * 1024 if isinstance(probe_ver, Mapping) else 0
+                try:
+                    _check_authority(deadline, lambda: not cancelled.is_set())
+                    child_env = {**os.environ, "MODPORT_LEASE_TAG": lease_tag}
+                    process = spawn_trusted(spec["argv"], cwd=_safe_path(spec["cwd"]), environment=child_env)
+
+                    def watch_cancel() -> None:
+                        while not monitor_stop.wait(0.05):
+                            if cancelled.is_set():
+                                terminate_tree(process)
+                                return
+
+                    watcher = threading.Thread(target=watch_cancel, daemon=True)
+                    watcher.start()
+
+                    def stream(name: str, data: bytes) -> None:
+                        target = sys.stdout.buffer if name == "stdout" else sys.stderr.buffer
+                        target.write(data)
+                        target.flush()
+
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        raise TimeoutError("original command deadline expired before launch capture")
+                    capture_started = True
+                    capture = capture_started_process(process, timeout=remaining, max_output_bytes=max_capture_bytes, on_chunk=stream)
+                    capture_completed = True
+                    exit_code, timed_out = capture.returncode, bool(capture.timed_out)
+                    if cancelled.is_set():
+                        raise SharedEnvironmentCancelled("shared environment command cancelled")
+                    if capture.timed_out:
+                        raise TimeoutError("original command deadline expired during execution")
+                    return capture.returncode if capture.returncode is not None else 1
+                finally:
+                    monitor_stop.set()
+                    if watcher is not None:
+                        watcher.join(timeout=5.0)
+                    if process is not None and not capture_started:
+                        terminate_tree(process)
+                        if os.name == "nt":
+                            process.close()
+                    confirmed = _cleanup_descendants() if os.name != "nt" else (capture_completed or not capture_started)
+                    if spec.get("runtime_tx") is not None:
+                        try:
+                            from .runtime_cow import settle_spec
+                            extra_reasons: list[str] = []
+                            if (
+                                isinstance(probe_ver, Mapping)
+                                and exit_code == 0
+                                and not timed_out
+                                and not cancelled.is_set()
+                                and confirmed
+                            ):
+                                stdout_text = capture.stdout.decode("utf-8", errors="replace") if capture is not None else ""
+                                stderr_text = capture.stderr.decode("utf-8", errors="replace") if capture is not None else ""
+                                extra_reasons = _verify_probe_tx_output(probe_ver, stdout_text, stderr_text=stderr_text)
+                            settle_spec(
+                                spec["runtime_tx"], exit_code=exit_code, timed_out=timed_out,
+                                cancelled=cancelled.is_set(), cleanup_confirmed=confirmed,
+                                extra_reasons=extra_reasons,
+                            )
+                        except Exception as error:
+                            print(f"runtime transaction settlement failed: {error}", file=sys.stderr, flush=True)
+                    if confirmed:
+                        for marker in markers:
+                            marker.unlink()
+                    else:
+                        raise SharedEnvironmentOccupied("shared command descendant cleanup is unconfirmed; occupied markers retained")
+        finally:
+            if isinstance(runtime_tx_spec, Mapping) and runtime_tx_spec.get("readonly") is True:
+                from .runtime_cow import release_readonly_pin
+                release_readonly_pin(runtime_tx_spec["scope_root"], runtime_tx_spec.get("nonce"))
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)

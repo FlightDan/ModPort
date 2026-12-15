@@ -22,6 +22,7 @@ _NEOFORGE_DESCRIPTOR = "META-INF/neoforge.mods.toml"
 _LEGACY_DESCRIPTOR = "META-INF/mods.toml"
 _FABRIC_DESCRIPTOR = "fabric.mod.json"
 
+_ALWAYS_IGNORED_TREE_DIRS = frozenset({".git", ".gradle", ".modport"})
 _IGNORED_TREE_DIRS = frozenset({
     ".git", ".gradle", ".modport", "build", "run", "runs", "logs",
     "toolchains", "node_modules", "target", "out",
@@ -45,6 +46,7 @@ _FML_RUNTIME_PLACEHOLDERS = frozenset({
 })
 
 from .jvm_ast import JvmSourceFacts, extract_jvm_manifest_facts
+from .platform_matrix import neoforge_uses_neoforge_mods_toml
 
 _DATAPACK_SINGULAR_MAP: tuple[tuple[str, str, bool], ...] = (
     ("tags/blocks/", "tags/block", True),
@@ -57,6 +59,8 @@ _DATAPACK_SINGULAR_MAP: tuple[tuple[str, str, bool], ...] = (
     ("tags/entity_type/", "tags/entity_type", False),
     ("tags/game_events/", "tags/game_event", True),
     ("tags/game_event/", "tags/game_event", False),
+    ("tags/functions/", "tags/function", True),
+    ("tags/function/", "tags/function", False),
     ("recipes/", "recipe", True),
     ("recipe/", "recipe", False),
     ("loot_tables/", "loot_table", True),
@@ -281,6 +285,7 @@ _DIST_GUARD_CLASSES = frozenset({
 })
 _EXPLICIT_MOD_TEXTURE_RE = re.compile(r"^([a-z0-9_.-]+):textures/([a-z0-9_./-]+\.png)$")
 _DESCRIPTOR_OBJ_RE = re.compile(r"L([A-Za-z0-9_/$]+);")
+_DESCRIPTOR_TYPE_RE = re.compile(r"L([A-Za-z0-9_/$]+)[;<]")
 
 
 def _is_valid_png(raw_bytes: bytes) -> bool:
@@ -307,6 +312,7 @@ def _parse_annotation_element(
     data: bytes,
     off: int,
     utf8: Any,
+    type_descs: list[str] | None = None,
 ) -> tuple[str, Any, int] | None:
     if off >= len(data):
         return None
@@ -323,11 +329,20 @@ def _parse_annotation_element(
         if off + 4 > len(data):
             return None
         type_idx, const_idx = struct.unpack_from(">HH", data, off)
-        return ("enum", (utf8(type_idx), utf8(const_idx)), off + 4)
+        enum_type_desc = utf8(type_idx)
+        if type_descs is not None and enum_type_desc:
+            type_descs.append(enum_type_desc)
+        return ("enum", (enum_type_desc, utf8(const_idx)), off + 4)
     if tag == "c":
-        return ("class", None, off + 2) if off + 2 <= len(data) else None
+        if off + 2 > len(data):
+            return None
+        cls_info_idx, = struct.unpack_from(">H", data, off)
+        cls_desc = utf8(cls_info_idx)
+        if type_descs is not None and cls_desc:
+            type_descs.append(cls_desc)
+        return ("class", cls_desc, off + 2)
     if tag == "@":
-        parsed = _parse_single_annotation(data, off, utf8)
+        parsed = _parse_single_annotation(data, off, utf8, type_descs=type_descs)
         if parsed is None:
             return None
         _, _, next_off = parsed
@@ -339,7 +354,7 @@ def _parse_annotation_element(
         off += 2
         items = []
         for _ in range(count):
-            elem = _parse_annotation_element(data, off, utf8)
+            elem = _parse_annotation_element(data, off, utf8, type_descs=type_descs)
             if elem is None:
                 return None
             items.append((elem[0], elem[1]))
@@ -352,23 +367,166 @@ def _parse_single_annotation(
     data: bytes,
     off: int,
     utf8: Any,
+    type_descs: list[str] | None = None,
 ) -> tuple[str, dict[str, tuple[str, Any]], int] | None:
     if off + 4 > len(data):
         return None
     type_idx, num_pairs = struct.unpack_from(">HH", data, off)
     off += 4
+    ann_type_desc = utf8(type_idx)
+    if type_descs is not None and ann_type_desc:
+        type_descs.append(ann_type_desc)
     pairs: dict[str, tuple[str, Any]] = {}
     for _ in range(num_pairs):
         if off + 2 > len(data):
             return None
         name_idx, = struct.unpack_from(">H", data, off)
         off += 2
-        elem = _parse_annotation_element(data, off, utf8)
+        elem = _parse_annotation_element(data, off, utf8, type_descs=type_descs)
         if elem is None:
             return None
         pairs[utf8(name_idx)] = (elem[0], elem[1])
         off = elem[2]
-    return utf8(type_idx), pairs, off
+    return ann_type_desc, pairs, off
+
+
+def _skip_type_annotation_header(data: bytes, pos: int, end: int) -> int | None:
+    if pos >= end:
+        return None
+    target_type = data[pos]
+    pos += 1
+    if target_type in (0x00, 0x01, 0x16):
+        pos += 1
+    elif target_type in (0x10, 0x11, 0x12, 0x17, 0x42, 0x43, 0x44, 0x45, 0x46):
+        pos += 2
+    elif target_type in (0x13, 0x14, 0x15):
+        pass
+    elif target_type in (0x40, 0x41):
+        if pos + 2 > end:
+            return None
+        tlen, = struct.unpack_from(">H", data, pos)
+        pos += 2 + 6 * tlen
+    elif target_type in (0x47, 0x48, 0x49, 0x4A, 0x4B):
+        pos += 3
+    else:
+        return None
+    if pos >= end:
+        return None
+    path_len = data[pos]
+    pos += 1 + 2 * path_len
+    return pos if pos <= end else None
+
+
+def _collect_attribute_type_descs(
+    data: bytes,
+    attr_name: str,
+    attr_payload_off: int,
+    attr_len: int,
+    utf8: Any,
+    type_descs: list[str],
+) -> list[tuple[str, dict[str, tuple[str, Any]]]]:
+    """Extract descriptor/signature/annotation type strings from a JVM attribute payload."""
+    top_annotations: list[tuple[str, dict[str, tuple[str, Any]]]] = []
+    attr_end = attr_payload_off + attr_len
+    if attr_end > len(data):
+        return top_annotations
+    if attr_name == "Signature" and attr_len >= 2:
+        sig_idx, = struct.unpack_from(">H", data, attr_payload_off)
+        sig = utf8(sig_idx)
+        if sig:
+            type_descs.append(sig)
+    elif attr_name in {"RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"} and attr_len >= 2:
+        ann_count, = struct.unpack_from(">H", data, attr_payload_off)
+        pos = attr_payload_off + 2
+        for _ in range(ann_count):
+            if pos >= attr_end:
+                break
+            parsed = _parse_single_annotation(data, pos, utf8, type_descs=type_descs)
+            if parsed is None:
+                break
+            ann_desc, pairs, pos = parsed
+            top_annotations.append((ann_desc, pairs))
+    elif attr_name in {"RuntimeVisibleParameterAnnotations", "RuntimeInvisibleParameterAnnotations"} and attr_len >= 1:
+        num_params = data[attr_payload_off]
+        pos = attr_payload_off + 1
+        for _ in range(num_params):
+            if pos + 2 > attr_end:
+                break
+            ann_count, = struct.unpack_from(">H", data, pos)
+            pos += 2
+            for _ in range(ann_count):
+                if pos >= attr_end:
+                    break
+                parsed = _parse_single_annotation(data, pos, utf8, type_descs=type_descs)
+                if parsed is None:
+                    pos = attr_end
+                    break
+                _, _, pos = parsed
+    elif attr_name in {"RuntimeVisibleTypeAnnotations", "RuntimeInvisibleTypeAnnotations"} and attr_len >= 2:
+        ann_count, = struct.unpack_from(">H", data, attr_payload_off)
+        pos = attr_payload_off + 2
+        for _ in range(ann_count):
+            next_pos = _skip_type_annotation_header(data, pos, attr_end)
+            if next_pos is None:
+                break
+            parsed = _parse_single_annotation(data, next_pos, utf8, type_descs=type_descs)
+            if parsed is None:
+                break
+            _, _, pos = parsed
+    elif attr_name == "AnnotationDefault" and attr_len >= 1:
+        _parse_annotation_element(data, attr_payload_off, utf8, type_descs=type_descs)
+    elif attr_name in {"LocalVariableTable", "LocalVariableTypeTable"} and attr_len >= 2:
+        lv_count, = struct.unpack_from(">H", data, attr_payload_off)
+        pos = attr_payload_off + 2
+        for _ in range(lv_count):
+            if pos + 10 > attr_end:
+                break
+            desc_idx = struct.unpack_from(">H", data, pos + 6)[0]
+            lv_desc = utf8(desc_idx)
+            if lv_desc:
+                type_descs.append(lv_desc)
+            pos += 10
+    elif attr_name == "Code" and attr_len >= 12:
+        code_len, = struct.unpack_from(">I", data, attr_payload_off + 4)
+        pos = attr_payload_off + 8 + code_len
+        if pos + 2 <= attr_end:
+            exc_len, = struct.unpack_from(">H", data, pos)
+            pos += 2 + 8 * exc_len
+            if pos + 2 <= attr_end:
+                sub_count, = struct.unpack_from(">H", data, pos)
+                pos += 2
+                for _ in range(sub_count):
+                    if pos + 6 > attr_end:
+                        break
+                    sub_name_idx, sub_len = struct.unpack_from(">HI", data, pos)
+                    sub_end = pos + 6 + sub_len
+                    if sub_end > attr_end:
+                        break
+                    _collect_attribute_type_descs(data, utf8(sub_name_idx), pos + 6, sub_len, utf8, type_descs)
+                    pos = sub_end
+    elif attr_name == "Record" and attr_len >= 2:
+        comp_count, = struct.unpack_from(">H", data, attr_payload_off)
+        pos = attr_payload_off + 2
+        for _ in range(comp_count):
+            if pos + 6 > attr_end:
+                break
+            _, comp_desc_idx, comp_attrs = struct.unpack_from(">HHH", data, pos)
+            pos += 6
+            comp_desc = utf8(comp_desc_idx)
+            if comp_desc:
+                type_descs.append(comp_desc)
+            for _ in range(comp_attrs):
+                if pos + 6 > attr_end:
+                    pos = attr_end
+                    break
+                ca_name_idx, ca_len = struct.unpack_from(">HI", data, pos)
+                ca_end = pos + 6 + ca_len
+                if ca_end > attr_end:
+                    pos = attr_end
+                    break
+                _collect_attribute_type_descs(data, utf8(ca_name_idx), pos + 6, ca_len, utf8, type_descs)
+                pos = ca_end
+    return top_annotations
 
 
 def _extract_enum_consts(entry: tuple[str, Any] | None) -> list[str]:
@@ -468,6 +626,7 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
 
     fields: list[tuple[str, str]] = []
     methods: list[tuple[str, str]] = []
+    type_descs: list[str] = []
     for bucket in (fields, methods):
         if off + 2 > len(data):
             return None
@@ -478,14 +637,19 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
                 return None
             _, name_idx, desc_idx, attr_count = struct.unpack_from(">HHHH", data, off)
             off += 8
-            bucket.append((utf8(name_idx), utf8(desc_idx)))
+            member_desc = utf8(desc_idx)
+            bucket.append((utf8(name_idx), member_desc))
+            if member_desc:
+                type_descs.append(member_desc)
             for _ in range(attr_count):
                 if off + 6 > len(data):
                     return None
-                _, attr_len = struct.unpack_from(">HI", data, off)
-                off += 6 + attr_len
-                if off > len(data):
+                m_attr_name_idx, attr_len = struct.unpack_from(">HI", data, off)
+                attr_end = off + 6 + attr_len
+                if attr_end > len(data):
                     return None
+                _collect_attribute_type_descs(data, utf8(m_attr_name_idx), off + 6, attr_len, utf8, type_descs)
+                off = attr_end
 
     mod_present = False
     mod_client_only = False
@@ -504,24 +668,18 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
             attr_end = off + 6 + attr_len
             if attr_end > len(data):
                 break
-            if attr_name in {"RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations"} and attr_len >= 2:
-                ann_count, = struct.unpack_from(">H", data, off + 6)
-                pos = off + 8
-                for _ in range(ann_count):
-                    parsed = _parse_single_annotation(data, pos, utf8)
-                    if parsed is None:
-                        break
-                    ann_desc, pairs, pos = parsed
-                    if ann_desc in {"Lnet/neoforged/fml/common/Mod;", "Lnet/minecraftforge/fml/common/Mod;"}:
-                        mod_present = True
-                        mod_client_only = _extract_enum_consts(pairs.get("dist")) == ["CLIENT"]
-                    elif ann_desc in {"Lnet/neoforged/fml/common/EventBusSubscriber;", "Lnet/minecraftforge/fml/common/Mod$EventBusSubscriber;"}:
-                        ebs_present = True
-                        ebs_client_only = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
-                    elif ann_desc in {"Lnet/neoforged/api/distmarker/OnlyIn;", "Lnet/minecraftforge/api/distmarker/OnlyIn;"}:
-                        onlyin_client = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
-                    elif ann_desc == "Lnet/fabricmc/api/Environment;":
-                        fabric_env_client = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
+            top_anns = _collect_attribute_type_descs(data, attr_name, off + 6, attr_len, utf8, type_descs)
+            for ann_desc, pairs in top_anns:
+                if ann_desc in {"Lnet/neoforged/fml/common/Mod;", "Lnet/minecraftforge/fml/common/Mod;"}:
+                    mod_present = True
+                    mod_client_only = _extract_enum_consts(pairs.get("dist")) == ["CLIENT"]
+                elif ann_desc in {"Lnet/neoforged/fml/common/EventBusSubscriber;", "Lnet/minecraftforge/fml/common/Mod$EventBusSubscriber;"}:
+                    ebs_present = True
+                    ebs_client_only = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
+                elif ann_desc in {"Lnet/neoforged/api/distmarker/OnlyIn;", "Lnet/minecraftforge/api/distmarker/OnlyIn;"}:
+                    onlyin_client = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
+                elif ann_desc == "Lnet/fabricmc/api/Environment;":
+                    fabric_env_client = _extract_enum_consts(pairs.get("value")) == ["CLIENT"]
             off = attr_end
 
     cp_classes: list[str] = []
@@ -539,6 +697,23 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
             text = utf8(int(item[1]))
             if text:
                 cp_strings.append(text)
+        elif item[0] == 12:
+            nt_desc = utf8(int(item[2]))
+            if nt_desc:
+                type_descs.append(nt_desc)
+        elif item[0] == 16:
+            mt_desc = utf8(int(item[1]))
+            if mt_desc:
+                type_descs.append(mt_desc)
+
+    referenced_types: list[str] = list(cp_classes)
+    seen_refs: set[str] = set(seen_classes)
+    for raw_desc in type_descs:
+        for m in _DESCRIPTOR_TYPE_RE.finditer(raw_desc):
+            ref_cls = m.group(1)
+            if ref_cls and ref_cls not in seen_refs:
+                seen_refs.add(ref_cls)
+                referenced_types.append(ref_cls)
 
     return {
         "this_class": this_cls,
@@ -553,6 +728,7 @@ def _parse_class_bytecode(data: bytes) -> dict[str, Any] | None:
         "onlyin_client": onlyin_client,
         "fabric_env_client": fabric_env_client,
         "cp_classes": cp_classes,
+        "referenced_types": referenced_types,
         "cp_strings": cp_strings,
     }
 
@@ -910,6 +1086,15 @@ def _is_main_source_file(rel_parts: tuple[str, ...]) -> bool:
     return "main" in rel_parts
 
 
+def _is_inside_src_content_root(rel_parts: tuple[str, ...]) -> bool:
+    for idx, part in enumerate(rel_parts):
+        if part == "src" and idx + 2 < len(rel_parts) and rel_parts[idx + 2] in {
+            "java", "kotlin", "scala", "groovy", "resources", "templates",
+        }:
+            return True
+    return False
+
+
 def _is_main_resource_root(rel_parts: tuple[str, ...]) -> bool:
     if any(part in {"test", "tests", "gametest"} for part in rel_parts):
         return False
@@ -1008,9 +1193,10 @@ def extract_tree_manifest(
     for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
         parent = Path(dirpath)
         rel_dir = parent.relative_to(resolved_root)
+        excluded_here = _ALWAYS_IGNORED_TREE_DIRS if _is_inside_src_content_root(rel_dir.parts) else _IGNORED_TREE_DIRS
         dirnames[:] = sorted(
             d for d in dirnames
-            if d not in _IGNORED_TREE_DIRS and not (parent / d).is_symlink()
+            if d not in excluded_here and not (parent / d).is_symlink()
         )
         if ".cache" in rel_dir.parts:
             dirnames[:] = []
@@ -1233,6 +1419,7 @@ def extract_jar_manifest(
     *,
     fallback_mod_id: str | None = None,
     target_loader: str = "neoforge",
+    target_minecraft: str | None = None,
 ) -> dict[str, Any]:
     """Extract structural mod descriptor, class count, and resource inventory from a built JAR."""
     loader = str(target_loader or "neoforge").strip().lower()
@@ -1242,6 +1429,9 @@ def extract_jar_manifest(
 
     declared_mod_ids: list[str] = []
     mixin_configs: list[str] = []
+    descriptor_mod_ids: dict[str, list[str]] = {}
+    descriptor_mixin_configs: dict[str, list[str]] = {}
+    missing_mixin_configs_by_descriptor: dict[str, list[str]] = {}
     forbidden_forge_descriptors: list[str] = []
     forbidden_forge_references: list[str] = []
     forbidden_fabric_descriptors: list[str] = []
@@ -1270,6 +1460,11 @@ def extract_jar_manifest(
                 primary_descriptor = _FABRIC_DESCRIPTOR
             elif loader == "forge":
                 primary_descriptor = _LEGACY_DESCRIPTOR
+            elif isinstance(target_minecraft, str) and target_minecraft.strip():
+                preferred = _NEOFORGE_DESCRIPTOR if neoforge_uses_neoforge_mods_toml(target_minecraft) else _LEGACY_DESCRIPTOR
+                fallback_desc = _LEGACY_DESCRIPTOR if preferred == _NEOFORGE_DESCRIPTOR else _NEOFORGE_DESCRIPTOR
+                names = set(archive.namelist())
+                primary_descriptor = preferred if preferred in names else fallback_desc
             else:
                 primary_descriptor = _NEOFORGE_DESCRIPTOR if _NEOFORGE_DESCRIPTOR in archive.namelist() else _LEGACY_DESCRIPTOR
             seen: set[str] = set()
@@ -1302,7 +1497,7 @@ def extract_jar_manifest(
                         parsed_cls = _parse_class_bytecode(archive.read(info))
                         if parsed_cls is not None:
                             parsed_classes.append(parsed_cls)
-                            for cls_ref in parsed_cls["cp_classes"]:
+                            for cls_ref in parsed_cls.get("referenced_types") or parsed_cls["cp_classes"]:
                                 ref_str = str(cls_ref)
                                 if loader != "fabric" and ref_str.startswith("net/fabricmc/"):
                                     forbidden_fabric_references.append(f"{parsed_cls['this_class']} -> {cls_ref}")
@@ -1339,6 +1534,8 @@ def extract_jar_manifest(
                         continue
                     if unexpanded:
                         unexpanded_toml_placeholders.append(info.filename)
+                    descriptor_mod_ids[info.filename] = list(ids)
+                    descriptor_mixin_configs[info.filename] = list(mixins)
                     if info.filename == primary_descriptor:
                         declared_mod_ids, mixin_configs = ids, mixins
                     continue
@@ -1359,6 +1556,8 @@ def extract_jar_manifest(
                         else:
                             if _PLACEHOLDER_RE.search(text):
                                 unexpanded_toml_placeholders.append(info.filename)
+                            descriptor_mod_ids[info.filename] = list(ids)
+                            descriptor_mixin_configs[info.filename] = list(mixins)
                             declared_mod_ids, mixin_configs = ids, mixins
                             client_entrypoint_classes.update(cli_eps)
                     continue
@@ -1388,7 +1587,15 @@ def extract_jar_manifest(
             declared = {name.lstrip("/") for name in mixin_configs}
             files = {name for name in seen if not name.endswith("/")}
             missing_mixin_configs = sorted(declared - files)
-            for name in sorted((declared & files) | {n for n in files if n.endswith(".mixins.json")}):
+            for desc_file, desc_mixins in descriptor_mixin_configs.items():
+                desc_declared = {name.lstrip("/") for name in desc_mixins}
+                missing_mixin_configs_by_descriptor[desc_file] = sorted(desc_declared - files)
+            all_declared = {
+                name.lstrip("/")
+                for desc_mixins in descriptor_mixin_configs.values()
+                for name in desc_mixins
+            } | declared
+            for name in sorted((all_declared & files) | {n for n in files if n.endswith(".mixins.json")}):
                 if archive.getinfo(name).file_size > MAX_TEXT_FILE_BYTES:
                     invalid_json_entries.append(name)
                     continue
@@ -1438,6 +1645,9 @@ def extract_jar_manifest(
         "declared_mod_ids": declared_mod_ids,
         "mixin_configs": mixin_configs,
         "missing_mixin_configs": missing_mixin_configs,
+        "descriptor_mod_ids": descriptor_mod_ids,
+        "descriptor_mixin_configs": descriptor_mixin_configs,
+        "missing_mixin_configs_by_descriptor": missing_mixin_configs_by_descriptor,
         "has_neoforge_mods_toml": _NEOFORGE_DESCRIPTOR in seen,
         "has_legacy_mods_toml": _LEGACY_DESCRIPTOR in seen,
         "has_fabric_mod_json": _FABRIC_DESCRIPTOR in seen,
@@ -1514,11 +1724,19 @@ def align_manifests(
     runtime_registries: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Compare structural source, target, JAR, and optional runtime registry inventories."""
+    jar_manifest = jar_manifest if isinstance(jar_manifest, Mapping) else {}
     loader = str(target_loader or jar_manifest.get("target_loader") or "neoforge").strip().lower()
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     singular = target_uses_singular_datapacks(target_minecraft)
-    jar_mod_ids = list(jar_manifest.get("declared_mod_ids") or ())
+    has_explicit_mc = isinstance(target_minecraft, str) and bool(target_minecraft.strip())
+    modern_neoforge = neoforge_uses_neoforge_mods_toml(target_minecraft)
+    desc_mod_ids_map = jar_manifest.get("descriptor_mod_ids")
+    if loader == "neoforge" and has_explicit_mc and isinstance(desc_mod_ids_map, Mapping):
+        active_nf_desc = _NEOFORGE_DESCRIPTOR if modern_neoforge else _LEGACY_DESCRIPTOR
+        jar_mod_ids = list(desc_mod_ids_map.get(active_nf_desc) or ())
+    else:
+        jar_mod_ids = list(jar_manifest.get("declared_mod_ids") or ())
     if not mod_id:
         candidate_ids = (
             list((source_manifest or {}).get("declared_mod_ids") or ())
@@ -1541,8 +1759,18 @@ def align_manifests(
             row["items"] = list(items)[:64]
         warnings.append(row)
 
-    if missing := jar_manifest.get("missing_mixin_configs"):
-        add_violation("missing_mixin_config", "Missing declared Mixin configuration: " + ", ".join(missing[:64]), items=missing)
+    missing_by_desc = jar_manifest.get("missing_mixin_configs_by_descriptor")
+    if loader == "neoforge" and has_explicit_mc and isinstance(missing_by_desc, Mapping):
+        active_nf_desc = _NEOFORGE_DESCRIPTOR if modern_neoforge else _LEGACY_DESCRIPTOR
+        eff_missing_mixins = list(missing_by_desc.get(active_nf_desc) or ())
+    else:
+        eff_missing_mixins = list(jar_manifest.get("missing_mixin_configs") or ())
+    if eff_missing_mixins:
+        add_violation(
+            "missing_mixin_config",
+            "Missing declared Mixin configuration: " + ", ".join(eff_missing_mixins[:64]),
+            items=eff_missing_mixins,
+        )
 
     if int(jar_manifest.get("class_count") or 0) <= 0:
         add_violation("empty_jar_classes", "Packaged target JAR contains no compiled .class files.")
@@ -1559,10 +1787,15 @@ def align_manifests(
                 "missing_forge_mods_toml",
                 "Target Forge mod requires META-INF/mods.toml in the packaged JAR.",
             )
-    elif singular and not jar_manifest.get("has_neoforge_mods_toml"):
+    elif has_explicit_mc and modern_neoforge and not jar_manifest.get("has_neoforge_mods_toml"):
         add_violation(
             "missing_neoforge_mods_toml",
-            f"Target Minecraft {target_minecraft} requires META-INF/neoforge.mods.toml in the packaged JAR.",
+            f"Target Minecraft {target_minecraft} NeoForge requires META-INF/neoforge.mods.toml in the packaged JAR.",
+        )
+    elif has_explicit_mc and not modern_neoforge and not jar_manifest.get("has_legacy_mods_toml"):
+        add_violation(
+            "missing_neoforge_legacy_mods_toml",
+            f"Target Minecraft {target_minecraft} NeoForge (<20.5) requires META-INF/mods.toml in the packaged JAR.",
         )
 
     def applicable_descriptors(key: str) -> list[str]:
@@ -1570,7 +1803,10 @@ def align_manifests(
             return [path for path in jar_manifest.get(key) or () if path == _FABRIC_DESCRIPTOR]
         if loader == "forge":
             return [path for path in jar_manifest.get(key) or () if path == _LEGACY_DESCRIPTOR]
-        return [path for path in jar_manifest.get(key) or () if not singular or path != _LEGACY_DESCRIPTOR]
+        if has_explicit_mc:
+            active_nf_desc = _NEOFORGE_DESCRIPTOR if modern_neoforge else _LEGACY_DESCRIPTOR
+            return [path for path in jar_manifest.get(key) or () if path == active_nf_desc]
+        return list(jar_manifest.get(key) or ())
 
     if malformed := applicable_descriptors("invalid_toml_entries"):
         add_violation(
@@ -1585,7 +1821,6 @@ def align_manifests(
             items=unexpanded,
         )
 
-    jar_mod_ids = list(jar_manifest.get("declared_mod_ids") or ())
     if mod_id and mod_id not in jar_mod_ids:
         add_violation(
             "mod_id_missing_in_jar",

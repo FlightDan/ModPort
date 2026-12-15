@@ -270,6 +270,21 @@ def cancel_run(
                 result = _apply_cancel(eng)
             finally:
                 eng.close()
+            if str(result.get("status")) == "cancelled" and reason == "user_cancelled" and (root / "run.json").is_file():
+                from .desktop_state import managed_instance_id, managed_state
+
+                header = _load_run_header(root)
+                d_state = managed_state(header)
+                instance_id = managed_instance_id(header)
+                if d_state is not None and instance_id is not None:
+                    try:
+                        d_state.request_stop(instance_id)
+                    except KeyError:
+                        pass
+                    atomic_publish_file(
+                        root / "desktop-watchdog-control.json",
+                        json.dumps({"instance": instance_id, "suppressed": True, "reason": "user_cancelled", "at": time.time()}, indent=2, sort_keys=True) + "\n",
+                    )
     if wait_quiescent_seconds > 0:
         deadline = time.monotonic() + float(wait_quiescent_seconds)
         while time.monotonic() < deadline and is_driver_lease_held(root):
@@ -309,10 +324,46 @@ def restore_run_config(root: Path, run_id: str) -> None:
         _save_run_header(root, header)
 
 
+def is_budget_exhausted_error(error: Any) -> bool:
+    if not isinstance(error, Mapping):
+        return False
+    if error.get("type") in {"BudgetError", "DeadlineExceeded"} or error.get("error_type") in {"BudgetError", "DeadlineExceeded"}:
+        return True
+    if str(error.get("code") or "").startswith("budget_"):
+        return True
+    details = error.get("details")
+    if isinstance(details, Mapping):
+        if details.get("type") in {"BudgetError", "DeadlineExceeded"} or details.get("error_type") in {"BudgetError", "DeadlineExceeded"}:
+            return True
+        if str(details.get("code") or "").startswith("budget_"):
+            return True
+    orig = error.get("original_error")
+    if isinstance(orig, Mapping) and is_budget_exhausted_error(orig):
+        return True
+    return False
+
+
+def is_hard_stop_error(error: Any) -> bool:
+    if not isinstance(error, Mapping):
+        return False
+    if is_budget_exhausted_error(error):
+        return True
+    report = error.get("report")
+    if isinstance(report, Mapping) and (
+        report.get("hard_stop") is True or report.get("provider_failure_kind") == "provider_quota"
+    ):
+        return True
+    msg = str(error.get("message") or error.get("type") or "").lower()
+    if "quota" in msg or "budgeterror" in msg:
+        return True
+    orig = error.get("original_error")
+    if isinstance(orig, Mapping) and is_hard_stop_error(orig):
+        return True
+    return False
+
+
 def _hard_stop(run: Mapping[str, Any]) -> bool:
-    error = run.get("error") or {}
-    return (error.get("type") == "BudgetError" or (error.get("report") or {}).get("hard_stop") is True
-            or "quota" in str(error.get("message", "")).lower())
+    return is_hard_stop_error(run.get("error"))
 
 
 def decode_crash_tracker(saved: Mapping[str, Any]) -> dict[str, Any]:
@@ -492,8 +543,47 @@ def _transition_run(
                                 store.set_ticket_state(run_id, ticket["ticket_id"], "pending", expected_rev=ticket["current_rev"])
                         return cur
                     if _expected is None:
-                        res = eng.reopen_run(run_id, reason=reason, reset_stage=eff_stage,
-                                             release_waits=True if eff_stage is None else None, allow_cancelled=False)
+                        if eff_stage is None:
+                            release_waits_arg: Any = True
+                        else:
+                            from dispatcher_sdk.core.machines import TicketLineageMachine
+
+                            rows = {t["ticket_id"]: t for t in store.list_tickets(run_id)}
+                            related: set[str] = set()
+                            for tid, row in rows.items():
+                                disp = f"{row['role']}[{row['instance_key']}]" if row.get("instance_key") is not None else ""
+                                if eff_stage in (tid, row["role"], disp):
+                                    related.update(TicketLineageMachine.compute_rework_invalidation(rows, tid).keys())
+                                    if row.get("kind") == "subworkflow":
+                                        prefix = f"{tid}/"
+                                        for c_tid, c_row in rows.items():
+                                            c_scope = str(c_row.get("scope_path") or "")
+                                            if c_scope == tid or c_scope.startswith(prefix):
+                                                related.add(c_tid)
+                            other_waiting_tickets = [
+                                tid
+                                for tid, row in rows.items()
+                                if tid not in related and row["state"] == "waiting"
+                            ]
+                            if other_waiting_tickets:
+                                release_waits_arg = None
+                            else:
+                                open_wait_keys = [str(w["wait_key"]) for w in store.list_open_waits(run_id)]
+                                release_waits_arg = [
+                                    wk
+                                    for wk in open_wait_keys
+                                    if not (
+                                        wk.startswith("research_cancelled:")
+                                        and wk.split(":", 1)[1] not in related
+                                    )
+                                ]
+                        res = eng.reopen_run(
+                            run_id,
+                            reason=reason,
+                            reset_stage=eff_stage,
+                            release_waits=release_waits_arg,
+                            allow_cancelled=False,
+                        )
                     else:
                         res = eng.recover_failed_run(run_id, reason=reason, expected_epoch=epoch, expected_revision=cur["revision"])
                         if res["status"] == "blocked":
@@ -666,8 +756,67 @@ def import_research(
             eng.close()
 
 
+def settle_watchdog_terminal_run(
+    run_dir: str | Path,
+    run_id: str,
+    *,
+    error: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically settle an abandoned non-terminal Run to failed under continuation + driver locks."""
+    from .desktop_state import publish_snapshot_safely
+    from .evidence import workspace_lock
+    from .native_projection import read_run_snapshot_readonly
+    from .runner import DriverLeaseBusyError, hold_driver_lock_nonblocking
+
+    root = Path(run_dir).resolve()
+    if not (root / ".modport" / "sdk" / "state.sqlite3").is_file():
+        return {"settled": True, "status": "absent"}
+    err_doc = dict(error)
+    try:
+        with workspace_lock(root / ".locks" / "continuation", blocking=False), hold_driver_lock_nonblocking(root):
+            eng = open_modport_workflow_engine(root, enable_dbos=False)
+            try:
+                try:
+                    cur = eng.store.get_run(run_id)
+                except KeyError:
+                    return {"settled": True, "status": "absent"}
+                cur_st = str(cur["status"] or "")
+                if cur_st not in TERMINAL_STATES:
+                    with eng.store.run_transaction(run_id, control=True):
+                        cur = eng.store.get_run(run_id)
+                        cur_st = str(cur["status"] or "")
+                        if cur_st not in TERMINAL_STATES:
+                            eng.store.update_run_status(
+                                run_id,
+                                "failed",
+                                error=err_doc,
+                                allowed_from=("running", "waiting", "parked_action_required"),
+                            )
+                            for ticket in eng.store.list_tickets(run_id):
+                                if ticket["state"] in ("running", "supervising"):
+                                    eng.store.set_ticket_state(
+                                        run_id,
+                                        ticket["ticket_id"],
+                                        "failed",
+                                        error=err_doc,
+                                        expected_rev=ticket["current_rev"],
+                                    )
+                            cur_st = str(eng.store.get_run(run_id)["status"] or "failed")
+            finally:
+                eng.close()
+            if (root / "run.json").is_file():
+                header = _load_run_header(root)
+                snap = read_run_snapshot_readonly(root, run_id)
+                publish_snapshot_safely(header, snap, force=True)
+            return {"settled": True, "status": cur_st}
+    except (BlockingIOError, DriverLeaseBusyError):
+        return {"settled": False, "reason": "lock_busy"}
+
+
 def watchdog_recover(run_dir: str | Path, run_id: str, *, reason: str = "watchdog_auto_recover") -> dict[str, Any]:
     """Recover an interrupted or failed recoverable Run for DesktopWatchdog relaunch."""
+    from .runner import DriverLeaseBusyError
+
     obs = read_driver_observation_readonly(run_dir, run_id)
     if obs["lease_held"]:
         return {"status": "blocked", "reason": "driver_lease_held", "run_id": run_id}
@@ -677,12 +826,14 @@ def watchdog_recover(run_dir: str | Path, run_id: str, *, reason: str = "watchdo
     if st in ("waiting", "parked_action_required") or obs["open_waits"]:
         return {"status": "blocked", "reason": "open_coordination_wait", "run_id": run_id}
     err = obs.get("error") if isinstance(obs.get("error"), Mapping) else {}
-    err_rep = err.get("report") if isinstance(err.get("report"), Mapping) else {}
-    err_msg = str(err.get("message") or err.get("type") or "")
-    if st == "failed" and (err.get("type") == "BudgetError" or err_rep.get("hard_stop") is True or "quota" in err_msg):
+    err_msg = str(err.get("message") or err.get("error_type") or err.get("type") or "")
+    if st == "failed" and is_hard_stop_error(err):
         return {"status": "terminal", "reason": err_msg or "unrecoverable_budget_stop", "run_id": run_id}
     if st in {"failed", "running"}:
-        result = _transition_run(run_dir, run_id, reason=reason, _expected=obs)
+        try:
+            result = _transition_run(run_dir, run_id, reason=reason, _expected=obs)
+        except (BlockingIOError, DriverLeaseBusyError):
+            return {"status": "blocked", "reason": "recovery_lock_busy", "run_id": run_id}
         return result if result["status"] == "blocked" else {"status": "reopened", "run_id": run_id}
     return {"status": "blocked", "reason": f"unhandled_state:{st}", "run_id": run_id}
 
@@ -729,17 +880,13 @@ def _resolve_recommendation_from_records(
     tickets_by_id = {str(t["ticket_id"]): t for t in tickets_in_order}
 
     def _is_active_reworkable(t: Mapping[str, Any]) -> bool:
-        if not bool(t.get("reworkable")):
-            return False
-        if t.get("role") == "coder" and t.get("instance_key") == "__integrate__" and t.get("state") == "invalidated":
+        if not bool(t.get("reworkable")) or t.get("state") == "invalidated":
             return False
         return True
 
     def _is_selectable_tid(tid: str) -> bool:
         row = tickets_by_id.get(tid)
-        if row is None:
-            return False
-        if row.get("role") == "coder" and row.get("instance_key") == "__integrate__" and row.get("state") == "invalidated":
+        if row is None or row.get("state") == "invalidated":
             return False
         return True
 
@@ -755,7 +902,12 @@ def _resolve_recommendation_from_records(
         return out
 
     reworkable_targets = [t for t in tickets_in_order if _is_active_reworkable(t)]
-    gate_targets = [t for t in tickets_in_order if not bool(t.get("reworkable")) and str(t.get("role") or "") in _RESETTABLE_GATE_ROLES]
+    gate_targets = [
+        t for t in tickets_in_order
+        if t.get("state") != "invalidated"
+        and not bool(t.get("reworkable"))
+        and str(t.get("role") or "") in _RESETTABLE_GATE_ROLES
+    ]
     available_targets = [
         {
             "ticket_id": str(t["ticket_id"]),
@@ -1090,19 +1242,21 @@ def _resolve_requested_targets(
         if item in by_id:
             tid = item
         else:
-            matches = [
-                str(t["ticket_id"])
-                for t in tickets_in_order
+            all_matches = [
+                t for t in tickets_in_order
                 if _ticket_display(t) == item or (t.get("role") == item)
             ]
-            if not matches:
+            if not all_matches:
                 raise ValueError(f"unknown target ticket {item!r}")
+            active_matches = [str(t["ticket_id"]) for t in all_matches if t.get("state") != "invalidated"]
+            matches = active_matches if active_matches else [str(t["ticket_id"]) for t in all_matches]
             if len(matches) > 1:
                 raise ValueError(f"ambiguous target selector {item!r}")
             tid = matches[0]
         t_row = by_id[tid]
-        if t_row.get("role") == "coder" and t_row.get("instance_key") == "__integrate__" and t_row.get("state") == "invalidated":
-            raise ValueError("coder[__integrate__] 在当前轮次未激活（invalidated），请选择有效的 coder 单元或重置阶段")
+        if t_row.get("state") == "invalidated":
+            disp = _ticket_display(t_row)
+            raise ValueError(f"{disp} 在当前轮次未激活（invalidated），请选择有效的活跃任务或重置阶段")
         if tid not in resolved:
             resolved.append(tid)
     return resolved
@@ -1315,6 +1469,7 @@ def ensure_run_driver_active(
 ) -> dict[str, Any]:
     """Ensure a background driver is running for a reopened Run (desktop supervisor or CLI drive)."""
     from .desktop_state import managed_instance_id, managed_state, publish_snapshot_safely
+    from .evidence import workspace_lock
     from .native_projection import read_run_snapshot_readonly
     from .platform_runtime import driver_namespace_match, process_identity_state
     from .runner import is_driver_lease_held
@@ -1324,78 +1479,93 @@ def ensure_run_driver_active(
         return {"driver_launched": False, "driver_mode": "lease_already_held"}
 
     header = _load_run_header(root)
-    snap = read_run_snapshot_readonly(root, run_id)
-    ctrl_state = _read_bounded_control_json(root / "desktop-watchdog-control.json")
-    user_cancelled = snap.get("state") == "cancelled" or bool(
-        ctrl_state and ctrl_state.get("suppressed") is True and ctrl_state.get("reason") == "user_cancelled"
-    )
-    if user_cancelled or snap.get("state") in TERMINAL_STATES:
-        return {"driver_launched": False, "driver_mode": f"terminal_{snap.get('state') or 'cancelled'}"}
     d_state = managed_state(header)
     instance_id = managed_instance_id(header)
-    if d_state is not None and instance_id is not None:
-        with d_state.transaction() as db:
-            db.execute("UPDATE instances SET desired_state='running', launch_error=NULL WHERE id=?", (instance_id,))
-        atomic_publish_file(
-            root / "desktop-watchdog-control.json",
-            json.dumps({"instance": instance_id, "suppressed": False, "reason": "operator_rework", "at": time.time()}, indent=2, sort_keys=True) + "\n",
+
+    with workspace_lock(root / ".locks" / "continuation"):
+        if is_driver_lease_held(root):
+            return {"driver_launched": False, "driver_mode": "lease_already_held"}
+        header = _load_run_header(root)
+        snap = read_run_snapshot_readonly(root, run_id)
+        obs = read_driver_observation_readonly(root, run_id)
+        ctrl_state = _read_bounded_control_json(root / "desktop-watchdog-control.json")
+        obs_status = str(obs.get("status") or "")
+        snap_state = str(snap.get("state") or "")
+        user_cancelled = (
+            snap_state == "cancelled"
+            or obs_status == "cancelled"
+            or bool(ctrl_state and ctrl_state.get("suppressed") is True and ctrl_state.get("reason") == "user_cancelled")
         )
-        publish_snapshot_safely(header, snap, force=True)
-        wd_state = _read_bounded_control_json(root / "desktop-watchdog-state.json")
-        if (
-            wd_state
-            and wd_state.get("instance") == instance_id
-            and wd_state.get("execution_run_id") == run_id
-            and wd_state.get("state") != "terminal"
-            and driver_namespace_match(wd_state) is not False
-            and process_identity_state(wd_state.get("pid"), wd_state.get("birth")) is True
-        ):
-            return {"driver_launched": True, "driver_mode": "watchdog_respawn"}
+        if user_cancelled or snap_state in TERMINAL_STATES or obs_status in TERMINAL_STATES:
+            term_label = "cancelled" if user_cancelled else (obs_status if obs_status in TERMINAL_STATES else (snap_state or "cancelled"))
+            return {"driver_launched": False, "driver_mode": f"terminal_{term_label}"}
+        if d_state is not None and instance_id is not None:
+            with d_state.transaction() as db:
+                db.execute("UPDATE instances SET desired_state='running', launch_error=NULL WHERE id=?", (instance_id,))
+            atomic_publish_file(
+                root / "desktop-watchdog-control.json",
+                json.dumps({"instance": instance_id, "suppressed": False, "reason": "operator_rework", "at": time.time()}, indent=2, sort_keys=True) + "\n",
+            )
+            publish_snapshot_safely(header, snap, force=True)
+            wd_state = _read_bounded_control_json(root / "desktop-watchdog-state.json")
+            if (
+                wd_state
+                and wd_state.get("instance") == instance_id
+                and wd_state.get("execution_run_id") == run_id
+                and wd_state.get("state") != "terminal"
+                and driver_namespace_match(wd_state) is not False
+                and process_identity_state(wd_state.get("pid"), wd_state.get("birth")) is True
+            ):
+                return {"driver_launched": True, "driver_mode": "watchdog_respawn"}
 
-        from .desktop_driver import PersistentSupervisor, _read_saved_host_environment
+            from .desktop_driver import PersistentSupervisor, _read_saved_host_environment
 
-        sup = supervisor or PersistentSupervisor(d_state)
-        watchdog_enabled = (header.get("watchdog_policy") or {}).get("enabled") is not False
-        if not watchdog_enabled and callable(getattr(sup, "launch_driver", None)):
-            sup.launch_driver(instance_id, environment=environment)
-            return {"driver_launched": True, "driver_mode": "persistent_driver"}
-        sup_ready = callable(getattr(sup, "check", None)) and sup.check()[0]
-        if sup_ready and callable(getattr(sup, "launch", None)):
-            sup.launch(instance_id, environment=environment)
-            return {"driver_launched": True, "driver_mode": "persistent_supervisor"}
-        saved_env = _read_saved_host_environment(d_state, instance_id)
-        child_env = {**os.environ, **saved_env, **(dict(environment) if environment else {}), "MODPORT_DATA_ROOT": str(d_state.root)}
-        log_path = root / "desktop-driver.log"
-        fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-        try:
+            sup = supervisor or PersistentSupervisor(d_state)
+            watchdog_enabled = (header.get("watchdog_policy") or {}).get("enabled") is not False
+            if not watchdog_enabled and callable(getattr(sup, "launch_driver", None)):
+                sup.launch_driver(instance_id, environment=environment)
+                return {"driver_launched": True, "driver_mode": "persistent_driver"}
+            sup_ready = callable(getattr(sup, "check", None)) and sup.check()[0]
+            if sup_ready and callable(getattr(sup, "launch", None)):
+                sup.launch(instance_id, environment=environment)
+                return {"driver_launched": True, "driver_mode": "persistent_supervisor"}
+            from .platform_files import file_os as _fos
+
+            saved_env = _read_saved_host_environment(d_state, instance_id)
+            child_env = {**os.environ, **saved_env, **(dict(environment) if environment else {}), "MODPORT_DATA_ROOT": str(d_state.root)}
+            log_path = root / "desktop-driver.log"
+            fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
+            popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+            with os.fdopen(fd, "ab") as log_stream:
+                subprocess.Popen(
+                    sup.command(instance_id),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_stream,
+                    stderr=log_stream,
+                    env=child_env,
+                    start_new_session=True,
+                    close_fds=True,
+                    **popen_extra,
+                )
+            return {"driver_launched": True, "driver_mode": "detached_desktop_driver"}
+
+        from .platform_files import file_os as _fos
+
+        source_dir = str(Path(__file__).resolve().parents[1])
+        code = f"import sys; sys.path.insert(0, {source_dir!r}); from modport.cli import main; raise SystemExit(main())"
+        argv = [sys.executable, "-I", "-c", code, "drive", "--run-dir", str(root), "--run-id", run_id]
+        log_path = root / "web-driver.log"
+        fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
+        popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        with os.fdopen(fd, "ab") as log_stream:
             subprocess.Popen(
-                sup.command(instance_id),
+                argv,
                 stdin=subprocess.DEVNULL,
-                stdout=fd,
-                stderr=fd,
-                env=child_env,
+                stdout=log_stream,
+                stderr=log_stream,
+                env={**os.environ, **(dict(environment) if environment else {})},
                 start_new_session=True,
                 close_fds=True,
+                **popen_extra,
             )
-        finally:
-            os.close(fd)
-        return {"driver_launched": True, "driver_mode": "detached_desktop_driver"}
-
-    source_dir = str(Path(__file__).resolve().parents[1])
-    code = f"import sys; sys.path.insert(0, {source_dir!r}); from modport.cli import main; raise SystemExit(main())"
-    argv = [sys.executable, "-I", "-c", code, "drive", "--run-dir", str(root), "--run-id", run_id]
-    log_path = root / "web-driver.log"
-    fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    try:
-        subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=fd,
-            stderr=fd,
-            env={**os.environ, **(dict(environment) if environment else {})},
-            start_new_session=True,
-            close_fds=True,
-        )
-    finally:
-        os.close(fd)
-    return {"driver_launched": True, "driver_mode": "detached_cli_driver"}
+        return {"driver_launched": True, "driver_mode": "detached_cli_driver"}

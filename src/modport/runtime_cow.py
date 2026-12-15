@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import time
 from typing import Any
 
 from .atomic_resource import atomic_publish_file, fsync_path, hold_flock, open_held_flock, remove_staging_path
@@ -62,6 +63,42 @@ def _cow_lock_path(scope_root: Path) -> Path:
 
 def _baseline_lock_path(scope_root: Path, seq: int) -> Path:
     return scope_root / ".cow" / f"baseline-{int(seq)}.lock"
+
+
+def _reader_pin_path(scope_root: Path, nonce: str) -> Path:
+    safe_nonce = _SAFE.sub("_", str(nonce or "pin"))[:64] or "pin"
+    return scope_root / ".cow" / "readers" / f"{safe_nonce}.json"
+
+
+def release_readonly_pin(scope_root: Path | str, nonce: str | None) -> None:
+    if not nonce:
+        return
+    try:
+        _reader_pin_path(Path(scope_root), str(nonce)).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _active_tx_meta_path(scope_root: Path, tx_name: str) -> Path:
+    return scope_root / ".cow" / "active-tx" / f"{tx_name}.json"
+
+
+def _active_tx_lock_path(scope_root: Path, tx_name: str) -> Path:
+    return scope_root / ".cow" / f"tx-{tx_name}.lock"
+
+
+def discard_unlaunched_tx(spec: dict[str, Any]) -> None:
+    tx_raw = spec.get("tx_dir")
+    scope_raw = spec.get("scope_root")
+    if not tx_raw or not scope_raw:
+        return
+    tx_dir = Path(str(tx_raw))
+    scope_root = Path(str(scope_raw))
+    with hold_flock(_cow_lock_path(scope_root), blocking=True):
+        if tx_dir.exists() or tx_dir.is_symlink():
+            remove_staging_path(tx_dir)
+        _active_tx_meta_path(scope_root, tx_dir.name).unlink(missing_ok=True)
+        _active_tx_lock_path(scope_root, tx_dir.name).unlink(missing_ok=True)
 
 
 @contextmanager
@@ -170,6 +207,8 @@ def _inventory(root: Path) -> dict[str, tuple[int, int]]:
 def begin_runtime_tx(
     environment_root: Path, scope: str, *, execution_id: str, nonce: str,
     readonly: bool = False, reset_world: bool = False,
+    pin_reader: bool = False, deadline_epoch: float | None = None,
+    run_root: Path | None = None,
 ) -> RuntimeTransaction:
     """Open a transaction on the latest confirmed baseline for one scope."""
     environment_root = Path(environment_root)
@@ -180,6 +219,15 @@ def begin_runtime_tx(
         seq = _adopt_or_create(scope_root, legacy)
         baseline = scope_root / "committed" / str(seq)
         if readonly:
+            if pin_reader and nonce:
+                pin_p = _reader_pin_path(scope_root, nonce)
+                pin_p.parent.mkdir(parents=True, exist_ok=True)
+                _publish_json(pin_p, {
+                    "base_seq": seq,
+                    "execution_id": execution_id,
+                    "deadline_epoch": float(deadline_epoch if deadline_epoch is not None else (time.time() + 600.0)),
+                    "created_at": time.time(),
+                })
             return RuntimeTransaction(scope_root, seq, baseline, execution_id, nonce, readonly=True)
         tx_dir = scope_root / "tx" / f"{_SAFE.sub('_', execution_id)[:80]}-{nonce[:8]}"
         if tx_dir.exists():
@@ -188,6 +236,15 @@ def begin_runtime_tx(
             tx_dir.mkdir(parents=True)
         else:
             _clone_tree(baseline, tx_dir)
+        meta_p = _active_tx_meta_path(scope_root, tx_dir.name)
+        meta_p.parent.mkdir(parents=True, exist_ok=True)
+        _publish_json(meta_p, {
+            "execution_id": execution_id,
+            "nonce": nonce,
+            "base_seq": seq,
+            "run_root": str(run_root) if run_root is not None else None,
+            "created_at": time.time(),
+        })
         return RuntimeTransaction(
             scope_root, seq, tx_dir, execution_id, nonce, tx_dir=tx_dir, baseline=_inventory(tx_dir)
         )
@@ -247,12 +304,36 @@ def journal_problems(tx: RuntimeTransaction) -> list[str]:
     return problems
 
 
+def _active_pinned_seqs(scope_root: Path) -> set[int]:
+    readers_dir = scope_root / ".cow" / "readers"
+    if not readers_dir.is_dir():
+        return set()
+    now = time.time()
+    pinned: set[int] = set()
+    for pin_file in list(readers_dir.glob("*.json")):
+        try:
+            doc = json.loads(pin_file.read_text(encoding="utf-8"))
+            dl = float(doc.get("deadline_epoch") or 0.0)
+            seq = doc.get("base_seq")
+            if dl >= now and type(seq) is int:
+                pinned.add(seq)
+            elif dl < now:
+                pin_file.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            continue
+    return pinned
+
+
 def _prune_baselines(scope_root: Path, current: int) -> None:
-    """Keep the newest confirmed baselines; probe LOCK_EX via atomic_resource so active readers stay safe."""
+    """Keep the newest confirmed baselines; probe LOCK_EX and active reader pins so readers stay safe."""
+    pinned_seqs = _active_pinned_seqs(scope_root)
     committed = scope_root / "committed"
     for entry in committed.iterdir() if committed.is_dir() else ():
         if entry.name.isdigit() and int(entry.name) <= current - KEEP_BASELINES:
-            lock_path = _baseline_lock_path(scope_root, int(entry.name))
+            seq_num = int(entry.name)
+            if seq_num in pinned_seqs:
+                continue
+            lock_path = _baseline_lock_path(scope_root, seq_num)
             with hold_flock(lock_path, blocking=False) as free:
                 if not free:
                     continue
@@ -264,6 +345,16 @@ def _prune_baselines(scope_root: Path, current: int) -> None:
 
 
 def tx_to_spec(tx: RuntimeTransaction, run_root: Path) -> dict[str, Any]:
+    if tx.tx_dir is not None:
+        meta_p = _active_tx_meta_path(tx.scope_root, tx.tx_dir.name)
+        meta_p.parent.mkdir(parents=True, exist_ok=True)
+        _publish_json(meta_p, {
+            "execution_id": tx.execution_id,
+            "nonce": tx.nonce,
+            "base_seq": tx.base_seq,
+            "run_root": str(run_root),
+            "prepared_until": time.time() + 120.0,
+        })
     return {
         "run_root": str(run_root), "scope_root": str(tx.scope_root), "base_seq": tx.base_seq,
         "mount_source": str(tx.mount_source), "execution_id": tx.execution_id, "nonce": tx.nonce,
@@ -274,7 +365,11 @@ def tx_to_spec(tx: RuntimeTransaction, run_root: Path) -> dict[str, Any]:
 
 def settle_spec(spec: dict[str, Any], **outcome: Any) -> dict[str, Any]:
     if spec.get("readonly") is True or spec.get("tx_dir") is None:
+        release_readonly_pin(spec["scope_root"], spec.get("nonce"))
         return {"outcome": "readonly", "base_seq": spec["base_seq"]}
+    if spec.get("discard_tx") is True:
+        discard_unlaunched_tx(spec)
+        return {"outcome": "discarded", "base_seq": spec["base_seq"]}
     tx = RuntimeTransaction(
         Path(spec["scope_root"]), spec["base_seq"], Path(spec["mount_source"]),
         spec["execution_id"], spec["nonce"], tx_dir=Path(spec["tx_dir"]),
@@ -285,13 +380,92 @@ def settle_spec(spec: dict[str, Any], **outcome: Any) -> dict[str, Any]:
     return settle_runtime_tx(Path(spec["run_root"]), tx, **outcome)
 
 
+def _quarantine_one_tx(
+    run_root: Path,
+    scope_root: Path,
+    tx_dir: Path,
+    *,
+    execution_id: str,
+    nonce: str,
+    base_seq: int,
+    reasons: list[str],
+) -> Path:
+    safe_exec = _SAFE.sub("_", execution_id)
+    nonce_tag = (nonce[:8] if nonce else tx_dir.name[-8:]) or "crashed"
+    destination = Path(run_root) / "artifacts" / "quarantined-runtime" / safe_exec / nonce_tag
+    if destination.exists():
+        remove_staging_path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(tx_dir), destination)
+    _publish_json(destination.parent / f"{nonce_tag}-quarantine-receipt.json", {
+        "schema_version": 1, "execution_id": execution_id, "base_seq": base_seq,
+        "reasons": reasons, "quarantined": str(destination.relative_to(run_root)),
+    })
+    _publish_json(scope_root / "retained-quarantine.json", {
+        "schema_version": 1, "execution_id": execution_id, "nonce": nonce_tag,
+        "path": str(destination), "base_seq": base_seq,
+    })
+    _active_tx_meta_path(scope_root, tx_dir.name).unlink(missing_ok=True)
+    _active_tx_lock_path(scope_root, tx_dir.name).unlink(missing_ok=True)
+    return destination
+
+
+def _sweep_crashed_tx_dirs(
+    scope_root: Path,
+    fallback_run_root: Path,
+    *,
+    exclude_tx_name: str,
+    current_execution_id: str,
+) -> None:
+    tx_parent = scope_root / "tx"
+    if not tx_parent.is_dir():
+        return
+    now = time.time()
+    for entry in sorted(tx_parent.iterdir(), key=lambda p: p.name):
+        if entry.name == exclude_tx_name or not entry.is_dir():
+            continue
+        meta_p = _active_tx_meta_path(scope_root, entry.name)
+        meta: dict[str, Any] = {}
+        if meta_p.is_file():
+            try:
+                loaded = json.loads(meta_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                meta = {}
+        other_exec = str(meta.get("execution_id") or entry.name.rsplit("-", 1)[0] or "unknown")
+        prepared_until = float(meta.get("prepared_until") or 0.0)
+        if other_exec != current_execution_id and prepared_until > now:
+            continue
+        tx_lock = _active_tx_lock_path(scope_root, entry.name)
+        with hold_flock(tx_lock, blocking=False) as free:
+            if not free:
+                continue
+            target_run_root = Path(meta["run_root"]) if isinstance(meta.get("run_root"), str) and meta["run_root"] else fallback_run_root
+            if not target_run_root.is_dir():
+                target_run_root = fallback_run_root
+            other_nonce = str(meta.get("nonce") or (entry.name.rsplit("-", 1)[-1] if "-" in entry.name else entry.name))
+            other_seq = int(meta["base_seq"]) if type(meta.get("base_seq")) is int else 0
+            _quarantine_one_tx(
+                target_run_root,
+                scope_root,
+                entry,
+                execution_id=other_exec,
+                nonce=other_nonce,
+                base_seq=other_seq,
+                reasons=["unsettled transaction recovered after crash"],
+            )
+
+
 def settle_runtime_tx(
     run_root: Path, tx: RuntimeTransaction, *, exit_code: int | None,
     timed_out: bool = False, cancelled: bool = False, cleanup_confirmed: bool = True,
+    extra_reasons: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Promote a clean transaction atomically, otherwise quarantine it as evidence."""
     if tx.readonly or tx.tx_dir is None:
         return {"outcome": "readonly", "base_seq": tx.base_seq}
+    tx_name = tx.tx_dir.name
     reasons: list[str] = []
     if exit_code != 0:
         reasons.append(f"exit code {exit_code}")
@@ -301,6 +475,9 @@ def settle_runtime_tx(
         reasons.append("cancelled")
     if cleanup_confirmed is not True:
         reasons.append("process cleanup unconfirmed")
+    for extra in extra_reasons:
+        if extra:
+            reasons.append(str(extra))
     if not reasons:
         reasons.extend(journal_problems(tx))
     if not reasons:
@@ -315,20 +492,30 @@ def settle_runtime_tx(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(tx.tx_dir, target)
                 fsync_path(target.parent)
+                _active_tx_meta_path(tx.scope_root, tx_name).unlink(missing_ok=True)
                 _publish_json(tx.scope_root / "current.json", {"schema_version": 1, "seq": seq + 1, "updated_by": tx.execution_id})
                 _prune_baselines(tx.scope_root, seq + 1)
+                _sweep_crashed_tx_dirs(
+                    tx.scope_root,
+                    Path(run_root),
+                    exclude_tx_name=tx_name,
+                    current_execution_id=tx.execution_id,
+                )
                 return {"outcome": "committed", "base_seq": tx.base_seq, "committed_seq": seq + 1}
-    safe_exec = _SAFE.sub("_", tx.execution_id)
-    destination = Path(run_root) / "artifacts" / "quarantined-runtime" / safe_exec / tx.nonce[:8]
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(tx.tx_dir), destination)
-    _publish_json(destination.parent / f"{tx.nonce[:8]}-quarantine-receipt.json", {
-        "schema_version": 1, "execution_id": tx.execution_id, "base_seq": tx.base_seq,
-        "reasons": reasons, "quarantined": str(destination.relative_to(run_root)),
-    })
     with hold_flock(_cow_lock_path(tx.scope_root), blocking=True):
-        _publish_json(tx.scope_root / "retained-quarantine.json", {
-            "schema_version": 1, "execution_id": tx.execution_id, "nonce": tx.nonce[:8],
-            "path": str(destination), "base_seq": tx.base_seq,
-        })
+        destination = _quarantine_one_tx(
+            Path(run_root),
+            tx.scope_root,
+            tx.tx_dir,
+            execution_id=tx.execution_id,
+            nonce=tx.nonce,
+            base_seq=tx.base_seq,
+            reasons=reasons,
+        )
+        _sweep_crashed_tx_dirs(
+            tx.scope_root,
+            Path(run_root),
+            exclude_tx_name=tx_name,
+            current_execution_id=tx.execution_id,
+        )
     return {"outcome": "quarantined", "base_seq": tx.base_seq, "reasons": reasons, "path": str(destination)}

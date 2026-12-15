@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, StringConstraints,
 
 from .atomic_resource import atomic_publish_file, hold_flock
 
-TOOL_NAME, PUBLIC_TOOL_NAME = "update_working_goal", "update_working_goal"
+TOOL_NAME, PUBLIC_TOOL_NAME = "goal", "goal"
 
 BoundedStep = Annotated[StrictStr, StringConstraints(min_length=1, max_length=2000)]
 

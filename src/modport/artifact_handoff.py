@@ -17,11 +17,13 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import queue
 import selectors
 import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Mapping
 
@@ -139,7 +141,7 @@ def _git(worktree: Path, *args: str, timeout: int = 120) -> str:
         check=False,
         env={
             **os.environ,
-            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
         },
@@ -359,9 +361,10 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
         except ValueError as exc:
             raise ValueError("recorded source commit is not an ancestor of target HEAD") from exc
 
-    normalized: list[Path] = []
+    normalized: list[tuple[Path, Path]] = []
     seen: set[str] = set()
     selected_total = 0
+    initial_refs = header.get("initial_refs") if isinstance(header.get("initial_refs"), Mapping) else {}
     for value in selected_paths:
         relative = _safe_relative(value, label="selected path")
         if committed_head_only and relative.parts[0] == "worktree":
@@ -372,6 +375,17 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
         if _forbidden(relative):
             raise ValueError(f"scheduler/database payload cannot be handed off: {value}")
         candidate = project_path(root, relative)
+        carried_ref = initial_refs.get(f"handoff:{relative.as_posix()}")
+        if (
+            not candidate.exists()
+            and not candidate.is_symlink()
+            and relative.parts[0] != "worktree"
+            and isinstance(carried_ref, Mapping)
+            and carried_ref.get("path") == f"artifacts/handoff/files/{relative.as_posix()}"
+        ):
+            carried_candidate = project_path(root, Path(str(carried_ref["path"])))
+            if carried_candidate.is_file() and not carried_candidate.is_symlink():
+                candidate = carried_candidate
         _regular_contained(worktree if (worktree is not None and relative.parts[0] == "worktree") else root, candidate)
         size = candidate.stat().st_size
         if size > MAX_FILE_BYTES:
@@ -379,16 +393,16 @@ def _prepare_handoff(source_run_dir, output_dir, selected_paths, *, committed_he
         selected_total += size
         if selected_total > MAX_HANDOFF_BYTES:
             raise ValueError("selected files exceed the 512 MiB handoff limit")
-        normalized.append(relative)
+        normalized.append((relative, candidate))
 
     _validate_environment_handoff_pair(seen)
 
     temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=parent))
     try:
         artifacts: list[dict[str, Any]] = []
-        for relative in sorted(normalized, key=lambda item: item.as_posix()):
+        for relative, candidate_path in sorted(normalized, key=lambda item: item[0].as_posix()):
             installed = Path("files") / relative
-            checksum, size = _copy_selected(project_path(root, relative), temporary / installed)
+            checksum, size = _copy_selected(candidate_path, temporary / installed)
             artifacts.append({
                 "source_path": relative.as_posix(),
                 "path": installed.as_posix(),
@@ -486,17 +500,39 @@ def _tree_checkout_totals(
     """Stream one Git tree and account for its materialized checkout size."""
 
     with tempfile.TemporaryFile() as error_output:
+        popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         process = subprocess.Popen(
             ["git", "--git-dir", str(bare), "ls-tree", "-r", "-l", "-z", commit],
             stdout=subprocess.PIPE,
             stderr=error_output,
-            env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+            **popen_extra,
         )
         assert process.stdout is not None
         descriptor = process.stdout.fileno()
-        os.set_blocking(descriptor, False)
-        selector = selectors.DefaultSelector()
-        selector.register(descriptor, selectors.EVENT_READ)
+        selector: selectors.BaseSelector | None = None
+        chunk_queue: queue.Queue[bytes | BaseException] | None = None
+        reader_thread: threading.Thread | None = None
+        if os.name == "nt":
+            chunk_queue = queue.Queue(maxsize=8)
+
+            def _drain_pipe() -> None:
+                assert chunk_queue is not None
+                try:
+                    while True:
+                        data = os.read(descriptor, 64 * 1024)
+                        chunk_queue.put(data)
+                        if not data:
+                            return
+                except BaseException as exc:  # pragma: no cover - defensive pipe teardown
+                    chunk_queue.put(exc)
+
+            reader_thread = threading.Thread(target=_drain_pipe, name="modport-git-lstree", daemon=True)
+            reader_thread.start()
+        else:
+            os.set_blocking(descriptor, False)
+            selector = selectors.DefaultSelector()
+            selector.register(descriptor, selectors.EVENT_READ)
         buffer = bytearray()
         deadline = time.monotonic() + 60
         try:
@@ -505,16 +541,31 @@ def _tree_checkout_totals(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("timed out while inspecting repository tree")
-                events = selector.select(min(1.0, remaining))
-                if not events:
-                    if process.poll() is None:
-                        continue
+                if chunk_queue is not None:
                     try:
-                        block = os.read(descriptor, 64 * 1024)
-                    except BlockingIOError:
-                        block = b""
+                        item = chunk_queue.get(timeout=min(1.0, remaining))
+                    except queue.Empty:
+                        if process.poll() is None:
+                            continue
+                        try:
+                            item = chunk_queue.get(timeout=0.2)
+                        except queue.Empty:
+                            item = b""
+                    if isinstance(item, BaseException):
+                        raise item
+                    block = item
                 else:
-                    block = os.read(descriptor, 64 * 1024)
+                    assert selector is not None
+                    events = selector.select(min(1.0, remaining))
+                    if not events:
+                        if process.poll() is None:
+                            continue
+                        try:
+                            block = os.read(descriptor, 64 * 1024)
+                        except BlockingIOError:
+                            block = b""
+                    else:
+                        block = os.read(descriptor, 64 * 1024)
                 if not block:
                     finished = True
                     continue
@@ -560,8 +611,8 @@ def _tree_checkout_totals(
                 raise ValueError(f"repository tree inspection failed: {detail}")
             return logical_bytes, entries
         finally:
-            selector.close()
-            process.stdout.close()
+            if selector is not None:
+                selector.close()
             if process.poll() is None:
                 process.terminate()
                 try:
@@ -569,9 +620,13 @@ def _tree_checkout_totals(
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+            if reader_thread is not None:
+                reader_thread.join(timeout=2)
+            process.stdout.close()
 
 
 def _verify_bundle(bundle: Path, source_commit: str, target_commit: str) -> None:
+    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     with tempfile.TemporaryDirectory(prefix="modport-handoff-git-") as directory:
         verification_repository = Path(directory) / "verification.git"
         initialized = git_probe(
@@ -581,7 +636,7 @@ def _verify_bundle(bundle: Path, source_commit: str, target_commit: str) -> None
             text=True,
             timeout=60,
             check=False,
-            env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+            env=git_env,
         )
         if initialized.returncode:
             raise ValueError(f"could not initialize bundle verifier: {initialized.stderr.strip()}")
@@ -592,7 +647,7 @@ def _verify_bundle(bundle: Path, source_commit: str, target_commit: str) -> None
             text=True,
             timeout=300,
             check=False,
-            env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+            env=git_env,
         )
         if result.returncode:
             raise ValueError(f"repository bundle verification failed: {result.stderr.strip()}")
@@ -604,7 +659,7 @@ def _verify_bundle(bundle: Path, source_commit: str, target_commit: str) -> None
             text=True,
             timeout=300,
             check=False,
-            env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+            env=git_env,
         )
         if clone.returncode:
             raise ValueError(f"repository bundle cannot be cloned: {clone.stderr.strip()}")

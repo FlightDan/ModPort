@@ -270,30 +270,36 @@ def index_publication(store, destination, manifest):
     lock_path = index.with_suffix('.lock')
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        data = {'schema_version': 1, 'kind': kind, **identity, 'revisions': []}
-        if index.exists():
-            indexed_paths(store, kind, identity)
-            data = read(index)
-        entry = {'revision': manifest.get('knowledge_revision') or manifest['bundle_sha256'],
-                 'path': destination.relative_to(store).as_posix()}
-        entries = [{key: item[key] for key in ('revision', 'path')}
-                   for item in data['revisions'] if item['revision'] != entry['revision']]
-        entries.append(entry)
-        # Reconstruct the whitelist instead of propagating unknown persisted state.
-        data = {'schema_version': 1, 'kind': kind, **identity, 'revisions': entries}
-        temporary = None
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.index-',
-                    dir=index.parent, delete=False) as output:
-                temporary = Path(output.name)
-                output.write(canonical(data) + '\n')
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, index)
+            data = {'schema_version': 1, 'kind': kind, **identity, 'revisions': []}
+            if index.exists():
+                indexed_paths(store, kind, identity)
+                data = read(index)
+            entry = {'revision': manifest.get('knowledge_revision') or manifest['bundle_sha256'],
+                     'path': destination.relative_to(store).as_posix()}
+            entries = [{key: item[key] for key in ('revision', 'path')}
+                       for item in data['revisions'] if item['revision'] != entry['revision']]
+            entries.append(entry)
+            # Reconstruct the whitelist instead of propagating unknown persisted state.
+            data = {'schema_version': 1, 'kind': kind, **identity, 'revisions': entries}
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.index-',
+                        dir=index.parent, delete=False) as output:
+                    temporary = Path(output.name)
+                    output.write(canonical(data) + '\n')
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, index)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def publish(root, store):

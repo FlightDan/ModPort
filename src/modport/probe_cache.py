@@ -98,10 +98,10 @@ def read_cached_probe(
             or str(meta.get("loader_version") or "") != str(loader_version)
         ):
             return None
-        if validate_probe_source_tree(probe_dir, target_loader=target_loader):
+        if validate_probe_source_tree(probe_dir, target_loader=target_loader, target_minecraft=minecraft_version):
             return None
         files: dict[str, str] = {}
-        for rel in expected_probe_files(target_loader):
+        for rel in expected_probe_files(target_loader, minecraft_version):
             fp = probe_dir / rel
             try:
                 files[rel] = fp.read_text(encoding="utf-8")
@@ -134,13 +134,13 @@ def publish_cached_probe(
         staging = Path(tempfile.mkdtemp(prefix=f".{cache_dir.name}.tmp-", dir=cache_dir.parent))
         try:
             probe_dir = staging / "probe"
-            for rel in expected_probe_files(target_loader):
+            for rel in expected_probe_files(target_loader, minecraft_version):
                 if rel not in files:
                     raise ValueError(f"cannot cache probe missing required file {rel}")
                 dest = probe_dir / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write(dest, str(files[rel]).encode("utf-8"))
-            errs = validate_probe_source_tree(probe_dir, target_loader=target_loader)
+            errs = validate_probe_source_tree(probe_dir, target_loader=target_loader, target_minecraft=minecraft_version)
             if errs:
                 raise ValueError(f"refusing to cache invalid probe: {'; '.join(errs)}")
             metadata = {

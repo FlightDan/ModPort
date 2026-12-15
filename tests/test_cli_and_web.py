@@ -455,7 +455,7 @@ class WebTests(unittest.TestCase):
         supplied.update(headers or {})
         connection.request(method, path, None if body is None else json.dumps(body), supplied)
         response = connection.getresponse()
-        result = response.status, dict(response.getheaders()), response.read()
+        result = response.status, response.headers, response.read()
         connection.close()
         return result
 
@@ -467,12 +467,22 @@ class WebTests(unittest.TestCase):
         self.assertIn("SameSite=Strict", headers["Set-Cookie"])
 
     def test_static_assets_work_without_login_but_all_data_require_session(self):
-        for path in ("/", "/app.js", "/graph.js", "/style.css"):
-            status, headers, data = self.request("GET", path)
-            self.assertEqual(status, 200)
-            self.assertTrue(data)
-            self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
-            self.assertEqual(headers["Cache-Control"], "no-store")
+        import re
+
+        status, headers, data = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertTrue(data)
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        html = data.decode("utf-8")
+        asset_paths = re.findall(r'(?:src|href)="\.?(/assets/[^"]+)"', html)
+        self.assertTrue(asset_paths, "index.html must reference built /assets/* JS/CSS bundles")
+        for asset in asset_paths:
+            asset_status, asset_headers, asset_bytes = self.request("GET", asset)
+            self.assertEqual(asset_status, 200, asset)
+            self.assertTrue(asset_bytes, asset)
+            self.assertIn("script-src 'self'", asset_headers["Content-Security-Policy"])
+            self.assertEqual(asset_headers["Cache-Control"], "no-store")
         for path in ("/api/session", "/api/runs", "/api/runs/one", "/api/runs/one/steps/step"):
             self.assertEqual(self.request("GET", path)[0], 401)
         self.store.list_runs.assert_not_called()

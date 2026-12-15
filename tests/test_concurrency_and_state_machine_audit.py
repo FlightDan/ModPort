@@ -475,9 +475,9 @@ class AgentRuntimeAndSandboxAuditTests(unittest.TestCase):
             ws_b.mkdir(parents=True)
             tools = build_custom_tools(AgentRuntimeContext(run_dir=root))
             with self.assertRaises(PermissionError):
-                tools["update_working_goal"]["handler"]({"goal": "orphan"}, {})
-            tools["update_working_goal"]["handler"]({"goal": "goal-A"}, {"workspace": str(ws_a)})
-            tools["update_working_goal"]["handler"]({"goal": "goal-B"}, {"workspace": str(ws_b)})
+                tools["goal"]["handler"]({"goal": "orphan"}, {})
+            tools["goal"]["handler"]({"goal": "goal-A"}, {"workspace": str(ws_a)})
+            tools["goal"]["handler"]({"goal": "goal-B"}, {"workspace": str(ws_b)})
             self.assertIn("goal-A", (ws_a / ".modport/working-goal.json").read_text(encoding="utf-8"))
             self.assertIn("goal-B", (ws_b / ".modport/working-goal.json").read_text(encoding="utf-8"))
 
@@ -628,11 +628,20 @@ class StorageRuntimeAndGraphWikiWebAuditTests(unittest.TestCase):
             self.assertIsNone(gh._login_process)
 
             order: list[str] = []
-            srv = DesktopServer.__new__(DesktopServer)
-            srv.application = SimpleNamespace(github=SimpleNamespace(close=lambda: order.append("github_close")))
-            with patch("modport.desktop_service.ThreadingHTTPServer.server_close", side_effect=lambda: order.append("super_close")):
-                srv.server_close()
-            self.assertEqual(["super_close", "github_close"], order)
+            app_stub = SimpleNamespace(
+                request=lambda *a, **kw: {},
+                github=SimpleNamespace(close=lambda: order.append("github_close")),
+            )
+            srv = DesktopServer(("127.0.0.1", 0), app_stub, "a" * 64)
+            orig_drain = srv._handle.app.state.drain_in_flight
+
+            def _tracked_drain() -> None:
+                order.append("drain_server")
+                orig_drain()
+
+            srv._handle.app.state.drain_in_flight = _tracked_drain
+            srv.server_close()
+            self.assertEqual(["drain_server", "github_close"], order)
 
     def test_finding15_process_cleanup_unknown_never_misclassified_as_confirmed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

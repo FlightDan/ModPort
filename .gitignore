@@ -62,7 +62,9 @@ pip-wheel-metadata/
 !.env.example
 *.pem
 *.key
-/desktop/node_modules/
+/frontend/node_modules/
+/src-tauri/target/
+/src-tauri/gen/
 
 # Codex local workspace artifacts
 /.agents/

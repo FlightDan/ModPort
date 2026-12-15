@@ -28,7 +28,13 @@ def cow_runtime_writable(operation):
 
 def clear_pending_runtime_tx():
     """Discard any unconsumed pending runtime transaction on the current thread."""
-    _PENDING.spec = None
+    spec, _PENDING.spec = getattr(_PENDING, 'spec', None), None
+    if isinstance(spec, dict):
+        from .runtime_cow import discard_unlaunched_tx, release_readonly_pin
+        if spec.get('readonly') is True:
+            release_readonly_pin(spec['scope_root'], spec.get('nonce'))
+        elif spec.get('tx_dir'):
+            discard_unlaunched_tx(spec)
 
 
 def consume_pending_runtime_tx(*, expected_execution_id=None):
@@ -90,10 +96,24 @@ def prepare_target_runtime(root, operation, *, environment=None, native=False):
                     deadline_epoch=lease_dl,
                     shared_paths=(layout.environment_root,),
                 ):
-                    tx = begin_runtime_tx(directory, scope, execution_id=command_id or 'step',
-                                          nonce=secrets.token_hex(8), readonly=not writable,
-                                          reset_world=layout.reset_world)
-                _PENDING.spec = tx_to_spec(tx, root)
+                    tx = begin_runtime_tx(
+                        directory,
+                        scope,
+                        execution_id=command_id or 'step',
+                        nonce=secrets.token_hex(8),
+                        readonly=not writable,
+                        reset_world=layout.reset_world,
+                        pin_reader=not writable,
+                        deadline_epoch=lease_dl,
+                        run_root=root,
+                    )
+                spec_doc = tx_to_spec(tx, root)
+                if options.get('discard_runtime_tx'):
+                    spec_doc['discard_tx'] = True
+                probe_ver = options.get('probe_verification')
+                if isinstance(probe_ver, dict):
+                    spec_doc['probe_verification'] = dict(probe_ver)
+                _PENDING.spec = spec_doc
                 effective[TARGET_RUNTIME_ENV] = TARGET_RUNTIME_MOUNT
                 return tx.mount_source, effective
             effective[TARGET_RUNTIME_ENV] = str(directory) if native else TARGET_RUNTIME_MOUNT

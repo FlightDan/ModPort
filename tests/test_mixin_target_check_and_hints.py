@@ -146,6 +146,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 
 @Mixin(LivingEntity.class)
 public abstract class LivingEntityMixin {
+    @Shadow protected int shadow$lastHurtByPlayerTime;
     @Shadow protected int shadow$tickCount;
     @Shadow protected int missingShadowField;
     @Shadow public abstract void heal(float amount, int extra);
@@ -154,6 +155,7 @@ public abstract class LivingEntityMixin {
     @Accessor public abstract boolean isSwinging();
     @Invoker("missingInvoke") public abstract void callMissingInvoke();
     @Inject(method = {"baseTick", "onAddedToLevel", "tick(I)V", "hurt"}, at = {
+        @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;baseTick()V"),
         @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;move(I)V"),
         @At(value = "FIELD", target = "Lnet/minecraft/world/entity/Entity;level:Ljava/lang/Object;"),
         @At(value = "NEW", target = "(Ljava/lang/String;)Lnet/minecraft/world/entity/Entity;")
@@ -229,13 +231,16 @@ class KtEntityMixin {
             ):
                 self.assertIn(expected_kind, kinds, f"missing expected mismatch kind {expected_kind!r}; got {report['mismatches']}")
 
-            # Valid inherited members and valid @Shadow(prefix="shadow$") and @Accessor("isSwinging") must NOT trigger errors.
+            # Declared @Shadow(prefix="shadow$"), @Accessor("isSwinging"), @Pseudo, and @At(INVOKE) on inherited receiver must NOT trigger errors,
+            # while @Shadow / @Inject on members declared only on superclass/interface MUST be flagged (SpongePowered Mixin declared-only rule).
             summaries = " | ".join(row["summary"] for row in report["mismatches"])
-            self.assertNotIn("shadow$tickCount", summaries)
-            self.assertNotIn("'baseTick'", summaries)
-            self.assertNotIn("onAddedToLevel", summaries)
+            self.assertNotIn("lastHurtByPlayerTime", summaries)
+            self.assertNotIn("LivingEntity;baseTick()V", summaries)
             self.assertNotIn("isSwinging", summaries)
             self.assertNotIn("registerScreens", summaries)
+            self.assertIn("tickCount", summaries)
+            self.assertIn("'baseTick'", summaries)
+            self.assertIn("'onAddedToLevel'", summaries)
 
             # Verify moved-class candidate recommendation and close-match hurt -> hurtServer recommendation.
             moved = next(row for row in report["mismatches"] if row["mismatch_kind"] == "missing_target_class")

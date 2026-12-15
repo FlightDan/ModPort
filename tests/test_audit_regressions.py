@@ -169,7 +169,22 @@ class PackageEvidenceTests(unittest.TestCase):
             self.root, ticket_id="verify", role="target_verify", base_sha=self.base_sha,
             input_artifacts={"handoff_jar": ((outputs / "primary-mod.jar").read_bytes(), ".modport/in/handoff.jar")},
         )
-        probe = {"status": "passed", "process_executed": True, "reached_title": True}
+        probe = {
+            "status": "passed",
+            "process_executed": True,
+            "reached_title": True,
+            "loaded_mods": ["examplemod"],
+            "runtime_registries": {
+                k: []
+                for k in (
+                    "block", "item", "block_entity_type", "entity_type", "menu",
+                    "creative_mode_tab", "recipe_type", "recipe_serializer", "sound_event", "fluid",
+                )
+            },
+            "exercised_counts": {"blocks": 0, "items": 0, "creative_tabs": 0},
+            "client_diagnostics": {"status": "finished", "error_count": 0},
+            "client_stages_seen": ["title", "finished"],
+        }
         with patch("modport.neoforge_probe.run_server_probe", return_value=probe):
             with self.assertRaisesRegex(RuntimeError, "malformed_mods_toml"):
                 execute_server_probe(acceptance, source=source, env=env)
@@ -202,7 +217,22 @@ class PackageEvidenceTests(unittest.TestCase):
 
         def observe(*_args, binary_classes_dir, **_kwargs):
             self.assertEqual("{}", (binary_classes_dir / "mixins.example.json").read_text(encoding="utf-8"))
-            return {"status": "passed", "process_executed": True, "reached_title": True, "runtime_registries": {}}
+            return {
+                "status": "passed",
+                "process_executed": True,
+                "reached_title": True,
+                "loaded_mods": ["examplemod"],
+                "runtime_registries": {
+                    k: []
+                    for k in (
+                        "block", "item", "block_entity_type", "entity_type", "menu",
+                        "creative_mode_tab", "recipe_type", "recipe_serializer", "sound_event", "fluid",
+                    )
+                },
+                "exercised_counts": {"blocks": 0, "items": 0, "creative_tabs": 0},
+                "client_diagnostics": {"status": "finished", "error_count": 0},
+                "client_stages_seen": ["title", "finished"],
+            }
 
         srv_ctx = make_step_context(
             self.root,
@@ -331,13 +361,40 @@ class PackageEvidenceTests(unittest.TestCase):
         srv_calls: list[dict] = []
         cli_calls: list[dict] = []
 
+        modern_regs = {
+            k: []
+            for k in (
+                "block", "item", "block_entity_type", "entity_type", "menu",
+                "creative_mode_tab", "recipe_type", "recipe_serializer", "sound_event", "fluid",
+                "data_component_type",
+            )
+        }
+
         def srv_probe(*_args, mod_ids, binary_classes_dir, **_kwargs):
             srv_calls.append({"mod_ids": list(mod_ids), "has_primary": (binary_classes_dir / "Example.class").is_file()})
-            return {"status": "passed", "process_executed": True, "loaded_mods": list(mod_ids), "runtime_registries": {}}
+            return {
+                "status": "passed",
+                "process_executed": True,
+                "loaded_mods": list(mod_ids),
+                "runtime_registries": modern_regs,
+                "exercised_counts": {
+                    "blocks": 0, "block_entities": 0, "block_entity_roundtrips": 0,
+                    "items": 0, "creative_tabs": 0, "network_payloads": 0, "network_codec_roundtrips": 0,
+                },
+            }
 
         def cli_probe(*_args, mod_ids, binary_classes_dir, **_kwargs):
             cli_calls.append({"mod_ids": list(mod_ids), "has_primary": (binary_classes_dir / "Example.class").is_file()})
-            return {"status": "passed", "process_executed": True, "reached_title": True, "loaded_mods": list(mod_ids)}
+            return {
+                "status": "passed",
+                "process_executed": True,
+                "reached_title": True,
+                "loaded_mods": list(mod_ids),
+                "runtime_registries": modern_regs,
+                "exercised_counts": {"items": 0, "creative_tabs": 0, "menus": 0, "screens_laid_out": 0},
+                "client_diagnostics": {"status": "finished", "error_count": 0},
+                "client_stages_seen": ["title", "finished"],
+            }
 
         srv_ctx = make_step_context(
             self.root, ticket_id="multi-srv", role="target_verify", workspace=self.ws, base_sha=self.base_sha,
@@ -693,7 +750,23 @@ class WorkflowControlTests(unittest.TestCase):
             run_id="handoff-av",
             artifact_handoff=handoff_dir,
         )
-        ok_p = {"status": "passed", "process_executed": True, "reached_title": True, "errors": [], "runtime_registries": {}}
+        ok_p = {
+            "status": "passed",
+            "process_executed": True,
+            "reached_title": True,
+            "loaded_mods": ["demo"],
+            "errors": [],
+            "runtime_registries": {
+                k: []
+                for k in (
+                    "block", "item", "block_entity_type", "entity_type", "menu",
+                    "creative_mode_tab", "recipe_type", "recipe_serializer", "sound_event", "fluid",
+                )
+            },
+            "exercised_counts": {"blocks": 0, "items": 0, "creative_tabs": 0},
+            "client_diagnostics": {"status": "finished", "error_count": 0},
+            "client_stages_seen": ["title", "finished"],
+        }
         with patch("modport.neoforge_probe.run_server_probe", return_value=ok_p), patch("modport.neoforge_probe.run_client_probe", return_value=ok_p):
             self.assertEqual("succeeded", av_ops.execute(av_sub).status)
 
@@ -749,15 +822,15 @@ class DesktopInstallationTests(unittest.TestCase):
 
     def test_install_guides_build_matching_sdk_wheel_before_install(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        for name, count in [("README.md", 2), ("README.en.md", 2), ("docs/BUILDING.md", 1)]:
+        for name, count in [("README.md", 0), ("README.en.md", 0), ("docs/BUILDING.md", 1)]:
             content = (root / name).read_text(encoding="utf-8")
             sections = re.findall(r"```[^\n]*\n(.*?)\n```", content, re.S)
             installs = [s for s in sections if "pip install ./dispatcher_sdk-" in s]
             self.assertEqual(count, len(installs), name)
             for section in installs:
-                clone = section.index("--branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk")
+                clone = section.index("--branch v0.9.0.dev2 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk")
                 build = section.index("pip wheel --no-deps ./dispatcher-sdk -w .")
-                install = section.index("pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl")
+                install = section.index("pip install ./dispatcher_sdk-0.9.0.dev2-py3-none-any.whl")
                 self.assertLess(clone, build)
                 self.assertLess(build, install)
 

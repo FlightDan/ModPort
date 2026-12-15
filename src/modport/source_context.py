@@ -107,6 +107,26 @@ def _tools(java_version, *, source_storage_root=None):
                     continue
                 if major >= required_major:
                     java_homes.append((major, home))
+    if not java_homes:
+        managed_candidates = [storage / 'toolchains/jdks']
+        data_root_env = os.environ.get('MODPORT_DATA_ROOT')
+        if data_root_env and source_storage_root is None:
+            managed_candidates.append(Path(data_root_env) / 'toolchains/jdks')
+        for raw_managed in managed_candidates:
+            try:
+                managed_jdks = _safe_path(raw_managed)
+            except (OSError, ValueError):
+                continue
+            if not managed_jdks.is_dir():
+                continue
+            for home in sorted(managed_jdks.glob('*')):
+                try:
+                    launcher = _safe_path(home / 'bin' / executable)
+                    major = _jdk_major(home) if launcher.is_file() else 0
+                except (OSError, ValueError):
+                    continue
+                if major >= required_major:
+                    java_homes.append((major, home))
     runtimes = [p for p in runtimes if p.is_file() and _safe_path(p) == p]
     if not runtimes or not java_homes:
         raise RuntimeError('original source preparation requires installed official '

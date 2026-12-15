@@ -24,6 +24,7 @@ MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_JAR_CLASS_BYTES = 4 * 1024 * 1024
 MAX_MIXIN_MISMATCHES = 300
 
+_ALWAYS_EXCLUDED_DIRS = frozenset({".git", ".gradle", ".modport"})
 _EXCLUDED_DIRS = frozenset({
     ".git", ".gradle", ".modport", "build", "run", "runs",
     "out", "target", "logs", "toolchains", "node_modules",
@@ -359,6 +360,71 @@ class LazyJarClassIndex:
         parsed = _decode_class_entry(raw)
         self._class_cache[internal_name] = parsed
         return parsed
+
+    def collect_declared_members(
+        self,
+        internal_name: str,
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]], bool]:
+        methods_by_name: dict[str, set[str]] = {}
+        fields_by_name: dict[str, set[str]] = {}
+        if internal_name in _JDK_BUILTIN_METHODS:
+            for mname, descs in _JDK_BUILTIN_METHODS[internal_name].items():
+                methods_by_name.setdefault(mname, set()).update(descs)
+            return methods_by_name, fields_by_name, True
+        cls = self.get_class(internal_name)
+        if cls is None:
+            return methods_by_name, fields_by_name, False
+        for fld in cls.get("fields") or ():
+            fields_by_name.setdefault(str(fld["name"]), set()).add(str(fld["descriptor"]))
+        for mth in cls.get("methods") or ():
+            methods_by_name.setdefault(str(mth["name"]), set()).add(str(mth["descriptor"]))
+        return methods_by_name, fields_by_name, True
+
+    def find_inherited_declaring_owners(
+        self,
+        internal_name: str,
+        member_name: str,
+        *,
+        is_field: bool,
+        max_depth: int = 24,
+    ) -> list[str]:
+        owners: list[str] = []
+        visited: set[str] = {internal_name}
+        root_cls = self.get_class(internal_name)
+        if root_cls is None:
+            return owners
+        queue: list[tuple[str, int]] = []
+        sup0 = root_cls.get("superclass")
+        if isinstance(sup0, str) and sup0:
+            queue.append((sup0, 1))
+        for iface0 in root_cls.get("interfaces") or ():
+            if isinstance(iface0, str) and iface0:
+                queue.append((iface0, 1))
+        while queue:
+            cur, depth = queue.pop(0)
+            if cur in visited or depth > max_depth:
+                continue
+            visited.add(cur)
+            if cur in _JDK_BUILTIN_METHODS:
+                if not is_field and member_name not in {"<init>", "<clinit>"} and member_name in _JDK_BUILTIN_METHODS[cur]:
+                    owners.append(cur)
+                continue
+            cls = self.get_class(cur)
+            if cls is None:
+                continue
+            if is_field:
+                if any(str(f["name"]) == member_name for f in cls.get("fields") or ()):
+                    owners.append(cur)
+            else:
+                if member_name not in {"<init>", "<clinit>"} and any(str(m["name"]) == member_name for m in cls.get("methods") or ()):
+                    owners.append(cur)
+            sup = cls.get("superclass")
+            if isinstance(sup, str) and sup and sup not in visited:
+                queue.append((sup, depth + 1))
+            for iface in cls.get("interfaces") or ():
+                if isinstance(iface, str) and iface and iface not in visited:
+                    queue.append((iface, depth + 1))
+        return owners
 
     def collect_hierarchy_members(
         self,
@@ -807,14 +873,28 @@ def _parse_mixin_source_file(rel_path: str, source_text: str, *, is_kotlin: bool
     return decls
 
 
+def _is_inside_src_content_root(rel_parts: tuple[str, ...]) -> bool:
+    for idx, part in enumerate(rel_parts):
+        if part == "src" and idx + 2 < len(rel_parts) and rel_parts[idx + 2] in {
+            "java", "kotlin", "scala", "groovy", "resources", "templates",
+        }:
+            return True
+    return False
+
+
 def _discover_source_roots(workspace: Path) -> list[Path]:
-    if not _is_regular_dir(workspace):
+    try:
+        ws_res = workspace.resolve()
+    except OSError:
         return []
-    ws_res = workspace.resolve()
+    if not ws_res.is_dir():
+        return []
     roots: list[Path] = []
     for cur, dirs, _files in os.walk(ws_res, followlinks=False):
         cur_p = Path(cur)
-        dirs[:] = sorted(d for d in dirs if d not in _EXCLUDED_DIRS and not (cur_p / d).is_symlink())
+        rel_parts = cur_p.relative_to(ws_res).parts
+        excl = _ALWAYS_EXCLUDED_DIRS if _is_inside_src_content_root(rel_parts) else _EXCLUDED_DIRS
+        dirs[:] = sorted(d for d in dirs if d not in excl and not (cur_p / d).is_symlink())
         if cur_p.name in {"java", "kotlin"} and cur_p.parent.parent.name == "src" and _is_regular_dir(cur_p):
             roots.append(cur_p)
     return sorted(set(roots))
@@ -826,14 +906,20 @@ def extract_workspace_mixins(workspace: Path | str) -> dict[str, Any]:
     configs: list[dict[str, Any]] = []
     missing_sources: list[dict[str, Any]] = []
     mixin_classes: list[MixinClassDecl] = []
-    if not _is_regular_dir(ws_raw):
-        return {"configs": configs, "missing_sources": missing_sources, "mixin_classes": mixin_classes}
-    ws = ws_raw.resolve()
+    try:
+        is_sym = ws_raw.is_symlink()
+        ws = ws_raw.resolve()
+    except OSError:
+        return {"workspace_available": False, "configs": configs, "missing_sources": missing_sources, "mixin_classes": mixin_classes}
+    if not ws.is_dir():
+        return {"workspace_available": not is_sym and not ws_raw.exists(), "configs": configs, "missing_sources": missing_sources, "mixin_classes": mixin_classes}
     source_roots = _discover_source_roots(ws)
 
     for cur, dirs, files in os.walk(ws, followlinks=False):
         cur_p = Path(cur)
-        dirs[:] = sorted(d for d in dirs if d not in _EXCLUDED_DIRS and not (cur_p / d).is_symlink())
+        rel_parts = cur_p.relative_to(ws).parts
+        excl = _ALWAYS_EXCLUDED_DIRS if _is_inside_src_content_root(rel_parts) else _EXCLUDED_DIRS
+        dirs[:] = sorted(d for d in dirs if d not in excl and not (cur_p / d).is_symlink())
         for fname in sorted(files):
             fpath = cur_p / fname
             if not _is_regular_file(fpath):
@@ -888,6 +974,7 @@ def extract_workspace_mixins(workspace: Path | str) -> dict[str, Any]:
                 mixin_classes.extend(_parse_mixin_source_file(rel, text, is_kotlin=fname.endswith(".kt")))
 
     return {
+        "workspace_available": True,
         "configs": configs,
         "missing_sources": missing_sources,
         "mixin_classes": mixin_classes,
@@ -1181,6 +1268,8 @@ def _check_mixin_member(
             return
         if hier_ok:
             rep_name = member.explicit_targets[0] if member.explicit_targets else cands[0]
+            inh = [o for c in cands for o in index.find_inherited_declaring_owners(target_cls, c, is_field=True)]
+            inh_hint = f" Declared on ancestor '{inh[0]}'; target '{inh[0]}' in @Mixin instead." if inh else ""
             close = _similar_names(own_name, sorted(fields)) or _similar_names(rep_name, sorted(fields))
             hint = f" Similar fields on '{target_cls}': {', '.join(close)}." if close else ""
             mismatches.append({
@@ -1189,7 +1278,7 @@ def _check_mixin_member(
                 "line": member.line,
                 "target_class": target_cls,
                 "summary": f"@Shadow field '{own_name}' not found on '{target_cls}'.",
-                "recommendation": f"Verify field rename or removal in '{target_cls}'.{hint}",
+                "recommendation": f"Verify field rename or removal in '{target_cls}'.{inh_hint}{hint}",
             })
         return
 
@@ -1214,6 +1303,8 @@ def _check_mixin_member(
         present_cands = [c for c in cands if c in methods]
         if not present_cands:
             if hier_ok:
+                inh = [o for c in cands for o in index.find_inherited_declaring_owners(target_cls, c, is_field=False)]
+                inh_hint = f" Declared on ancestor '{inh[0]}'; target '{inh[0]}' in @Mixin instead." if inh else ""
                 close = _similar_names(cands[0], sorted(methods))
                 hint = f" Similar methods on '{target_cls}': {', '.join(close)}." if close else ""
                 mismatches.append({
@@ -1222,7 +1313,7 @@ def _check_mixin_member(
                     "line": member.line,
                     "target_class": target_cls,
                     "summary": f"{label} '{cands[0]}' not found on '{target_cls}'.",
-                    "recommendation": f"Verify method rename or removal in '{target_cls}'.{hint}",
+                    "recommendation": f"Verify method rename or removal in '{target_cls}'.{inh_hint}{hint}",
                 })
             return
         if member.param_count is not None:
@@ -1250,6 +1341,8 @@ def _check_mixin_member(
         if any(c in fields for c in cands):
             return
         if hier_ok:
+            inh = [o for c in cands for o in index.find_inherited_declaring_owners(target_cls, c, is_field=True)]
+            inh_hint = f" Declared on ancestor '{inh[0]}'; target '{inh[0]}' in @Mixin instead." if inh else ""
             close = _similar_names(cands[0], sorted(fields))
             hint = f" Similar fields on '{target_cls}': {', '.join(close)}." if close else ""
             mismatches.append({
@@ -1258,7 +1351,7 @@ def _check_mixin_member(
                 "line": member.line,
                 "target_class": target_cls,
                 "summary": f"@Accessor '{member.name}' targets field '{cands[0]}', which is missing on '{target_cls}'.",
-                "recommendation": f"Check renamed field or specify @Accessor(\"newName\").{hint}",
+                "recommendation": f"Check renamed field or specify @Accessor(\"newName\").{inh_hint}{hint}",
             })
         return
 
@@ -1269,7 +1362,7 @@ def _check_mixin_member(
             if owner == target_cls:
                 o_methods, o_hier = methods, hier_ok
             elif index.has_class(owner):
-                o_methods, _of, o_hier = index.collect_hierarchy_members(owner)
+                o_methods, _of, o_hier = index.collect_declared_members(owner)
             elif index.covers_platform_class(owner, target_loader=target_loader):
                 mismatches.append({
                     "mismatch_kind": "missing_target_class",
@@ -1309,6 +1402,8 @@ def _check_mixin_member(
                         "recommendation": f"Update injector selector descriptor to match target: {_format_overloads(m_name, o_methods[m_name])}.",
                     })
             elif o_hier:
+                inh = index.find_inherited_declaring_owners(owner, m_name, is_field=False)
+                inh_hint = f" Declared on ancestor '{inh[0]}'; target '{inh[0]}' in @Mixin instead." if inh else ""
                 close = _similar_names(m_name, sorted(o_methods))
                 hint = f" Similar methods on '{owner}': {', '.join(close)}." if close else ""
                 mismatches.append({
@@ -1317,7 +1412,7 @@ def _check_mixin_member(
                     "line": member.line,
                     "target_class": owner,
                     "summary": f"Injector target method '{raw_sel}' not found on '{owner}'.",
-                    "recommendation": f"Check renamed or removed target method in '{owner}'.{hint}",
+                    "recommendation": f"Check renamed or removed target method in '{owner}'.{inh_hint}{hint}",
                 })
 
         for at_ref in member.at_refs:
@@ -1342,6 +1437,20 @@ def verify_mixin_targets(
     """Verify @Mixin target classes, @Shadow/@Accessor/@Invoker, injectors, and @At descriptors against target JARs."""
     ws = Path(workspace)
     extracted = extract_workspace_mixins(ws)
+    if not extracted.get("workspace_available", True):
+        return {
+            "schema_version": 1,
+            "mixin_check_complete": False,
+            "reason": "workspace_unavailable",
+            "checked_mixins": 0,
+            "config_count": 0,
+            "mismatch_count": 0,
+            "mismatches": [],
+            "mismatches_truncated": False,
+            "unindexed_external_targets": [],
+            "indexed_jars": [],
+            "acceptance_evidence": False,
+        }
     configs = extracted["configs"]
     mixin_classes: list[MixinClassDecl] = extracted["mixin_classes"]
     mismatches: list[dict[str, Any]] = list(extracted["missing_sources"])
@@ -1442,7 +1551,7 @@ def verify_mixin_targets(
                     unindexed_external.append(internal)
 
             for target_cls in resolved_targets:
-                methods, fields, hier_ok = index.collect_hierarchy_members(target_cls)
+                methods, fields, hier_ok = index.collect_declared_members(target_cls)
                 for member in decl.members:
                     _check_mixin_member(
                         member,

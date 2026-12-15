@@ -16,7 +16,12 @@ from typing import Any
 import uuid
 
 from .evidence import atomic_json
-from .lifecycle import inspect_rework_recommendation_readonly, read_driver_observation_readonly
+from .lifecycle import (
+    inspect_rework_recommendation_readonly,
+    is_budget_exhausted_error,
+    is_hard_stop_error,
+    read_driver_observation_readonly,
+)
 from .platform_files import FileLock
 from .runner import is_driver_lease_held
 from .sdk_compat import open_sdk_state_readonly, sdk_state_db_path
@@ -25,6 +30,14 @@ TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 IRREVERSIBLE_TERMINAL = frozenset({"succeeded", "cancelled"})
 INSTANCE_ID = re.compile(r"desktop-[a-f0-9]{32}\Z")
 MAX_JSON_BYTES = 4 * 1024 * 1024
+ALLOWED_RUN_ARTIFACTS = frozenset({
+    "manifest-alignment-report.json",
+    "neoforge-server-probe-report.json",
+    "neoforge-client-probe-report.json",
+    "mixin-target-check.json",
+    "delivery-report.json",
+    "locked-manifest.json",
+})
 _published: dict[str, Any] = {}
 _publish_lock = threading.Lock()
 _managed_stores: dict[str, Any] = {}
@@ -65,6 +78,7 @@ def _build_token_breakdown(
         "reasoning_tokens": None,
         "visible_output_tokens": None,
         "total_tokens": used_tokens,
+        "model_turns": None,
         "cache_hit_ratio": None,
         "reasoning_ratio": None,
         "breakdown_complete": False,
@@ -87,6 +101,7 @@ def _build_token_breakdown(
                 "reasoning_tokens": 0,
                 "visible_output_tokens": 0,
                 "total_tokens": 0,
+                "model_turns": 0,
                 "cache_hit_ratio": None,
                 "reasoning_ratio": None,
                 "breakdown_complete": True,
@@ -117,6 +132,7 @@ def _build_token_breakdown(
         "reasoning_tokens": reas_tok,
         "visible_output_tokens": visible_out,
         "total_tokens": eff_total,
+        "model_turns": total_turns,
         "cache_hit_ratio": round(sums["cache_read_input_tokens"] / total_in, 6) if total_in > 0 else None,
         "reasoning_ratio": round(reas_tok / out_tok, 6) if out_tok > 0 else None,
         "breakdown_complete": bool(complete),
@@ -185,6 +201,15 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
                 result["used_tokens"] = extra_tok
                 result["usage_complete"] = True
                 result["token_breakdown"] = _build_token_breakdown(extra_docs, used_tokens=result["used_tokens"])
+            if not result["exhausted"]:
+                rrow = conn.execute(
+                    "SELECT status, error_json FROM wf_runs WHERE run_id = ?",
+                    (eff_id,),
+                ).fetchone()
+                if rrow is not None and str(rrow["status"] or "") == "failed" and rrow["error_json"]:
+                    run_err = json.loads(rrow["error_json"])
+                    if is_budget_exhausted_error(run_err):
+                        result["exhausted"] = True
         finally:
             conn.close()
     except (OSError, ValueError, TypeError, sqlite3.Error):
@@ -248,10 +273,10 @@ def read_sdk_token_breakdown_by_role_readonly(
         meta = grouped_meta[role_label]
         bd = _build_token_breakdown(docs, used_tokens=meta["tokens"])
         entries.append({
+            **bd,
             "role": role_label,
             "calls": meta["calls"],
             "model_turns": meta["model_turns"],
-            **bd,
         })
     entries.sort(key=lambda item: (int(item.get("total_tokens") or 0), item["calls"]), reverse=True)
     return entries[: max(1, int(limit))]
@@ -291,10 +316,7 @@ def _watchdog_terminal_or_suppressed(run_root: Path, instance_id: str, header: d
 
 
 def _is_unrecoverable_failure(obs: Mapping[str, Any]) -> bool:
-    err = obs.get("error") if isinstance(obs.get("error"), Mapping) else {}
-    rep = err.get("report") if isinstance(err.get("report"), Mapping) else {}
-    msg = str(err.get("message") or err.get("type") or "")
-    return bool(err.get("type") == "BudgetError" or rep.get("hard_stop") is True or "quota" in msg)
+    return is_hard_stop_error(obs.get("error"))
 
 
 def _predecessor_exit_unverified(obs: Mapping[str, Any]) -> bool:
@@ -303,6 +325,12 @@ def _predecessor_exit_unverified(obs: Mapping[str, Any]) -> bool:
     hist = obs.get("driver_history")
     if not isinstance(hist, Mapping):
         return bool(obs.get("driver_epoch"))
+    if (
+        obs.get("driver_owner") is None
+        and isinstance(hist.get("released_at"), (int, float))
+        and not isinstance(hist.get("released_at"), bool)
+    ):
+        return False
     if driver_namespace_match(hist) is False:
         return True
     pid = hist.get("pid")
@@ -351,6 +379,258 @@ def publish_observation_binding(header: Mapping[str, Any], runtime: Any = None) 
         atomic_json(path, {"run_id": header["run_id"], "storage": storage})
     except (OSError, ValueError) as error:
         note_desktop_error(header, "observation_binding", error)
+
+
+def _read_optional_artifact_json(root: Path, filename: str, *, limit: int = 512 * 1024) -> dict[str, Any] | None:
+    path = root / "artifacts" / filename
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root.resolve()):
+            return None
+        doc = read_json(path, limit=limit)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _read_delivery_summary(root: Path, header: Mapping[str, Any]) -> dict[str, Any]:
+    """Read-only hard-gate proof, packaged JAR, and honest pending-verification summary."""
+    req = header.get("request") if isinstance(header.get("request"), Mapping) else {}
+    scope = str(req.get("validation_scope") or "full")
+    delivery_doc = _read_optional_artifact_json(root, "delivery-report.json")
+    align_doc = _read_optional_artifact_json(root, "manifest-alignment-report.json")
+    server_doc = _read_optional_artifact_json(root, "neoforge-server-probe-report.json")
+    client_doc = _read_optional_artifact_json(root, "neoforge-client-probe-report.json")
+    mixin_doc = _read_optional_artifact_json(root, "mixin-target-check.json")
+
+    def _gate_state(doc: dict[str, Any] | None, *, deferred: bool = False) -> str:
+        if doc is None:
+            return "deferred" if deferred else "pending"
+        st = str(doc.get("status") or "").lower()
+        if st == "passed":
+            probe = doc.get("probe")
+            if isinstance(probe, Mapping) and probe.get("process_executed") is False:
+                return "failed"
+            return "passed"
+        if st in {"failed", "error", "blocked"}:
+            return "failed"
+        return "pending"
+
+    align_state = _gate_state(align_doc)
+    server_state = _gate_state(server_doc, deferred=(scope == "compile_package"))
+    client_state = _gate_state(client_doc, deferred=(scope == "compile_package"))
+
+    gates: list[dict[str, Any]] = [
+        {
+            "id": "manifest_alignment",
+            "index": 1,
+            "artifact": "manifest-alignment-report.json",
+            "available": align_doc is not None,
+            "status": align_state,
+            "summary": align_doc.get("summary") if isinstance(align_doc, dict) else None,
+            "errors": list(align_doc.get("errors") or ())[:6] if isinstance(align_doc, dict) else [],
+            "metrics": {
+                k: align_doc.get(k)
+                for k in ("block_count", "item_count", "source_block_count", "source_item_count", "forge_import_count", "missing_entries")
+                if isinstance(align_doc, dict) and k in align_doc
+            },
+        },
+        {
+            "id": "neoforge_server_probe",
+            "index": 2,
+            "artifact": "neoforge-server-probe-report.json",
+            "available": server_doc is not None,
+            "status": server_state,
+            "summary": server_doc.get("summary") if isinstance(server_doc, dict) else None,
+            "errors": list(server_doc.get("errors") or ())[:6] if isinstance(server_doc, dict) else [],
+            "metrics": {
+                k: server_doc.get(k)
+                for k in ("loaded_mods", "registered_blocks", "registered_items")
+                if isinstance(server_doc, dict) and k in server_doc
+            },
+        },
+        {
+            "id": "neoforge_client_probe",
+            "index": 3,
+            "artifact": "neoforge-client-probe-report.json",
+            "available": client_doc is not None,
+            "status": client_state,
+            "summary": client_doc.get("summary") if isinstance(client_doc, dict) else None,
+            "errors": list(client_doc.get("errors") or ())[:6] if isinstance(client_doc, dict) else [],
+            "metrics": {
+                k: client_doc.get(k)
+                for k in ("reached_title", "item_models_checked", "creative_tabs_checked")
+                if isinstance(client_doc, dict) and k in client_doc
+            },
+        },
+    ]
+
+    jars: list[dict[str, Any]] = []
+    if isinstance(delivery_doc, dict) and isinstance(delivery_doc.get("exported_jars"), list):
+        for item in delivery_doc["exported_jars"][:8]:
+            if isinstance(item, Mapping) and item.get("name"):
+                jars.append({
+                    "name": str(item["name"]),
+                    "relative_path": str(item.get("relative_path") or ""),
+                    "size_bytes": item.get("size_bytes") if isinstance(item.get("size_bytes"), int) else None,
+                })
+    else:
+        pkg_dir = root / "artifacts" / "packages"
+        if pkg_dir.is_dir() and not pkg_dir.is_symlink():
+            for cand in sorted(pkg_dir.rglob("*.jar"))[:8]:
+                if cand.is_file() and not cand.is_symlink():
+                    try:
+                        jars.append({
+                            "name": cand.name,
+                            "relative_path": cand.relative_to(root).as_posix(),
+                            "size_bytes": cand.stat().st_size,
+                        })
+                    except OSError:
+                        pass
+
+    pending_verification = (
+        list(delivery_doc.get("pending_verification") or ())
+        if isinstance(delivery_doc, dict) and isinstance(delivery_doc.get("pending_verification"), list)
+        else ["custom_gameplay_semantics", "gui_visual_layout_and_interaction", "multiplayer_and_edge_case_interactions"]
+    )
+    diff_files: list[dict[str, Any]] = []
+    if isinstance(delivery_doc, dict) and isinstance(delivery_doc.get("changed_files"), list):
+        for entry in delivery_doc["changed_files"][:20]:
+            if isinstance(entry, Mapping) and entry.get("path"):
+                diff_files.append({
+                    "path": str(entry["path"]),
+                    "added": entry.get("added") if isinstance(entry.get("added"), int) else None,
+                    "removed": entry.get("removed") if isinstance(entry.get("removed"), int) else None,
+                    "note": str(entry.get("note") or ""),
+                })
+
+    passed_count = sum(1 for g in gates if g["status"] == "passed")
+    return {
+        "validation_scope": scope,
+        "gates": gates,
+        "passed_gates": passed_count,
+        "total_gates": len(gates),
+        "all_hard_gates_passed": passed_count == len(gates) if scope != "compile_package" else align_state == "passed",
+        "jars": jars,
+        "pending_verification": [str(x) for x in pending_verification[:8]],
+        "diff_files": diff_files,
+        "mixin_check_available": mixin_doc is not None,
+        "mixin_mismatches": list(mixin_doc.get("mismatches") or ())[:8] if isinstance(mixin_doc, dict) else [],
+        "delivery_report_available": delivery_doc is not None,
+    }
+
+
+def _read_graph_and_live_readonly(root: Path, run_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read-only task dependency graph and recent SDK invocations from state.sqlite3."""
+    db_path = sdk_state_db_path(root)
+    if not db_path.is_file() or db_path.is_symlink():
+        return [], []
+    nodes: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    try:
+        from .native_projection import read_run_snapshot_readonly
+        snapshot = read_run_snapshot_readonly(root, run_id)
+        for task_id, task in (snapshot.get("tasks") or {}).items():
+            if str(task_id).startswith("desktop.chat."):
+                continue
+            attempts = task.get("attempts") or ()
+            last = attempts[-1] if attempts else {}
+            cmd = last.get("command") if isinstance(last.get("command"), Mapping) else {}
+            payload = cmd.get("payload") if isinstance(cmd.get("payload"), Mapping) else {}
+            stage = str(payload.get("stage_id") or str(task_id).split(".")[0])
+            res_val = ((last.get("result") or {}).get("value") or {}) if isinstance(last, Mapping) else {}
+            res_val = res_val if isinstance(res_val, Mapping) else {}
+            outputs = res_val.get("outputs") if isinstance(res_val.get("outputs"), Mapping) else {}
+            refs = outputs.get("artifact_refs") if isinstance(outputs.get("artifact_refs"), Mapping) else {}
+            exec_state = str(last.get("state") or "pending")
+            display_map = {
+                "planned": "queued", "leased": "queued", "running": "running", "succeeded": "completed",
+                "failed": "failed", "cancelled": "cancelled", "recovery_required": "waiting",
+                "rejected": "failed", "timed_out": "failed", "dead": "failed", "blocked": "waiting",
+            }
+            st = display_map.get(exec_state, "pending")
+            if res_val.get("status") == "failed":
+                st = "failed"
+            elif res_val.get("status") == "blocked":
+                st = "waiting"
+            inner_payload = payload.get("payload") if isinstance(payload.get("payload"), Mapping) else {}
+            definition = (inner_payload.get("development_task") or inner_payload.get("task") or {}) if isinstance(inner_payload, Mapping) else {}
+            authored = (definition.get("title") or definition.get("objective")) if isinstance(definition, Mapping) else None
+            objective = definition.get("objective") if isinstance(definition, Mapping) else None
+            kernel = last.get("kernel_snapshot") if isinstance(last.get("kernel_snapshot"), Mapping) else {}
+            paths = [str(p)[:240] for p in (outputs.get("paths") or ())[:12] if isinstance(p, str)]
+            art_list = [
+                {"name": str(k)[:80], "path": str(v.get("path"))[:240]}
+                for k, v in list(refs.items())[:8]
+                if isinstance(v, Mapping) and isinstance(v.get("path"), str)
+            ]
+            nodes.append({
+                "id": str(task_id),
+                "stage_id": stage,
+                "label": str(authored or task_id)[:240],
+                "objective": str(objective)[:600] if objective else None,
+                "state": st,
+                "dependencies": [str(d) for d in (task.get("dependencies") or ())[:24]],
+                "attempt_count": len(attempts),
+                "detail": str(res_val.get("detail") or "")[:1000],
+                "error_code": str(res_val.get("error_code"))[:120] if res_val.get("error_code") else None,
+                "updated_at": kernel.get("updated_at"),
+                "paths": paths,
+                "artifacts": art_list,
+            })
+    except Exception:
+        nodes = []
+    try:
+        conn = open_sdk_state_readonly(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT invocation_id, request_id, agent, state, created_at "
+                "FROM sdk_invocations WHERE run_id = ? ORDER BY created_at DESC LIMIT 20",
+                (run_id,),
+            ).fetchall()
+            for inv_id, req_id, agent, st, created_at in rows:
+                events.append({
+                    "id": str(inv_id or "")[:64],
+                    "request_id": str(req_id or "")[:160],
+                    "agent": str(agent or "")[:64],
+                    "state": str(st or "unknown")[:32],
+                    "created_at": created_at,
+                })
+        finally:
+            conn.close()
+    except Exception:
+        events = []
+    return nodes, events
+
+
+def _read_driver_health_summary(root: Path, instance_id: str, header: Mapping[str, Any]) -> dict[str, Any]:
+    obs = read_driver_observation_readonly(root, header.get("run_id"))
+    hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
+    wd_path = root / "desktop-watchdog-state.json"
+    wd = None
+    if wd_path.is_file() and not wd_path.is_symlink():
+        try:
+            wd = read_json(wd_path, limit=65536)
+        except Exception:
+            wd = None
+    ctrl_path = root / "desktop-watchdog-control.json"
+    ctrl = None
+    if ctrl_path.is_file() and not ctrl_path.is_symlink():
+        try:
+            ctrl = read_json(ctrl_path, limit=65536)
+        except Exception:
+            ctrl = None
+    hb = hist.get("heartbeat_at") or hist.get("updated_at")
+    age = max(0.0, time.time() - float(hb)) if isinstance(hb, (int, float)) and not isinstance(hb, bool) else None
+    suppressed = bool(isinstance(ctrl, dict) and ctrl.get("suppressed") is True)
+    return {
+        "lease_held": bool(obs.get("lease_held")),
+        "status": str(obs.get("status") or "unknown"),
+        "heartbeat_age_seconds": round(age, 1) if age is not None else None,
+        "watchdog_state": "suppressed" if suppressed else (str(wd.get("state")) if isinstance(wd, dict) and wd.get("state") else "unknown"),
+    }
 
 
 def _execution_liveness(root: Path, header: Mapping[str, Any], value: dict[str, Any]) -> str | None:
@@ -433,7 +713,12 @@ class DesktopState:
         self.root = Path(data_root).expanduser().resolve()
         if any(ord(char) < 32 for char in str(self.root)):
             raise ValueError("application root must not contain control characters")
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "nt":
+            from .platform_files import make_private_directory
+
+            make_private_directory(self.root)
+        else:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.instances = self.root / "instances"
         self.instances.mkdir(exist_ok=True, mode=0o700)
         self.database = self.root / "desktop.sqlite3"
@@ -646,16 +931,42 @@ class DesktopState:
             else:
                 connection.execute("UPDATE instances SET supervisor=COALESCE(?,supervisor), launch_error=? WHERE id=?", (encoded, error, instance_id))
 
-    def recent(self, limit: int = 15) -> list[dict[str, Any]]:
+    def recent(self, limit: int = 25) -> list[dict[str, Any]]:
         with self.transaction() as connection:
             rows = connection.execute("SELECT * FROM instances ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+            msg_stats = {
+                r["instance"]: (int(r["cnt"]), r["latest"])
+                for r in connection.execute(
+                    "SELECT instance, COUNT(*) AS cnt, MAX(created) AS latest FROM messages GROUP BY instance"
+                ).fetchall()
+            }
         result = []
         for record in rows:
+            inst_id = record["id"]
+            cnt, latest = msg_stats.get(inst_id, (0, None))
+            meta_extra: dict[str, Any] = {
+                "created_at": record["created"],
+                "message_count": cnt,
+                "last_message_at": latest,
+            }
             try:
-                status = self.status(record["id"])
-                result.append({key: status[key] for key in ("id", "project_name", "status")})
+                status = self.status(inst_id)
+                req = status.get("request") if isinstance(status.get("request"), Mapping) else {}
+                ws = status.get("workspace") if isinstance(status.get("workspace"), Mapping) else {}
+                result.append({
+                    "id": status["id"],
+                    "project_name": status["project_name"],
+                    "status": status["status"],
+                    "source_minecraft": req.get("source_minecraft"),
+                    "target_minecraft": req.get("target_minecraft"),
+                    "source_loader": req.get("source_loader"),
+                    "target_loader": req.get("target_loader"),
+                    "branch": ws.get("branch"),
+                    "acceptance_status": status.get("acceptance_status"),
+                    **meta_extra,
+                })
             except (OSError, ValueError, KeyError):
-                result.append({"id": record["id"], "project_name": record["project_name"], "status": "unknown"})
+                result.append({"id": inst_id, "project_name": record["project_name"], "status": "unknown", **meta_extra})
         return result
 
     def enqueue_message(self, instance_id: str, content: str) -> dict[str, Any]:
@@ -723,9 +1034,9 @@ class DesktopState:
             rows = connection.execute("SELECT * FROM messages WHERE instance=? ORDER BY created DESC LIMIT 50", (instance_id,)).fetchall()
         result = []
         for row in reversed(rows):
-            result.append({"id": row["id"], "role": "user", "content": row["content"], "state": row["state"]})
+            result.append({"id": row["id"], "role": "user", "content": row["content"], "state": row["state"], "created": row["created"]})
             if row["reply"] or row["error"]:
-                result.append({"id": row["id"] + ".reply", "role": "supervisor", "content": row["reply"] or row["error"], "state": row["state"]})
+                result.append({"id": row["id"] + ".reply", "role": "supervisor", "content": row["reply"] or row["error"], "state": row["state"], "created": row["created"]})
         return result
 
     def settle_messages(self, snapshot: Mapping[str, Any], *, instance_id: str | None = None) -> None:
@@ -839,6 +1150,27 @@ class DesktopState:
         value["budget"]["used_tokens"] = token["used_tokens"]
         value["budget"]["token_usage_complete"] = token["usage_complete"]
         value["budget"]["token_breakdown"] = token["token_breakdown"]
+        value["token_by_role"] = read_sdk_token_breakdown_by_role_readonly(root, header["run_id"], limit=16)
+        req_raw = header.get("request") if isinstance(header.get("request"), Mapping) else {}
+        value["request"] = {
+            key: req_raw.get(key)
+            for key in (
+                "mod_id", "source_minecraft", "target_minecraft", "source_loader", "target_loader",
+                "source_loader_version", "target_loader_version", "validation_scope", "workflow_mode",
+            )
+            if key in req_raw
+        }
+        if isinstance(header.get("model_policy"), Mapping):
+            value["model_policy"] = {
+                k: header["model_policy"][k]
+                for k in ("default", "roles", "stages")
+                if k in header["model_policy"]
+            }
+        graph_nodes, live_events = _read_graph_and_live_readonly(root, header["run_id"])
+        value["graph"] = graph_nodes
+        value["live_events"] = live_events
+        value["delivery"] = _read_delivery_summary(root, header)
+        value["driver_health"] = _read_driver_health_summary(root, instance_id, header)
         marker_path = root / "desktop-instance.json"
         metadata = (read_json(marker_path, limit=MAX_JSON_BYTES) if marker_path.exists()
                     else json.loads(record["marker_json"] or "{}"))
@@ -865,6 +1197,95 @@ class DesktopState:
         except (OSError, ValueError, RuntimeError):
             value["unblock_action"] = {"can_unblock": False, "block_kind": "unavailable", "disabled_reason": "unavailable", "recommended_targets": [], "recommended_displays": [], "recommended_instructions": None, "available_targets": []}
         return value
+
+    def read_run_artifact(self, instance_id: str, filename: str) -> dict[str, Any]:
+        """Bounded read-only viewer for allowlisted verification report artifacts."""
+        if not isinstance(filename, str) or filename not in ALLOWED_RUN_ARTIFACTS:
+            raise KeyError("unknown artifact")
+        self.get(instance_id)
+        root = self.run_dir(instance_id)
+        path = root / "artifacts" / filename
+        if not path.is_file() or path.is_symlink():
+            raise KeyError("artifact not found")
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root.resolve()):
+            raise ValueError("unsafe artifact path")
+        raw = path.read_bytes()[: 256 * 1024 + 1]
+        truncated = len(raw) > 256 * 1024
+        text = raw[: 256 * 1024].decode("utf-8", errors="replace")
+        from .telemetry import redact
+        return {
+            "name": filename,
+            "relative_path": f"artifacts/{filename}",
+            "content": redact(text),
+            "truncated": truncated,
+        }
+
+    def usage_summary(self, *, days: int = 7) -> dict[str, Any]:
+        """Read-only aggregation of local instance token usage over the past N days."""
+        cutoff = time.time() - max(1, int(days)) * 86400
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT id, project_name, created FROM instances WHERE created >= ? ORDER BY created DESC LIMIT 200",
+                (cutoff,),
+            ).fetchall()
+        totals = {
+            "total_tokens": 0,
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "total_input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "runs_counted": 0,
+            "runs_incomplete": 0,
+        }
+        by_model: dict[str, dict[str, int]] = {}
+        for row in rows:
+            root = self.run_dir(row["id"])
+            hdr_path = root / "run.json"
+            if not hdr_path.is_file() or hdr_path.is_symlink():
+                continue
+            try:
+                header = read_json(hdr_path, limit=262144)
+                tok = read_sdk_token_budget_readonly(root, header.get("run_id"))
+            except Exception:
+                totals["runs_incomplete"] += 1
+                continue
+            used = tok.get("used_tokens")
+            bd = tok.get("token_breakdown") if isinstance(tok.get("token_breakdown"), Mapping) else {}
+            if isinstance(used, int) and used >= 0:
+                totals["runs_counted"] += 1
+                totals["total_tokens"] += used
+                for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "total_input_tokens", "output_tokens", "reasoning_tokens"):
+                    val = bd.get(key)
+                    if isinstance(val, int) and val > 0:
+                        totals[key] += val
+                policy = header.get("model_policy") if isinstance(header.get("model_policy"), Mapping) else {}
+                default_model = ((policy.get("default") or {}).get("model") if isinstance(policy.get("default"), Mapping) else None) or "unknown"
+                bucket = by_model.setdefault(
+                    str(default_model),
+                    {
+                        "input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                        "output_tokens": 0,
+                        "total_tokens": 0,
+                        "model_turns": 0,
+                    },
+                )
+                bucket["total_tokens"] += used
+                for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens", "model_turns"):
+                    v = bd.get(k)
+                    if isinstance(v, int) and v > 0:
+                        bucket[k] += v
+            else:
+                totals["runs_incomplete"] += 1
+        total_in = totals["total_input_tokens"]
+        totals["cache_hit_ratio"] = round(totals["cache_read_input_tokens"] / total_in, 6) if total_in > 0 else None
+        totals["days"] = int(days)
+        totals["by_model"] = by_model
+        return totals
 
 
 def managed_state(header: Mapping[str, Any]) -> DesktopState | None:

@@ -1,0 +1,596 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@theme inline {
+  --color-rail: var(--bg-rail);
+  --color-canvas: var(--bg-canvas);
+  --color-bench: var(--bg-bench);
+  --color-elevated: var(--bg-elevated);
+  --color-hover: var(--bg-hover);
+  --color-rule: var(--border-rule);
+  --color-rule-strong: var(--border-strong);
+
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-done: var(--ink-done);
+  --color-ink-emphasis: var(--ink-emphasis);
+
+  --color-patina: var(--accent-patina);
+  --color-patina-hover: var(--accent-patina-hover);
+  --color-patina-ink: var(--accent-patina-ink);
+  --color-patina-tint: var(--accent-patina-tint);
+  --color-patina-rule: var(--accent-patina-rule);
+
+  --color-oxide: var(--signal-oxide);
+  --color-oxide-text: var(--signal-oxide-text);
+  --color-oxide-text-hover: var(--signal-oxide-text-hover);
+  --color-oxide-tint: var(--signal-oxide-tint);
+  --color-oxide-tint-hover: var(--signal-oxide-tint-hover);
+  --color-oxide-rule: var(--signal-oxide-rule);
+
+  --color-brass: var(--boundary-brass);
+  --color-brass-tint: var(--boundary-brass-tint);
+  --color-brass-rule: var(--boundary-brass-rule);
+
+  --color-banner-success-bg: var(--banner-success-bg);
+  --color-banner-success-border: var(--banner-success-border);
+  --color-banner-success-accent: var(--banner-success-accent);
+  --color-banner-success-ink: var(--banner-success-ink);
+
+  --color-banner-error-bg: var(--banner-error-bg);
+  --color-banner-error-border: var(--banner-error-border);
+  --color-banner-error-accent: var(--banner-error-accent);
+  --color-banner-error-ink: var(--banner-error-ink);
+
+  --color-banner-warning-bg: var(--banner-warning-bg);
+  --color-banner-warning-border: var(--banner-warning-border);
+  --color-banner-warning-accent: var(--banner-warning-accent);
+  --color-banner-warning-ink: var(--banner-warning-ink);
+
+  --color-banner-info-bg: var(--banner-info-bg);
+  --color-banner-info-border: var(--banner-info-border);
+  --color-banner-info-accent: var(--banner-info-accent);
+  --color-banner-info-ink: var(--banner-info-ink);
+
+  --font-sans: "IBM Plex Sans", "Noto Sans SC", system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-rail: #131413;
+  --bg-canvas: #161716;
+  --bg-bench: #1b1c1b;
+  --bg-elevated: #222422;
+  --bg-hover: #272927;
+  --border-rule: #2c2e2c;
+  --border-strong: #3d403d;
+
+  --ink-primary: #ecece8;
+  --ink-secondary: #a3a7a2;
+  --ink-muted: #747873;
+  --ink-done: #858984;
+  --ink-emphasis: #d4d6d1;
+
+  --accent-patina: #4ba391;
+  --accent-patina-hover: #58b4a1;
+  --accent-patina-ink: #0e1a17;
+  --accent-patina-tint: #182623;
+  --accent-patina-rule: #2e5e54;
+
+  --signal-oxide: #c95c57;
+  --signal-oxide-text: #e58d89;
+  --signal-oxide-text-hover: #f5b4b0;
+  --signal-oxide-tint: #281a19;
+  --signal-oxide-tint-hover: #341f1e;
+  --signal-oxide-rule: #693532;
+
+  --boundary-brass: #c2964f;
+  --boundary-brass-tint: #241f15;
+  --boundary-brass-rule: #624d2b;
+
+  --banner-success-bg: #15312b;
+  --banner-success-border: #357d6e;
+  --banner-success-accent: #53c4ad;
+  --banner-success-ink: #c7f5ea;
+
+  --banner-error-bg: #331918;
+  --banner-error-border: #943e3a;
+  --banner-error-accent: #e06560;
+  --banner-error-ink: #fdd0cd;
+
+  --banner-warning-bg: #2e2412;
+  --banner-warning-border: #8c692e;
+  --banner-warning-accent: #e0ad52;
+  --banner-warning-ink: #fae0a8;
+
+  --banner-info-bg: #182c32;
+  --banner-info-border: #346e7d;
+  --banner-info-accent: #4db6cc;
+  --banner-info-ink: #d6f1f8;
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --rail-w: 224px;
+  --inspector-w: 480px;
+  --preflight-w: 368px;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button, a, input, select, textarea, summary {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-patina);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision Foundry press & surface micro-interactions */
+.foundry-btn {
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 140ms var(--ease-out);
+}
+.foundry-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.foundry-dialog-overlay {
+  animation: foundry-fade-in 180ms var(--ease-out);
+}
+.foundry-dialog-content {
+  animation: foundry-modal-in 200ms var(--ease-out);
+}
+
+@keyframes foundry-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes foundry-modal-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes foundry-pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.status-dot-running {
+  animation: foundry-pulse-dot 1.8s ease-in-out infinite;
+}
+
+@keyframes foundry-progress-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+
+.foundry-progress-indeterminate {
+  width: 32%;
+  animation: foundry-progress-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.foundry-banner {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    grid-template-rows 180ms var(--ease-out),
+    opacity 160ms var(--ease-out),
+    visibility 0ms linear 180ms;
+}
+
+.foundry-banner[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transition:
+    grid-template-rows 220ms var(--ease-out),
+    opacity 180ms var(--ease-out),
+    visibility 0ms linear 0ms;
+}
+
+.foundry-banner-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.foundry-banner-dismiss {
+  opacity: 0.75;
+  transition: opacity 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .foundry-banner-dismiss:hover {
+    opacity: 1;
+  }
+}
+
+.foundry-combobox-popover {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    transform 150ms var(--ease-out),
+    opacity 130ms var(--ease-out);
+}
+
+.foundry-combobox-popover[data-placement='bottom'] {
+  transform-origin: top left;
+}
+
+.foundry-combobox-popover[data-placement='top'] {
+  transform-origin: bottom left;
+}
+
+@starting-style {
+  .foundry-combobox-popover[data-placement='bottom'] {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  .foundry-combobox-popover[data-placement='top'] {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+}
+
+.foundry-effort-chip {
+  transition:
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.foundry-effort-chip:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.foundry-popover-up {
+  transform-origin: bottom left;
+  opacity: 0;
+  transform: translateY(4px) scale(0.96);
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    transform 120ms var(--ease-out),
+    opacity 120ms var(--ease-out),
+    visibility 0ms linear 120ms;
+}
+
+.foundry-popover-up[data-open='true'] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+  visibility: visible;
+  transition:
+    transform 160ms var(--ease-out),
+    opacity 140ms var(--ease-out),
+    visibility 0ms linear 0ms;
+}
+
+.foundry-popover-item {
+  transition: background-color 120ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .foundry-popover-item:hover {
+    background-color: var(--bg-hover);
+  }
+}
+
+.foundry-chevron {
+  transform: rotate(0deg);
+  transition: transform 180ms var(--ease-out);
+}
+
+.foundry-chevron[data-open='true'] {
+  transform: rotate(90deg);
+}
+
+.foundry-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows 200ms var(--ease-out),
+    opacity 160ms var(--ease-out),
+    visibility 0ms linear 200ms;
+}
+
+.foundry-accordion[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    grid-template-rows 200ms var(--ease-out),
+    opacity 180ms var(--ease-out),
+    visibility 0ms linear 0ms;
+}
+
+.foundry-accordion-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.foundry-prior-row {
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .foundry-prior-row:not([data-selected='true']):hover {
+    background-color: var(--bg-bench);
+  }
+}
+
+.foundry-disclosure-body {
+  overflow: hidden;
+  transition: height 220ms var(--ease-out);
+}
+
+.foundry-disclosure-pane {
+  opacity: 1;
+  transition: opacity 180ms var(--ease-out);
+}
+
+@starting-style {
+  .foundry-disclosure-pane {
+    opacity: 0;
+  }
+}
+
+.foundry-drawer-scrim {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 200ms var(--ease-drawer),
+    visibility 0ms linear 200ms;
+}
+
+.foundry-drawer-scrim[data-open='true'] {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+  transition:
+    opacity 200ms var(--ease-drawer),
+    visibility 0ms linear 0ms;
+}
+
+.foundry-drawer-panel {
+  transition:
+    translate 200ms var(--ease-drawer),
+    transform 200ms var(--ease-drawer);
+}
+
+/* Theme Studio docked panel & precision gradient sliders */
+.foundry-studio-drawer {
+  transition:
+    transform 200ms var(--ease-drawer),
+    opacity 160ms var(--ease-out),
+    visibility 0ms linear 0ms;
+}
+
+.foundry-studio-drawer[data-open='false'] {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    transform 170ms var(--ease-drawer),
+    opacity 140ms var(--ease-out),
+    visibility 0ms linear 170ms;
+}
+
+.foundry-studio-drawer[data-side='right'][data-open='false'] {
+  transform: translateX(100%);
+}
+
+.foundry-studio-drawer[data-side='left'][data-open='false'] {
+  transform: translateX(-100%);
+}
+
+.foundry-studio-drawer[data-open='true'] {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+  visibility: visible;
+}
+
+.foundry-color-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 12px;
+  border-radius: 9999px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  outline: none;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.foundry-color-slider:focus-visible {
+  outline: 2px solid var(--accent-patina);
+  outline-offset: 2px;
+}
+
+.foundry-color-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid #131413;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.45);
+  cursor: ew-resize;
+  transition: transform 120ms var(--ease-out);
+}
+
+.foundry-color-slider:active::-webkit-slider-thumb {
+  transform: scale(1.16);
+}
+
+.foundry-color-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid #131413;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.45);
+  cursor: ew-resize;
+  transition: transform 120ms var(--ease-out);
+}
+
+.foundry-color-slider:active::-moz-range-thumb {
+  transform: scale(1.16);
+}
+
+/* Custom slim dark scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-rule);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+/* React Flow dark Precision Foundry overrides */
+.react-flow {
+  background-color: var(--bg-canvas) !important;
+}
+.react-flow__attribution {
+  display: none !important;
+}
+.react-flow__edge-path {
+  transition: stroke 160ms var(--ease-out), stroke-width 160ms var(--ease-out);
+}
+.react-flow__node {
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .foundry-btn,
+  .foundry-dialog-overlay,
+  .foundry-dialog-content,
+  .status-dot-running,
+  .foundry-progress-indeterminate,
+  .react-flow__edge-path {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
+  .foundry-btn:active:not(:disabled) {
+    transform: none;
+  }
+  .foundry-banner {
+    transition:
+      opacity 140ms var(--ease-out),
+      visibility 0ms linear 140ms;
+  }
+  .foundry-banner[data-open='true'] {
+    transition:
+      opacity 140ms var(--ease-out),
+      visibility 0ms linear 0ms;
+  }
+  .foundry-combobox-popover {
+    transform: none;
+    transition: opacity 100ms var(--ease-out);
+  }
+  .foundry-effort-chip {
+    transition-duration: 0.01ms !important;
+  }
+  .foundry-effort-chip:active:not(:disabled) {
+    transform: none;
+  }
+  .foundry-popover-up {
+    transform: none;
+    transition:
+      opacity 120ms var(--ease-out),
+      visibility 0ms linear 120ms;
+  }
+  .foundry-popover-up[data-open='true'] {
+    transform: none;
+    transition:
+      opacity 120ms var(--ease-out),
+      visibility 0ms linear 0ms;
+  }
+  .foundry-chevron {
+    transition-duration: 0.01ms;
+  }
+  .foundry-accordion {
+    transition:
+      opacity 120ms var(--ease-out),
+      visibility 0ms linear 120ms;
+  }
+  .foundry-accordion[data-open='true'] {
+    transition:
+      opacity 120ms var(--ease-out),
+      visibility 0ms linear 0ms;
+  }
+  .foundry-disclosure-body {
+    transition-duration: 0.01ms;
+  }
+  .foundry-disclosure-pane {
+    transition: opacity 120ms var(--ease-out);
+  }
+  .foundry-drawer-scrim {
+    transition:
+      opacity 120ms var(--ease-out),
+      visibility 0ms linear 120ms;
+  }
+  .foundry-drawer-scrim[data-open='true'] {
+    transition:
+      opacity 120ms var(--ease-out),
+      visibility 0ms linear 0ms;
+  }
+  .foundry-drawer-panel,
+  .foundry-studio-drawer {
+    transition-duration: 0.01ms;
+  }
+  .foundry-studio-drawer[data-open='false'] {
+    transform: none;
+  }
+}

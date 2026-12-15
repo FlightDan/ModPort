@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from copy import deepcopy
 import fnmatch
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import sys
 import zipfile
 from typing import Any, Iterator
 
-from dispatcher_sdk import AgentApp, BashHarnessAdapter
+from dispatcher_sdk import AgentApp, DurableAgentRuntime
 from dispatcher_sdk.agents.model_client import ModelClient
 from dispatcher_sdk.agents.ports import HostExecutionPort, RuntimeRequest, RuntimeResult
 from dispatcher_sdk.core.errors import AdapterError
@@ -76,6 +79,8 @@ def build_spec_with_model_policy(
             "tokens": None,
         }
     policy = validate_model_config(model_policy) if model_policy is not None else load_model_config()
+    comp_model_id, comp_effort = resolve_model(policy, "prompt_summary")
+    norm_comp_model = resolve_model_id(comp_model_id)
     for role_name, role_cfg in spec["agents"].items():
         model_id, effort = resolve_model(policy, role_name)
         norm_primary = resolve_model_id(model_id)
@@ -87,6 +92,8 @@ def build_spec_with_model_policy(
         rt["model"] = norm_primary
         rt["reasoning"] = effort
         rt["fallbacks"] = fallbacks
+        rt["compaction_model"] = norm_comp_model
+        rt["compaction_reasoning"] = comp_effort
         role_cfg["runtime"] = rt
     return spec
 
@@ -166,35 +173,22 @@ def _extract_summary_line(doc_path: Path, fallback: str) -> str:
     return fallback
 
 
-_SUPERVISOR_CUSTOM_TOOLS: tuple[str, ...] = ("retrieve_producer_evidence",)
-_READONLY_STAGE_CUSTOM_TOOLS: tuple[str, ...] = (
-    "modport_sandbox_query_context_graph",
-    "modport_sandbox_read_source_archive",
-    "modport_sandbox_read_run_artifact",
-)
-_AUTHORING_STAGE_CUSTOM_TOOLS: tuple[str, ...] = (
-    "modport_sandbox_run_project_command",
-    "modport_sandbox_query_context_graph",
-    "modport_sandbox_read_source_archive",
-    "modport_sandbox_prepare_source_archive",
-    "modport_sandbox_read_run_artifact",
-)
-_PROBE_ADAPTER_CUSTOM_TOOLS: tuple[str, ...] = (
-    "modport_sandbox_read_source_archive",
-    "modport_sandbox_read_run_artifact",
-)
+_SUPERVISOR_CUSTOM_TOOLS: tuple[str, ...] = ("proof",)
+_READONLY_STAGE_CUSTOM_TOOLS: tuple[str, ...] = ("graph", "archive")
+_AUTHORING_STAGE_CUSTOM_TOOLS: tuple[str, ...] = ("build", "graph", "archive")
+_PROBE_ADAPTER_CUSTOM_TOOLS: tuple[str, ...] = ("archive",)
 ROLE_ALLOWED_CUSTOM_TOOLS: dict[str, tuple[str, ...]] = {
     "supervisor": _SUPERVISOR_CUSTOM_TOOLS,
     "code_review": _READONLY_STAGE_CUSTOM_TOOLS,
-    "skill_review": _READONLY_STAGE_CUSTOM_TOOLS,
+    "skill_review": (),
     "architect": _AUTHORING_STAGE_CUSTOM_TOOLS,
     "coder": _AUTHORING_STAGE_CUSTOM_TOOLS,
-    "skill_diff": _AUTHORING_STAGE_CUSTOM_TOOLS,
+    "skill_diff": (),
     "probe_adapter": _PROBE_ADAPTER_CUSTOM_TOOLS,
 }
 
 
-class StructuredRoleAdapter(BashHarnessAdapter):
+class StructuredRoleAdapter(DurableAgentRuntime):
     """Thin adapter validating workspace role outputs and extracting <4 KiB Triad schemas before wipe."""
 
     def __init__(
@@ -218,8 +212,9 @@ class StructuredRoleAdapter(BashHarnessAdapter):
         eff_expose_wg = (
             self._expose_working_goal
             if self._expose_working_goal is not None
-            else bool(rt_cfg.get("expose_working_goal", "update_working_goal" in _AUTHORING_STAGE_CUSTOM_TOOLS))
+            else bool(rt_cfg.get("expose_working_goal", "goal" in _AUTHORING_STAGE_CUSTOM_TOOLS))
         )
+        eff_meta.setdefault("expose_publish", False)
         if self._tool_resource_meter is not None:
             eff_meta["tool_resource_meter"] = bool(self._tool_resource_meter)
         elif "tool_resource_meter" in rt_cfg:
@@ -240,9 +235,9 @@ class StructuredRoleAdapter(BashHarnessAdapter):
             }
             eff_names = list(allowed_names)
             if not eff_expose_wg:
-                eff_names = [n for n in eff_names if n != "update_working_goal"]
-            elif request.agent in ("architect", "coder", "skill_diff") and "update_working_goal" not in eff_names:
-                eff_names.append("update_working_goal")
+                eff_names = [n for n in eff_names if n != "goal"]
+            elif request.agent in ("architect", "coder", "skill_diff") and "goal" not in eff_names:
+                eff_names.append("goal")
             eff_meta["custom_tool_specs"] = [by_name[name] for name in eff_names if name in by_name]
 
         eff_input = request.input
@@ -447,7 +442,7 @@ class StructuredRoleAdapter(BashHarnessAdapter):
                             pass
                     if baseline.get("source_commit"):
                         baseline["read_tool"] = (
-                            "modport_sandbox_read_source_archive("
+                            "archive("
                             "path='/modport-minecraft-artifacts', context='original', "
                             "source_kind='mod', query=...|member=...)"
                         )
@@ -597,7 +592,7 @@ class StructuredRoleAdapter(BashHarnessAdapter):
             parsed = _try_parse_json_object(raw_out)
             if parsed is not None and "action" in parsed:
                 return Decision.coerce(parsed).to_dict()
-            raise AdapterError(f"decision role {role!r} did not call submit_decision", code="missing_decision")
+            raise AdapterError(f"decision role {role!r} did not call decide", code="missing_decision")
 
         parsed = _try_parse_json_object(raw_out) or {}
         if role == "architect":
@@ -756,7 +751,16 @@ class StructuredRoleAdapter(BashHarnessAdapter):
                     or "neoforge"
                 )
             )
-            req_files = expected_probe_files(target_loader)
+            target_mc = (
+                str(
+                    contract_doc.get("target_minecraft")
+                    or (inp.get("prep") or {}).get("target_minecraft")
+                    or (inp.get("env") or {}).get("minecraft_version")
+                    or ""
+                ).strip()
+                or None
+            )
+            req_files = expected_probe_files(target_loader, target_mc)
             bundle_p = ws / ".modport/out/probe-candidate-bundle.json"
             files: dict[str, str] = {}
             if bundle_p.is_file():
@@ -860,22 +864,18 @@ def build_custom_tools(rt_ctx: AgentRuntimeContext) -> dict[str, dict[str, Any]]
     from .opencode_shell_mcp import MAX_COMMAND_SECONDS
     from .working_goal import working_goal_schema
 
-    tools: dict[str, dict[str, Any]] = {}
-    goal_spec = {
-        "description": (
-            "Persist bounded structured working-goal progress inside .modport/working-goal.json "
-            "(requires non-empty objective and reason; optional completed_steps and next_steps)."
-        ),
-        "parameters": working_goal_schema(),
-        "handler": _goal_handler,
-    }
-    for gname in ("update_working_goal", "modport_goal_update_working_goal", "modport_author_update_working_goal", "working_goal_update"):
-        tools[gname] = dict(goal_spec)
-
-    sandbox_defs: dict[str, tuple[str, dict[str, Any]]] = {
-        "run_project_command": (
-            "Execute a project Gradle build or compile check inside the credential-free ephemeral workspace sandbox.",
-            {
+    tools: dict[str, dict[str, Any]] = {
+        "goal": {
+            "description": (
+                "Save working-goal progress to .modport/working-goal.json "
+                "(requires objective and reason; optional completed_steps and next_steps)."
+            ),
+            "parameters": working_goal_schema(),
+            "handler": _goal_handler,
+        },
+        "build": {
+            "description": "Run a project Gradle build/compile check inside the credential-free workspace sandbox.",
+            "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
@@ -884,10 +884,11 @@ def build_custom_tools(rt_ctx: AgentRuntimeContext) -> dict[str, dict[str, Any]]
                 "required": ["command"],
                 "additionalProperties": False,
             },
-        ),
-        "query_context_graph": (
-            "Query the Run and Wiki GraphRAG symbol/reference index (BM25 lexical search + 0-2 hop expansion).",
-            {
+            "handler": _make_sandbox_handler("run_project_command"),
+        },
+        "graph": {
+            "description": "Search the Run/Wiki GraphRAG symbol & reference index (BM25 + 0-2 hop expansion).",
+            "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
@@ -899,17 +900,17 @@ def build_custom_tools(rt_ctx: AgentRuntimeContext) -> dict[str, dict[str, Any]]
                 },
                 "additionalProperties": False,
             },
-        ),
-        "read_source_archive": (
-            "Read locked-version platform/loader source archives or the Run's locked original upstream mod commit. "
-            "Pass path='/modport-minecraft-artifacts' (NEVER host filesystem paths) to list available archives "
-            "(limit <= 200 entries; optional query filters paths/members by substring such as query='GuiGraphics'), "
-            "or pass path='/modport-minecraft-artifacts', context='original', source_kind='mod' with optional "
-            "query (to list matching mod repo paths) or member='<repo-relative-path>' (to read original mod file text). "
-            "For platform/loader JARs, pass an archive virtual path with optional member, query, "
-            "context ('original'|'target'), source_kind ('platform'|'loader'), offset, "
-            "and limit (<= 200 entries when listing members, <= 131072 bytes when reading a member).",
-            {
+            "handler": _make_sandbox_handler("query_context_graph"),
+        },
+        "archive": {
+            "description": (
+                "Inspect locked platform/loader source JARs or the locked upstream mod commit under "
+                "path='/modport-minecraft-artifacts' (never host paths). Pass context='original', source_kind='mod' "
+                "with query or member='<repo-path>' for original mod files; for platform/loader JARs pass archive "
+                "virtual path with optional query, member, context ('target'|'original'), source_kind ('platform'|'loader'), "
+                "offset, and limit (<=200 entries or <=131072 bytes)."
+            ),
+            "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
@@ -923,32 +924,14 @@ def build_custom_tools(rt_ctx: AgentRuntimeContext) -> dict[str, dict[str, Any]]
                 "required": ["path"],
                 "additionalProperties": False,
             },
-        ),
-        "prepare_source_archive": (
-            "Prepare locked original platform and loader source archives ONLY when the original platform is Forge or "
-            "NeoForge and read_source_archive(context='original') reports archives are unprepared. For Fabric original "
-            "mods, inspect the checked-out workspace directly and do NOT call this tool.",
-            {"type": "object", "properties": {}, "additionalProperties": False},
-        ),
-        "read_run_artifact": (
-            "Read a bounded UTF-8 slice of a materialized stage input artifact under .modport/in/ "
-            "(never pass host artifacts/ paths outside .modport/in/).",
-            {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "offset": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 131072},
-                },
-                "required": ["path"],
-                "additionalProperties": False,
-            },
-        ),
-        "retrieve_producer_evidence": (
-            "Retrieve settled upstream producer metadata and evidence (supervisor only). "
-            "First pass only producer_id (omit path) to list readable artifacts for that producer, then pass "
-            "producer_id and path (plus optional output 0..3) to read bounded file slices.",
-            {
+            "handler": _make_sandbox_handler("read_source_archive"),
+        },
+        "proof": {
+            "description": (
+                "Inspect settled upstream producer evidence (supervisor only). "
+                "Pass producer_id alone to list artifacts, or producer_id + path (optional output 0..3) to read slices."
+            ),
+            "parameters": {
                 "type": "object",
                 "properties": {
                     "producer_id": {"type": "string"},
@@ -957,13 +940,63 @@ def build_custom_tools(rt_ctx: AgentRuntimeContext) -> dict[str, dict[str, Any]]
                 },
                 "additionalProperties": False,
             },
-        ),
+            "handler": _make_sandbox_handler("retrieve_producer_evidence"),
+        },
     }
-    for tname, (desc, params) in sandbox_defs.items():
-        entry = {"description": desc, "parameters": params, "handler": _make_sandbox_handler(tname)}
-        tools[tname] = entry
-        tools[f"modport_sandbox_{tname}"] = dict(entry)
     return tools
+
+
+def _build_controlled_shell_env(rt_ctx: AgentRuntimeContext) -> dict[str, str]:
+    """Probe locked or discovered JDK and current Python for controlled shell JAVA_HOME/PATH injection."""
+    overrides: dict[str, str] = {}
+    prepend_dirs: list[str] = []
+
+    java_home: Path | None = None
+    with storage_root_context(rt_ctx.storage_root):
+        manifest_path = rt_ctx.run_dir / "artifacts" / "locked-manifest.json"
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            try:
+                from .build_environment import _locked_java_home
+
+                cand = Path(_locked_java_home(rt_ctx.run_dir))
+                if cand.is_dir() and not cand.is_symlink():
+                    java_home = cand
+            except (OSError, ValueError, KeyError, RuntimeError):
+                java_home = None
+        if java_home is None:
+            try:
+                from .java_installer import discover_java_runtime
+
+                discovered = discover_java_runtime(rt_ctx.storage_root or rt_ctx.run_dir, which_fn=shutil.which)
+                if discovered is not None and discovered.java_home.is_dir() and not discovered.java_home.is_symlink():
+                    java_home = discovered.java_home
+            except (OSError, ValueError, RuntimeError):
+                java_home = None
+
+    if java_home is not None:
+        java_bin = java_home / "bin"
+        if java_bin.is_dir() and not java_bin.is_symlink():
+            overrides["JAVA_HOME"] = str(java_home)
+            prepend_dirs.append(str(java_bin))
+
+    if sys.executable:
+        py_dir = Path(sys.executable).absolute().parent
+        if py_dir.is_dir() and "windowsapps" not in str(py_dir).lower():
+            prepend_dirs.append(str(py_dir))
+
+    if prepend_dirs:
+        raw_path = os.environ.get("PATH") or os.environ.get("Path") or ""
+        existing_parts = [p for p in raw_path.split(os.pathsep) if p]
+        merged: list[str] = []
+        seen: set[str] = set()
+        for part in (*prepend_dirs, *existing_parts):
+            norm = os.path.normcase(os.path.normpath(part))
+            if norm not in seen:
+                seen.add(norm)
+                merged.append(part)
+        overrides["PATH"] = os.pathsep.join(merged)
+
+    return overrides
 
 
 def build_agent_app(
@@ -976,6 +1009,7 @@ def build_agent_app(
     runtime_selection: Mapping[str, Any] | None = None,
     adapter: Any = None,
     unlimited_budget: bool | None = None,
+    shell_env: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
     start_triggers: bool = False,
 ) -> AgentApp:
     """Mount ModPortModelClient, StructuredRoleAdapter, and stateless tools onto SDK AgentApp."""
@@ -1016,13 +1050,15 @@ def build_agent_app(
     st_dir.mkdir(parents=True, exist_ok=True)
     ws_root.mkdir(parents=True, exist_ok=True)
     st_dir.chmod(0o700)
+    eff_shell_env = shell_env if shell_env is not None else (lambda: _build_controlled_shell_env(rt_ctx))
     return AgentApp(
         spec,
         state_dir=st_dir,
         base_dir=root,
         workspace_roots=[ws_root],
-        adapters={"bash": eff_adapter},
+        adapters={"durable": eff_adapter},
         model_client=eff_client,
         custom_tools=build_custom_tools(rt_ctx),
+        shell_env=eff_shell_env,
         start_triggers=start_triggers,
     )

@@ -1,31 +1,35 @@
 """Authenticated loopback API for the native ModPort renderer."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
+import html
+from http import HTTPStatus
+import http.client
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shutil
-import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+from typing import Any
 from urllib.parse import quote, urlsplit
 import uuid
+import zipfile
 
 import click
 import httpx
 
 from .http_transport import fetch_bounded_bytes
 
-from .desktop_i18n import (t, stage_label, language_scope, request_language,
+from .desktop_i18n import (t, stage_label, language_scope, request_language, current_language,
                            owned_display, validation_message, localize_run_display,
                            git_reason_display, warning_display)
 from .desktop_driver import PersistentSupervisor
@@ -210,6 +214,723 @@ def inspect_repository(repository, revision=None, *, cwd, reader=_read_remote):
             'detected': detected, 'warnings': warnings}
 
 
+def _generate_temporary_password() -> str:
+    return f"MP-{secrets.randbelow(10000):04d}-{secrets.randbelow(10000):04d}-{secrets.randbelow(10000):04d}"
+
+
+_PROBE_ERROR_MAX_CHARS = 512
+_PROBE_REDACTED_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{10,}|cpa-local-[A-Za-z0-9_-]{10,}|oc_sk_[A-Za-z0-9_-]{10,})"
+)
+_PROBE_URL_CRED_RE = re.compile(r"(?i)(https?://)[^\s/@]+:[^\s/@]+@")
+_PROBE_HTML_TITLE_RE = re.compile(r"(?is)<title\b[^>]*>(.*?)</title>")
+_PROBE_HTML_H1_RE = re.compile(r"(?is)<h1\b[^>]*>(.*?)</h1>")
+_PROBE_HTML_TAG_RE = re.compile(r"(?s)<[^>]+>")
+_PROBE_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _sanitize_probe_text(
+    text: str,
+    *,
+    api_key: str | None = None,
+    max_chars: int = _PROBE_ERROR_MAX_CHARS,
+) -> str:
+    cleaned = "".join(
+        " " if ch in "\r\n\t" else ("" if ord(ch) < 32 or ord(ch) == 127 else ch)
+        for ch in str(text or "")
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if isinstance(api_key, str):
+        secret = api_key.strip()
+        if len(secret) >= 4:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _PROBE_URL_CRED_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _PROBE_REDACTED_TOKEN_RE.sub("[REDACTED]", cleaned)
+    if max_chars > 1 and len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _format_probe_msg_and_code(
+    msg: str | None,
+    code: str | None,
+    *,
+    status: int | None = None,
+) -> str | None:
+    clean_msg = msg.strip() if isinstance(msg, str) and msg.strip() else None
+    clean_code = code.strip() if isinstance(code, str) and code.strip() else None
+    if clean_code is not None and (
+        clean_code.casefold() in {"error", "err", "failed", "failure"}
+        or (status is not None and clean_code == str(status))
+    ):
+        clean_code = None
+    if clean_msg and clean_code:
+        norm_code = _PROBE_ALNUM_RE.sub("", clean_code.casefold())
+        norm_msg = _PROBE_ALNUM_RE.sub("", clean_msg.casefold())
+        if norm_code and norm_code in norm_msg:
+            return clean_msg
+        return f"{clean_msg} ({clean_code})"
+    return clean_msg or clean_code
+
+
+def _extract_probe_json_error(
+    doc: Any,
+    *,
+    status: int | None = None,
+    _depth: int = 0,
+) -> str | None:
+    if _depth > 4:
+        return None
+    if isinstance(doc, str):
+        return doc.strip() or None
+    if isinstance(doc, list):
+        for item in doc[:4]:
+            extracted = _extract_probe_json_error(item, status=status, _depth=_depth + 1)
+            if extracted:
+                return extracted
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+
+    err = doc.get("error")
+    if isinstance(err, Mapping):
+        msg = next(
+            (
+                v.strip()
+                for key in ("message", "msg", "detail", "error_description", "reason", "title")
+                if isinstance((v := err.get(key)), str) and v.strip()
+            ),
+            None,
+        )
+        if msg is None:
+            for key in ("detail", "error"):
+                if isinstance(err.get(key), (Mapping, list, str)):
+                    msg = _extract_probe_json_error(err[key], status=status, _depth=_depth + 1)
+                    if msg:
+                        break
+        raw_code = err.get("code")
+        code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
+        if code is None:
+            raw_type = err.get("type") if isinstance(err.get("type"), str) else err.get("status")
+            if isinstance(raw_type, str) and raw_type.strip():
+                cand = raw_type.strip()
+                if msg is None or cand.casefold() not in {"error", "invalid_request_error"}:
+                    code = cand
+        formatted = _format_probe_msg_and_code(msg, code, status=status)
+        if formatted:
+            return formatted
+    elif isinstance(err, str) and err.strip():
+        desc = next(
+            (
+                v.strip()
+                for key in ("error_description", "message", "msg", "detail")
+                if isinstance((v := doc.get(key)), str) and v.strip()
+            ),
+            None,
+        )
+        return _format_probe_msg_and_code(desc, err, status=status) if desc else err.strip()
+    elif isinstance(err, list):
+        nested = _extract_probe_json_error(err, status=status, _depth=_depth + 1)
+        if nested:
+            return nested
+
+    for key in ("detail", "errors"):
+        if key in doc and doc[key] is not None:
+            nested = _extract_probe_json_error(doc[key], status=status, _depth=_depth + 1)
+            if nested:
+                return nested
+
+    msg = next(
+        (
+            v.strip()
+            for key in ("message", "msg", "error_description", "reason", "title")
+            if isinstance((v := doc.get(key)), str) and v.strip()
+        ),
+        None,
+    )
+    raw_code = doc.get("code")
+    code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
+    if code is None and msg is None:
+        raw_type = doc.get("type") if isinstance(doc.get("type"), str) else doc.get("status")
+        if isinstance(raw_type, str) and raw_type.strip():
+            code = raw_type.strip()
+    return _format_probe_msg_and_code(msg, code, status=status)
+
+
+def _extract_probe_error_body(
+    raw: bytes,
+    headers: Mapping[str, str] | None,
+    *,
+    status: int,
+) -> str | None:
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    ctype = ""
+    if headers is not None:
+        for key, value in headers.items():
+            if str(key).casefold() == "content-type":
+                ctype = str(value or "").casefold()
+                break
+    if "json" in ctype or text[0] in "{[":
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
+        if doc is not None:
+            extracted = _extract_probe_json_error(doc, status=status)
+            if extracted:
+                return extracted
+            if isinstance(doc, (dict, list)) and doc:
+                return json.dumps(doc, ensure_ascii=False, separators=(", ", ": "))
+            return None
+    head = text[:64].lstrip().casefold()
+    if "html" in ctype or head.startswith(("<!doctype html", "<html", "<head", "<body")):
+        for pattern in (_PROBE_HTML_TITLE_RE, _PROBE_HTML_H1_RE):
+            match = pattern.search(text)
+            if match:
+                candidate = html.unescape(_PROBE_HTML_TAG_RE.sub(" ", match.group(1)))
+                candidate = re.sub(r"\s+", " ", candidate).strip()
+                if candidate:
+                    return candidate
+        return None
+    return text
+
+
+def _format_probe_http_error(
+    status: int,
+    raw: bytes,
+    headers: Mapping[str, str] | None = None,
+    *,
+    api_key: str | None = None,
+) -> str:
+    extracted = _extract_probe_error_body(raw, headers, status=status)
+    if extracted:
+        cleaned = _sanitize_probe_text(extracted, api_key=api_key)
+        cleaned = re.sub(
+            rf"^(?:HTTP\s+)?{status}(?:\s*[:\-]\s*|\s+|$)",
+            "",
+            cleaned,
+            count=1,
+            flags=re.IGNORECASE,
+        ).strip()
+        if cleaned:
+            return f"HTTP {status}: {cleaned}"
+    try:
+        phrase = HTTPStatus(status).phrase
+    except ValueError:
+        phrase = ""
+    return f"HTTP {status} {phrase}" if phrase else f"HTTP {status}"
+
+
+def _probe_provider_endpoint(*, base_url: str, api_type: str, api_key: str | None) -> dict[str, Any]:
+    """Explicit user-initiated connectivity & /models probe. Never called on save."""
+    endpoint = str(base_url or "").strip().rstrip("/")
+    try:
+        parsed = urlsplit(endpoint)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(t("Provider URL must be HTTP(S) without credentials, query or fragment")) from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or any(ch.isspace() for ch in endpoint)
+    ):
+        raise ValueError(t("Provider URL must be HTTP(S) without credentials, query or fragment"))
+    url = endpoint + "/models"
+    headers = {"User-Agent": "ModPort-Desktop", "Accept": "application/json"}
+    if api_key:
+        if api_type == "anthropic":
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
+    started = time.monotonic()
+    try:
+        raw, status, resp_headers, _ = fetch_bounded_bytes(
+            url,
+            max_bytes=4 * 1024 * 1024,
+            headers=headers,
+            timeout=8.0,
+            max_redirects=0,
+            raise_for_status=False,
+            overflow_message=t("模型列表响应超出读取上限"),
+        )
+    except httpx.TooManyRedirects:
+        return {"ok": False, "status": 302, "latency_ms": int((time.monotonic() - started) * 1000), "models": [], "detail": t("不允许重定向到其他地址")}
+    except (OSError, httpx.HTTPError, ValueError) as exc:
+        err_text = _sanitize_probe_text(str(exc) or type(exc).__name__, api_key=api_key)
+        return {"ok": False, "status": 0, "latency_ms": int((time.monotonic() - started) * 1000), "models": [], "detail": err_text}
+    latency_ms = int((time.monotonic() - started) * 1000)
+    models: list[str] = []
+    if 200 <= status < 300:
+        try:
+            doc = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and doc.get("error") and not doc.get("data") and not doc.get("models"):
+            return {
+                "ok": False,
+                "status": status,
+                "latency_ms": latency_ms,
+                "models": [],
+                "detail": _format_probe_http_error(status, raw, resp_headers, api_key=api_key),
+            }
+        items = (
+            doc.get("data")
+            if isinstance(doc, dict) and isinstance(doc.get("data"), list)
+            else (
+                doc.get("models")
+                if isinstance(doc, dict) and isinstance(doc.get("models"), list)
+                else (doc if isinstance(doc, list) else [])
+            )
+        )
+        if isinstance(items, list):
+            for item in items[:4096]:
+                if isinstance(item, dict):
+                    raw_id = item.get("id")
+                    mid = raw_id if isinstance(raw_id, str) else item.get("name")
+                elif isinstance(item, str):
+                    mid = item
+                else:
+                    mid = None
+                if isinstance(mid, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", mid.strip()):
+                    models.append(mid.strip())
+        return {"ok": True, "status": status, "latency_ms": latency_ms, "models": sorted(set(models))[:2000], "detail": t("连接成功")}
+    return {
+        "ok": False,
+        "status": status,
+        "latency_ms": latency_ms,
+        "models": [],
+        "detail": _format_probe_http_error(status, raw, resp_headers, api_key=api_key),
+    }
+
+
+class RemoteMonitorController:
+    """Optional embedded modport.web server sharing the desktop instances directory.
+
+    Physically isolates model credentials and run creation behind WebServer's
+    authenticated view + rework routes.
+    """
+
+    def __init__(self, instances_root: Path) -> None:
+        self._instances_root = instances_root
+        self._lock = threading.Lock()
+        self._server = None
+        self._thread: threading.Thread | None = None
+        self._host = "127.0.0.1"
+        self._port = 8740
+        self._token: str | None = None
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            enabled = self._server is not None
+            port = self._server.server_port if enabled else self._port
+            return {
+                "enabled": enabled,
+                "host": self._host,
+                "port": port,
+                "url": f"http://{self._host}:{port}" if enabled else None,
+                "token": self._token,
+            }
+
+    def start(self, *, host: str = "127.0.0.1", port: int = 8740, regenerate_token: bool = False) -> dict[str, Any]:
+        from .web import WebServer
+        from .web_data import ProgressStore
+
+        clean_host = str(host or "127.0.0.1").strip()
+        if not re.fullmatch(r"[A-Za-z0-9.:_-]{1,128}", clean_host):
+            raise ValueError(t("监听地址格式不正确。"))
+        if type(port) is not int or not (0 <= port <= 65535):
+            raise ValueError(t("端口须为 0–65535 的整数。"))
+        with self._lock:
+            if self._server is not None:
+                if not regenerate_token and self._host == clean_host and (port == 0 or self._server.server_port == port):
+                    return {
+                        "enabled": True,
+                        "host": self._host,
+                        "port": self._server.server_port,
+                        "url": f"http://{self._host}:{self._server.server_port}",
+                        "token": self._token,
+                    }
+                self._stop_locked()
+            self._instances_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            token = _generate_temporary_password() if (regenerate_token or not self._token) else self._token
+            server = WebServer((clean_host, port), ProgressStore(self._instances_root), token)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, name="desktop-remote-monitor", daemon=True)
+            thread.start()
+            self._server = server
+            self._thread = thread
+            self._host = clean_host
+            self._port = server.server_port
+            self._token = token
+            return {
+                "enabled": True,
+                "host": self._host,
+                "port": self._port,
+                "url": f"http://{self._host}:{self._port}",
+                "token": self._token,
+            }
+
+    def regenerate_token(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._server is not None
+            host, port = self._host, self._port
+            if not running:
+                self._token = _generate_temporary_password()
+                return {"enabled": False, "host": host, "port": port, "url": None, "token": self._token}
+        return self.start(host=host, port=port, regenerate_token=True)
+
+    def _stop_locked(self) -> None:
+        if self._server is not None:
+            srv, th = self._server, self._thread
+            self._server = None
+            self._thread = None
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            if th is not None:
+                th.join(timeout=2.0)
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            self._stop_locked()
+            return {"enabled": False, "host": self._host, "port": self._port, "url": None, "token": self._token}
+
+
+class JavaInstallController:
+    """Thread-safe background controller for cancellable, progress-reporting JDK 21 installation."""
+
+    def __init__(self, data_root: Path) -> None:
+        self._data_root = Path(data_root)
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._thread: threading.Thread | None = None
+        self._cancel_event: threading.Event | None = None
+        self._active_stream_closer: Any = None
+        self._state: dict[str, Any] = self._idle_state()
+
+    @staticmethod
+    def _idle_state() -> dict[str, Any]:
+        return {
+            "active": False,
+            "state": "idle",
+            "stage": "idle",
+            "scope": None,
+            "mirror_preference": "auto",
+            "mirror_id": None,
+            "source_host": None,
+            "fallback_used": False,
+            "attempt": 0,
+            "total_attempts": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": None,
+            "percent": None,
+            "speed_bps": None,
+            "eta_seconds": None,
+            "elapsed_seconds": 0.0,
+            "extracted_entries": 0,
+            "total_entries": None,
+            "stalled": False,
+            "message": None,
+            "error": None,
+            "error_stage": None,
+            "started_at": None,
+            "updated_at": None,
+            "finished_at": None,
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._state)
+        started_at = snap.get("started_at")
+        finished_at = snap.get("finished_at")
+        if started_at is not None:
+            end_ts = finished_at if finished_at is not None else time.time()
+            snap["elapsed_seconds"] = round(max(0.0, float(end_ts) - float(started_at)), 1)
+        return snap
+
+    def _set_active_stream_closer(self, gen: int, closer: Any) -> None:
+        with self._lock:
+            if self._generation == gen:
+                self._active_stream_closer = closer
+
+    def _close_active_stream(self, closer: Any) -> None:
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def cancel(self) -> dict[str, Any]:
+        closer = None
+        with self._lock:
+            if not self._state.get("active"):
+                return self.status()
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            closer = self._active_stream_closer
+            if self._state.get("state") == "running":
+                self._state["state"] = "cancelling"
+                self._state["updated_at"] = time.time()
+        self._close_active_stream(closer)
+        return self.status()
+
+    def shutdown(self, timeout: float = 2.5) -> None:
+        closer = None
+        worker: threading.Thread | None = None
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            closer = self._active_stream_closer
+            worker = self._thread
+        self._close_active_stream(closer)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
+
+    def reset_for_manual_selection(self) -> None:
+        closer = None
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            closer = self._active_stream_closer
+            self._generation += 1
+            self._active_stream_closer = None
+            self._state = {**self._idle_state(), "updated_at": time.time()}
+        self._close_active_stream(closer)
+
+    def start(
+        self,
+        *,
+        scope: str,
+        mirror: str = "auto",
+        locale: str = "zh-CN",
+        replace_active: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        if scope not in ("modport", "global"):
+            raise ValueError(t("不支持的 Java 安装参数。"))
+        if mirror not in ("auto", "tuna", "adoptium"):
+            raise ValueError(t("不支持的 Java 安装参数。"))
+
+        prev_thread: threading.Thread | None = None
+        prev_closer = None
+        with self._lock:
+            if self._state.get("active"):
+                if not replace_active:
+                    return False, self._snapshot_locked()
+                if self._cancel_event is not None:
+                    self._cancel_event.set()
+                prev_closer = self._active_stream_closer
+                prev_thread = self._thread
+
+        if prev_closer is not None:
+            self._close_active_stream(prev_closer)
+        if prev_thread is not None and prev_thread.is_alive():
+            prev_thread.join(timeout=3.0)
+
+        now = time.time()
+        cancel_event = threading.Event()
+        with self._lock:
+            if self._state.get("active") and not replace_active:
+                return False, self._snapshot_locked()
+            self._generation += 1
+            gen = self._generation
+            self._cancel_event = cancel_event
+            self._active_stream_closer = None
+            self._state = {
+                **self._idle_state(),
+                "active": True,
+                "state": "running",
+                "stage": "checking",
+                "scope": scope,
+                "mirror_preference": mirror,
+                "started_at": now,
+                "updated_at": now,
+            }
+            worker = threading.Thread(
+                target=self._run_worker,
+                args=(gen, scope, mirror, locale, cancel_event),
+                name=f"modport-java-install-{gen}",
+                daemon=True,
+            )
+            self._thread = worker
+            snapshot = self._snapshot_locked()
+        worker.start()
+        return True, snapshot
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        snap = dict(self._state)
+        started_at = snap.get("started_at")
+        finished_at = snap.get("finished_at")
+        if started_at is not None:
+            end_ts = finished_at if finished_at is not None else time.time()
+            snap["elapsed_seconds"] = round(max(0.0, float(end_ts) - float(started_at)), 1)
+        return snap
+
+    def _run_worker(
+        self,
+        gen: int,
+        scope: str,
+        mirror: str,
+        locale: str,
+        cancel_event: threading.Event,
+    ) -> None:
+        from .java_installer import JavaInstallCancelled, JavaInstallProgress, install_java_runtime
+
+        last_stage = "checking"
+
+        def _on_progress(prog: JavaInstallProgress) -> None:
+            nonlocal last_stage
+            last_stage = prog.stage
+            percent: float | None = None
+            if prog.stage == "downloading" and prog.total_bytes and prog.total_bytes > 0:
+                percent = round(min(100.0, max(0.0, prog.downloaded_bytes * 100.0 / prog.total_bytes)), 1)
+            elif prog.stage == "extracting" and prog.total_entries and prog.total_entries > 0:
+                percent = round(min(100.0, max(0.0, prog.extracted_entries * 100.0 / prog.total_entries)), 1)
+            now_ts = time.time()
+            with self._lock:
+                if self._generation != gen:
+                    return
+                self._state.update(
+                    {
+                        "stage": prog.stage,
+                        "mirror_id": prog.mirror_id,
+                        "source_host": prog.source_host,
+                        "fallback_used": bool(prog.fallback_used),
+                        "attempt": int(prog.attempt),
+                        "total_attempts": int(prog.total_attempts),
+                        "downloaded_bytes": int(prog.downloaded_bytes),
+                        "total_bytes": prog.total_bytes,
+                        "percent": percent,
+                        "speed_bps": round(float(prog.speed_bps), 1) if prog.speed_bps is not None else None,
+                        "eta_seconds": round(float(prog.eta_seconds), 1) if prog.eta_seconds is not None else None,
+                        "extracted_entries": int(prog.extracted_entries),
+                        "total_entries": prog.total_entries,
+                        "stalled": bool(prog.stalled),
+                        "updated_at": now_ts,
+                    }
+                )
+
+        with language_scope(locale):
+            try:
+                outcome = install_java_runtime(
+                    self._data_root,
+                    scope=scope,  # type: ignore[arg-type]
+                    mirror=mirror,  # type: ignore[arg-type]
+                    locale=locale,
+                    which_fn=shutil.which,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                    lock_blocking=False,
+                    active_stream_hook=lambda closer: self._set_active_stream_closer(gen, closer),
+                )
+                detail = outcome.runtime.display_detail(custom_tag=t("自定义"))
+                if outcome.reused_existing:
+                    msg = t("检测到本机已安装 Java，已直接复用：{detail}", detail=detail)
+                elif scope == "modport":
+                    msg = t("Java 21 已安装到 ModPort 目录：{detail}", detail=detail)
+                else:
+                    msg = t("Java 21 已安装到当前用户全局目录：{detail}", detail=detail)
+                done_ts = time.time()
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    self._state.update(
+                        {
+                            "active": False,
+                            "state": "succeeded",
+                            "stage": "succeeded",
+                            "percent": 100.0,
+                            "stalled": False,
+                            "mirror_id": outcome.mirror_id or self._state.get("mirror_id"),
+                            "fallback_used": bool(outcome.fallback_used or self._state.get("fallback_used")),
+                            "message": msg,
+                            "error": None,
+                            "error_stage": None,
+                            "updated_at": done_ts,
+                            "finished_at": done_ts,
+                        }
+                    )
+            except JavaInstallCancelled:
+                done_ts = time.time()
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    self._state.update(
+                        {
+                            "active": False,
+                            "state": "cancelled",
+                            "stage": "cancelled",
+                            "stalled": False,
+                            "message": t("已取消 JDK 21 安装，临时文件已清理。"),
+                            "error": None,
+                            "error_stage": None,
+                            "updated_at": done_ts,
+                            "finished_at": done_ts,
+                        }
+                    )
+            except BlockingIOError:
+                done_ts = time.time()
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    self._state.update(
+                        {
+                            "active": False,
+                            "state": "failed",
+                            "stage": "failed",
+                            "stalled": False,
+                            "error": t("已有另一个安装进程正在运行，请等待其完成后重试。"),
+                            "error_stage": last_stage,
+                            "updated_at": done_ts,
+                            "finished_at": done_ts,
+                        }
+                    )
+            except Exception as exc:
+                done_ts = time.time()
+                err_text = str(exc).strip() or type(exc).__name__
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    if cancel_event.is_set():
+                        self._state.update(
+                            {
+                                "active": False,
+                                "state": "cancelled",
+                                "stage": "cancelled",
+                                "stalled": False,
+                                "message": t("已取消 JDK 21 安装，临时文件已清理。"),
+                                "error": None,
+                                "error_stage": None,
+                                "updated_at": done_ts,
+                                "finished_at": done_ts,
+                            }
+                        )
+                    else:
+                        self._state.update(
+                            {
+                                "active": False,
+                                "state": "failed",
+                                "stage": "failed",
+                                "stalled": False,
+                                "error": err_text,
+                                "error_stage": last_stage,
+                                "updated_at": done_ts,
+                                "finished_at": done_ts,
+                            }
+                        )
+
+
 class DesktopApplication:
     def __init__(self, data_root, *, operations=None, supervisor=None):
         self.state = DesktopState(data_root)
@@ -220,9 +941,60 @@ class DesktopApplication:
         self._repository_cache = {}
         self._repository_lock = threading.Lock()
         self._local_sources = {}
+        self.remote_monitor = RemoteMonitorController(self.state.instances)
+        self.java_installer = JavaInstallController(self.state.root)
         from .wiki_contributions import ContributionStore, GitHubContributor
         self.wiki_contributions = ContributionStore(self.state.root)
         self.github = GitHubContributor(self.state.root)
+
+    def _cache_summary(self) -> dict[str, Any]:
+        cache_dir = self.state.root / "cache"
+        total_bytes = 0
+        file_count = 0
+        if cache_dir.is_dir() and not cache_dir.is_symlink():
+            for current, dirs, filenames in os.walk(cache_dir, followlinks=False):
+                dirs[:] = [d for d in dirs if not Path(current, d).is_symlink()]
+                for fname in filenames:
+                    fpath = Path(current, fname)
+                    if fpath.is_symlink():
+                        continue
+                    try:
+                        total_bytes += fpath.stat().st_size
+                        file_count += 1
+                    except OSError:
+                        pass
+                    if file_count >= 5000:
+                        break
+                if file_count >= 5000:
+                    break
+        probe_versions: list[str] = []
+        probe_cache_dir = self.state.root / "cache" / "probes"
+        if probe_cache_dir.is_dir() and not probe_cache_dir.is_symlink():
+            for child in sorted(probe_cache_dir.iterdir())[:16]:
+                if not child.is_symlink():
+                    probe_versions.append(child.name)
+        return {"cache_bytes": total_bytes, "file_count": file_count, "probe_cache_versions": probe_versions}
+
+    def prune_cache(self) -> dict[str, Any]:
+        cache_dir = self.state.root / "cache"
+        removed = 0
+        freed_bytes = 0
+        cutoff = time.time() - 7 * 86400
+        if cache_dir.is_dir() and not cache_dir.is_symlink():
+            for current, dirs, filenames in os.walk(cache_dir, topdown=False, followlinks=False):
+                for fname in filenames:
+                    fpath = Path(current, fname)
+                    if fpath.is_symlink():
+                        continue
+                    try:
+                        st = fpath.stat()
+                        if st.st_mtime < cutoff:
+                            fpath.unlink()
+                            removed += 1
+                            freed_bytes += st.st_size
+                    except OSError:
+                        pass
+        return {"removed_files": removed, "freed_bytes": freed_bytes, "cache_summary": self._cache_summary()}
 
     def environment(self):
         from .sdk_compat import SDK_VERSION, sdk_release
@@ -231,26 +1003,57 @@ class DesktopApplication:
             checks.append({'id': 'sdk', 'label': 'Dispatcher SDK', 'ready': True, 'detail': sdk_release()})
         except (ValueError, RuntimeError) as error:
             checks.append({'id': 'sdk', 'label': 'Dispatcher SDK', 'ready': False, 'detail': str(error)})
-        for binary, label, guidance in [('git', 'Git', t('安装 Git 并加入 PATH；仓库识别只读取代码声明。')), ('java', 'Java', t('安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。'))]:
-            found = shutil.which(binary)
-            valid = bool(found)
-            detail = found or guidance
-            checks.append({'id': binary, 'label': label, 'ready': valid, 'detail': detail})
-        checks.append({'id': 'agent_runtime', 'label': t('内嵌 Agent 运行时'), 'ready': any(c['id'] == 'sdk' and c['ready'] for c in checks), 'detail': f'BashHarnessAdapter (dispatcher-sdk {SDK_VERSION})'})
+        git_found = shutil.which('git')
+        checks.append({
+            'id': 'git',
+            'label': 'Git',
+            'ready': bool(git_found),
+            'detail': git_found or t('安装 Git 并加入 PATH；仓库识别只读取代码声明。'),
+        })
+        from .java_installer import discover_java_runtime
+        java_rt = discover_java_runtime(self.state.root, which_fn=shutil.which)
+        if java_rt is not None:
+            checks.append({
+                'id': 'java',
+                'label': 'Java',
+                'ready': True,
+                'detail': java_rt.display_detail(custom_tag=t('自定义')),
+                'source': java_rt.source,
+            })
+        else:
+            checks.append({
+                'id': 'java',
+                'label': 'Java',
+                'ready': False,
+                'detail': t('安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。'),
+                'action': 'install_java_modport',
+                'action_label': t('安装到 ModPort 目录（推荐）'),
+                'secondary_action': 'install_java_global',
+                'secondary_action_label': t('安装到全局'),
+            })
+        checks.append({'id': 'agent_runtime', 'label': t('内嵌 Agent 运行时'), 'ready': any(c['id'] == 'sdk' and c['ready'] for c in checks), 'detail': f'DurableAgentRuntime (dispatcher-sdk {SDK_VERSION})'})
         if platform.system() == 'Linux':
             sandbox = shutil.which('bwrap')
             checks.append({'id': 'sandbox', 'label': t('项目代码隔离执行'), 'ready': bool(sandbox), 'detail': sandbox or t('需要 bubblewrap；项目代码只能在无凭据沙箱中执行。')})
+            xvfb = shutil.which('xvfb-run') or shutil.which('Xvfb')
+            checks.append({'id': 'xvfb', 'label': t('客户端无头显示'), 'ready': bool(xvfb), 'optional': True, 'detail': xvfb or t('未检测到 Xvfb（完整客户端冒烟探针需要；仅编译校验可不安装）。')})
         elif platform.system() == 'Windows':
             checks.append({'id': 'sandbox', 'label': t('Windows AppContainer 沙箱'), 'ready': sys.getwindowsversion().major >= 10, 'detail': t('执行前会验证原生隔离和清理能力；Windows 真实主机验收尚未完成。')})
         ready, detail = self.supervisor.check()
         checks.append({'id': 'supervisor', 'label': t('持久执行监督器'), 'ready': ready, 'detail': owned_display(detail)})
         checks.append({'id': 'workspace', 'label': t('独立实例目录'), 'ready': True, 'detail': str(self.state.instances), 'action': 'prepare_workspace', 'action_label': t('准备工作目录')})
-        return {'ready': all(check['ready'] for check in checks), 'checks': checks}
+        return {
+            'ready': all(check['ready'] for check in checks if not check.get('optional')),
+            'checks': checks,
+            'java_install': self.java_installer.status(),
+        }
 
     def bootstrap(self):
         settings = self.model_settings.read()
         config = settings['model_config']
         unlimited = bool(settings.get('unlimited_budget', False) or unlimited_budget_from_env())
+        billing = settings.get('billing') or {}
+        preferences = settings.get('preferences') or {}
         roles = [{'id': 'default', 'label': t('默认任务'), 'group': 'author', 'target': 'default', 'selection': config['default']}]
         names = {'planner': t('规划'), 'coder': t('代码编写'), 'supervisor': t('监督'), 'contract_review': t('需求审查'), 'summary': t('上下文整理'), 'subagent': t('子任务')}
         for identifier in ROLE_STAGES:
@@ -258,7 +1061,36 @@ class DesktopApplication:
         owned = set().union(*ROLE_STAGES.values())
         for stage in sorted(AGENT_STAGES - owned):
             roles.append({'id': 'stage:' + stage, 'stage': stage, 'label': stage_label(stage), 'group': 'review' if stage in REVIEW_STAGES else 'author', 'target': 'stage', 'selection': resolve_model_selection(config, stage)})
-        return {'workflow_version': WORKFLOW_VERSION, 'platform': platform.system(), 'defaults': {'max_seconds': Budget().max_seconds, 'max_tokens': 2000000, 'unlimited_budget': unlimited, 'source_loader': 'forge', 'target_loader': 'neoforge'}, 'model_config': config, 'roles': roles, 'environment': self.environment(), 'recent_runs': self.state.recent()}
+        default_max_seconds = int(round(float(billing.get('default_max_hours', 4.0)) * 3600)) if billing.get('default_max_hours') else Budget().max_seconds
+        default_max_tokens = int(billing.get('default_max_tokens', 5000000)) if billing.get('default_max_tokens') else 2000000
+        from .ui_server.projection import DESKTOP_CAPABILITIES
+        return {
+            'mode': 'desktop',
+            'auth_state': 'authenticated',
+            'capabilities': dict(DESKTOP_CAPABILITIES),
+            'app_version': '2.0.0',
+            'workflow_version': WORKFLOW_VERSION,
+            'platform': platform.system(),
+            'data_root': str(self.state.root),
+            'defaults': {
+                'max_seconds': default_max_seconds,
+                'max_tokens': default_max_tokens,
+                'unlimited_budget': unlimited,
+                'source_loader': 'forge',
+                'target_loader': 'neoforge',
+                'max_parallel_coders': preferences.get('max_parallel_coders', 3),
+                'default_workspace_mode': preferences.get('default_workspace_mode', 'git_worktree'),
+                'validation_scope': 'full',
+            },
+            'model_config': config,
+            'billing': billing,
+            'preferences': preferences,
+            'remote_monitor': self.remote_monitor.status(),
+            'cache_summary': self._cache_summary(),
+            'roles': roles,
+            'environment': self.environment(),
+            'recent_runs': self.state.recent(),
+        }
 
     def _resolve_create_unlimited(self, body):
         if 'unlimited_budget' in body:
@@ -274,7 +1106,7 @@ class DesktopApplication:
         return False
 
     def create_run(self, body):
-        allowed = {'operation_id', 'project_name', 'source_mode', 'local_source_token', 'source_repository', 'source_revision', 'source_minecraft', 'target_minecraft', 'source_loader', 'target_loader', 'source_loader_version', 'target_loader_version', 'max_seconds', 'max_tokens', 'unlimited_budget', 'model_config', 'max_parallel_coders', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed'}
+        allowed = {'operation_id', 'project_name', 'source_mode', 'local_source_token', 'source_repository', 'source_revision', 'source_minecraft', 'target_minecraft', 'source_loader', 'target_loader', 'source_loader_version', 'target_loader_version', 'max_seconds', 'max_tokens', 'unlimited_budget', 'model_config', 'max_parallel_coders', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed', 'validation_scope', 'workflow_mode', 'start_stage'}
         if set(body) - allowed:
             raise ValueError(t('不支持的项目参数：{fields}', fields=', '.join(sorted(set(body) - allowed))))
         name = body.get('project_name')
@@ -288,9 +1120,21 @@ class DesktopApplication:
         ):
             raise ValueError(t('远程模式不接受本地目录参数。'))
         unlimited = self._resolve_create_unlimited(body)
+        preferences = (self.model_settings.read().get('preferences') or {})
+        default_parallel = preferences.get('max_parallel_coders', 3)
+        validation_scope = body.get('validation_scope', 'full')
+        if validation_scope not in {'full', 'compile_package'}:
+            raise ValueError(t('验证范围须为 full 或 compile_package。'))
+        start_stage = body.get('start_stage')
+        workflow_mode = body.get('workflow_mode') or ('artifact_verification' if start_stage in {'delivery', 'artifact_verification'} else 'migration')
+        if workflow_mode not in {'migration', 'artifact_verification'}:
+            raise ValueError(t('工作流模式须为 migration 或 artifact_verification。'))
+        if workflow_mode == 'artifact_verification':
+            validation_scope = 'full'
         params = {**body, 'project_name': name.strip(), 'source_mode': body.get('source_mode', 'remote'),
                   'source_loader': body.get('source_loader', 'forge'), 'target_loader': body.get('target_loader', 'neoforge'),
-                  'max_parallel_coders': body.get('max_parallel_coders', 3),
+                  'max_parallel_coders': body.get('max_parallel_coders', default_parallel),
+                  'validation_scope': validation_scope, 'workflow_mode': workflow_mode,
                   'model_config': validate_model_config(body.get('model_config'))}
         if unlimited:
             params['unlimited_budget'] = True
@@ -359,12 +1203,18 @@ class DesktopApplication:
             raise ValueError(t('并行代码任务数须为 1–16。'))
         mod_id = detected.get('mod_id') or re.sub(r'[^a-z0-9_]', '_', repository.lower()).strip('_') or 'modport_project'
         identity_notice = None if detected.get('mod_id') else '未识别到源码中的 mod_id 字面量。本次暂用规范化仓库名称 ' + mod_id + '；项目显示名称独立保存，实际源码身份仍由迁移源码读取确认。'
+        validation_scope = body.get('validation_scope', 'full')
+        start_stage = body.get('start_stage')
+        workflow_mode = body.get('workflow_mode') or ('artifact_verification' if start_stage in {'delivery', 'artifact_verification'} else 'migration')
+        if workflow_mode == 'artifact_verification':
+            validation_scope = 'full'
         request = MigrationRequest(mod_id=mod_id, source_repository=source_repository, source_revision=revision,
                                    source_minecraft=body.get('source_minecraft'), target_minecraft=body.get('target_minecraft'),
                                    source_loader=body.get('source_loader', 'forge'), target_loader=body.get('target_loader', 'neoforge'),
                                    source_loader_version=body.get('source_loader_version') or None, target_loader_version=body.get('target_loader_version') or None,
                                    skill_store=str(configured_path(os.environ.get('MODPORT_SKILL_STORE') or self.state.root / 'migration-skills')),
-                                   budget=budget, max_parallel_coders=parallel)
+                                   budget=budget, max_parallel_coders=parallel,
+                                   validation_scope=validation_scope, workflow_mode=workflow_mode)
         request.validate()
         if request.source_loader not in {'forge', 'neoforge', 'fabric'} or request.target_loader not in {'forge', 'neoforge', 'fabric'}:
             raise ValueError(t('加载器须为 Forge、NeoForge 或 Fabric。'))
@@ -469,15 +1319,81 @@ class DesktopApplication:
         return {key: status[key] for key in ('id', 'project_name', 'status')}
 
     def setup(self, body):
-        if set(body) != {'action'} or body['action'] not in {'prepare_workspace', 'check_environment'}:
+        allowed_actions = {'prepare_workspace', 'check_environment', 'install_java_modport', 'install_java_global'}
+        if not isinstance(body, dict) or 'action' not in body or (set(body) - {'action', 'mirror'}) or body['action'] not in allowed_actions:
             raise ValueError(t('不支持此环境准备操作。'))
-        if body['action'] == 'prepare_workspace':
+        action = body['action']
+        mirror = body.get('mirror', 'auto')
+        if mirror not in {'auto', 'tuna', 'adoptium'}:
+            raise ValueError(t('不支持的 Java 安装参数。'))
+        if action == 'prepare_workspace':
             for name in ['instances', 'supervision', 'cache']:
                 path = self.state.root / name
                 if path.is_symlink():
                     raise ValueError(t('工作目录不能是符号链接。'))
                 path.mkdir(exist_ok=True, mode=0o700)
-        return {'message': t('工作目录已准备。') if body['action'] == 'prepare_workspace' else t('环境检查已完成。'), 'environment': self.environment()}
+            return {'message': t('工作目录已准备。'), 'environment': self.environment()}
+        if action in {'install_java_modport', 'install_java_global'}:
+            from .java_installer import install_java_runtime
+
+            scope = 'modport' if action == 'install_java_modport' else 'global'
+            try:
+                outcome = install_java_runtime(
+                    self.state.root,
+                    scope=scope,
+                    mirror=mirror,
+                    locale=current_language(),
+                    which_fn=shutil.which,
+                    lock_blocking=False,
+                )
+            except BlockingIOError as error:
+                raise RuntimeError(t('已有另一个安装进程正在运行，请等待其完成后重试。')) from error
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                subprocess.SubprocessError,
+                zipfile.BadZipFile,
+                tarfile.TarError,
+                http.client.HTTPException,
+            ) as error:
+                raise RuntimeError(t('自动安装 JDK 失败：{detail}', detail=error)) from error
+            detail = outcome.runtime.display_detail(custom_tag=t('自定义'))
+            if outcome.reused_existing:
+                msg = t('检测到本机已安装 Java，已直接复用：{detail}', detail=detail)
+            elif scope == 'modport':
+                msg = t('Java 21 已安装到 ModPort 目录：{detail}', detail=detail)
+            else:
+                msg = t('Java 21 已安装到当前用户全局目录：{detail}', detail=detail)
+            return {'message': msg, 'environment': self.environment()}
+        return {'message': t('环境检查已完成。'), 'environment': self.environment()}
+
+    def configure_local_java(self, body):
+        if not isinstance(body, dict) or set(body) != {'path'} or not isinstance(body.get('path'), str):
+            raise ValueError(t('不支持的本地 JDK 目录参数。'))
+        from .java_installer import configure_local_java_home
+
+        try:
+            runtime = configure_local_java_home(self.state.root, body['path'])
+        except ValueError as error:
+            raw = str(error)
+            if 'does not exist' in raw:
+                raise ValueError(t('所选目录不存在或不是有效目录。')) from error
+            if 'JRE without javac' in raw:
+                raise ValueError(t('所选目录仅包含 JRE（缺少 javac），请选择完整的 JDK 目录。')) from error
+            if 'does not contain bin/java' in raw:
+                raise ValueError(t('所选目录中未找到有效的 JDK（需要 bin/java 与 bin/javac）。')) from error
+            raise ValueError(raw) from error
+        self.java_installer.reset_for_manual_selection()
+        detail = runtime.display_detail(custom_tag=t('自定义'))
+        return {
+            'cancelled': False,
+            'java_home': str(runtime.java_home),
+            'major': runtime.major,
+            'detail': detail,
+            'message': t('已绑定本地 JDK：{detail}', detail=detail),
+            'environment': self.environment(),
+        }
 
     def request(self, method, path, body=None):
         if method not in {'GET', 'POST'} or not isinstance(path, str) or '?' in path or '#' in path or '%' in path:
@@ -528,19 +1444,98 @@ class DesktopApplication:
             raise KeyError(path)
         if method == 'GET' and path == '/api/bootstrap':
             return self.bootstrap()
+        if method == 'GET' and path == '/api/runs':
+            return {'runs': self.state.recent()}
         if method == 'GET' and path == '/api/model-settings':
             return self.model_settings.read()
         if method == 'GET' and path == '/api/budget-settings':
             return {'unlimited_budget': bool(self.model_settings.read().get('unlimited_budget', False) or unlimited_budget_from_env())}
+        if method == 'GET' and path == '/api/usage-summary':
+            return self.state.usage_summary(days=7)
+        if method == 'GET' and path == '/api/remote-monitor':
+            return self.remote_monitor.status()
+        if method == 'GET' and path == '/api/setup/java':
+            return self.java_installer.status()
         if method == 'POST':
             if not isinstance(body, dict):
                 raise ValueError(t('请求必须是 JSON 对象。'))
             if path == '/api/model-settings':
                 with self._settings_lock:
                     return self.model_settings.save(body)
+            if path == '/api/model-settings/probe':
+                allowed_probe = {'provider_id', 'base_url', 'api_type', 'api_key'}
+                if set(body) - allowed_probe:
+                    raise ValueError(t('不支持的连接测试参数。'))
+                provider_id = body.get('provider_id')
+                supplied_key = body.get('api_key')
+                eff_key = supplied_key.strip() if isinstance(supplied_key, str) and supplied_key.strip() else (
+                    self.model_settings.resolve_provider_key(provider_id) if isinstance(provider_id, str) and provider_id else None
+                )
+                return _probe_provider_endpoint(
+                    base_url=str(body.get('base_url') or ''),
+                    api_type=str(body.get('api_type') or 'openai-compatible'),
+                    api_key=eff_key,
+                )
             if path == '/api/budget-settings':
                 with self._settings_lock:
                     return self.model_settings.save_budget_settings(body)
+            if path == '/api/billing-settings':
+                with self._settings_lock:
+                    return self.model_settings.save_billing_settings(body)
+            if path == '/api/billing-settings/fetch-prices':
+                allowed_fp = {'models', 'force_refresh'}
+                if set(body) - allowed_fp:
+                    raise ValueError(t('不支持的单价查询参数。'))
+                from .model_pricing import fetch_model_prices
+                raw_models = body.get('models')
+                if raw_models is None:
+                    saved = self.model_settings.read()
+                    lookup_items = [
+                        {
+                            'key': f"{p['id']}/{m['id']}",
+                            'provider_id': p['id'],
+                            'model_id': m['id'],
+                            'base_url': p.get('base_url'),
+                        }
+                        for p in saved.get('providers', [])
+                        for m in p.get('models', [])
+                    ]
+                else:
+                    if not isinstance(raw_models, list) or len(raw_models) > 256:
+                        raise ValueError(t('单价查询模型列表格式不正确。'))
+                    lookup_items = []
+                    for entry in raw_models:
+                        if not isinstance(entry, dict):
+                            raise ValueError(t('单价查询模型列表格式不正确。'))
+                        lookup_items.append({
+                            'key': str(entry.get('key') or ''),
+                            'provider_id': str(entry.get('provider_id') or ''),
+                            'model_id': str(entry.get('model_id') or ''),
+                            'base_url': str(entry.get('base_url') or '') or None,
+                        })
+                return fetch_model_prices(lookup_items, force_refresh=bool(body.get('force_refresh', False)))
+            if path == '/api/preferences':
+                with self._settings_lock:
+                    return self.model_settings.save_preferences(body)
+            if path == '/api/remote-monitor':
+                allowed_rm = {'action', 'host', 'port'}
+                if set(body) - allowed_rm:
+                    raise ValueError(t('不支持的远程监控参数。'))
+                action = body.get('action')
+                prefs = self.model_settings.read().get('preferences') or {}
+                if action == 'start':
+                    host = body.get('host') or prefs.get('remote_monitor_host', '127.0.0.1')
+                    port = body.get('port') if 'port' in body else prefs.get('remote_monitor_port', 8740)
+                    return self.remote_monitor.start(host=host, port=port)
+                if action == 'stop':
+                    return self.remote_monitor.stop()
+                if action == 'regenerate_token':
+                    return self.remote_monitor.regenerate_token()
+                raise ValueError(t('不支持的远程监控操作。'))
+            if path == '/api/cache/prune':
+                if body:
+                    raise ValueError(t('缓存清理不接受额外参数。'))
+                return self.prune_cache()
             if path == '/api/local-source':
                 # Native main process only: excluded from the renderer's API allowlist.
                 if set(body) != {'path'}:
@@ -554,6 +1549,43 @@ class DesktopApplication:
                 return {'token': token, 'display_path': inspected['path'], 'name': inspected['name'],
                         'detected': detect_versions(inspected['documents']), **warning_display(inspected['warnings']),
                         'git': git_reason_display(inspected['git'])}
+            if path == '/api/local-java':
+                # Native main process only: excluded from the renderer's API allowlist.
+                return self.configure_local_java(body)
+            if path == '/api/setup/java/start':
+                allowed_java = {'scope', 'mirror', 'replace_active'}
+                if set(body) - allowed_java or 'scope' not in body:
+                    raise ValueError(t('不支持的 Java 安装参数。'))
+                replace_active = body.get('replace_active', False)
+                if type(replace_active) is not bool:
+                    raise ValueError(t('不支持的 Java 安装参数。'))
+                started, status = self.java_installer.start(
+                    scope=body['scope'],
+                    mirror=body.get('mirror', 'auto'),
+                    locale=current_language(),
+                    replace_active=replace_active,
+                )
+                msg = t('已开始在后台安装 JDK 21。') if started else t('JDK 21 安装已在后台进行中。')
+                return {
+                    'started': started,
+                    'message': msg,
+                    'java_install': status,
+                    'environment': self.environment(),
+                }
+            if path == '/api/setup/java/cancel':
+                if body:
+                    raise ValueError(t('不支持的 Java 安装参数。'))
+                return self.java_installer.cancel()
+            if path == '/api/setup/java/clear-custom':
+                if body:
+                    raise ValueError(t('不支持的 Java 安装参数。'))
+                from .java_installer import clear_configured_java_home
+
+                clear_configured_java_home(self.state.root)
+                return {
+                    'message': t('已清除自定义 JDK 配置，恢复自动检测。'),
+                    'environment': self.environment(),
+                }
             if path == '/api/repository':
                 if set(body) - {'repository', 'revision'}:
                     raise ValueError(t('Unsupported repository parameters'))
@@ -570,6 +1602,9 @@ class DesktopApplication:
                 return self.create_run(body)
             if path == '/api/setup':
                 return self.setup(body)
+        artifact_match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})/artifact/([A-Za-z0-9_.-]{1,120})', path)
+        if artifact_match and method == 'GET':
+            return self.state.read_run_artifact(artifact_match.group(1), artifact_match.group(2))
         match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})(?:/(chat|cancel|rework))?', path)
         if not match:
             raise KeyError(t('Unknown application endpoint'))
@@ -607,6 +1642,7 @@ class DesktopApplication:
                 return localize_run_display(self.state.status(instance_id))
         if method == 'POST' and action == 'cancel' and set(body) == {'confirmed'} and body['confirmed'] is True:
             from .atomic_resource import hold_flock
+            from .native_projection import read_run_snapshot_readonly
             from .operations import MigrationOperations
             operations = self.operations or MigrationOperations()
             with FileLock(self.state.root / f'control-{instance_id}.lock'):
@@ -625,6 +1661,9 @@ class DesktopApplication:
                         self.state.abandon_preparation(instance_id)
                         return localize_run_display(self.state.status(instance_id))
                 header = read_json(root / 'run.json')
+                cur_obs = read_run_snapshot_readonly(root, header['run_id'])
+                if cur_obs.get('state') != 'succeeded':
+                    self.supervisor.suppress_watchdog(instance_id, reason='user_cancelled')
                 run = operations.cancel(root, header['run_id'])
                 snap_state = (run.snapshot or {}).get('state') if isinstance(run.snapshot, dict) else None
                 if snap_state != 'succeeded':
@@ -639,119 +1678,73 @@ class DesktopApplication:
         raise ValueError(t('Unsupported lifecycle request'))
 
 
-class DesktopServer(ThreadingHTTPServer):
-    # Accepted mutations belong to the service even after an HTTP disconnect.
-    # server_close waits for their completion before the native shell exits.
-    daemon_threads = False
-    allow_reuse_address = False
-
-    def server_close(self):
-        try:
-            super().server_close()
-        finally:
-            github = getattr(self.application, 'github', None)
-            if github is not None:
-                github.close()
+class DesktopServer:
+    """Compatibility loopback server delegating to the unified FastAPI + Uvicorn ui_server."""
 
     def __init__(self, address, application, token):
         if address[0] != '127.0.0.1' or not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{64}', token):
             raise ValueError('desktop service requires IPv4 loopback and a random 32-byte token')
+        from .ui_server.app import UvicornServerHandle, create_app
+
         self.application = application
         self.token = token
-        self.slots = threading.BoundedSemaphore(16)
-        super().__init__(address, DesktopHandler)
+        app = create_app(mode='desktop', application=application, token=token)
 
-    def process_request(self, request, client_address):
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self.slots.release()
-            raise
+        def _cleanup():
+            java_installer = getattr(application, 'java_installer', None)
+            if java_installer is not None:
+                java_installer.shutdown()
+            remote_monitor = getattr(application, 'remote_monitor', None)
+            if remote_monitor is not None:
+                remote_monitor.stop()
+            github = getattr(application, 'github', None)
+            if github is not None:
+                github.close()
 
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self.slots.release()
+        self._handle = UvicornServerHandle(
+            app,
+            address[0],
+            address[1],
+            allow_reuse_address=False,
+            install_signals=False,
+            on_close=_cleanup,
+        )
+        self.server_address = self._handle.server_address
+        self.server_port = self._handle.server_port
 
+    def _cleanup_application(self):
+        application = getattr(self, 'application', None)
+        java_installer = getattr(application, 'java_installer', None)
+        if java_installer is not None:
+            java_installer.shutdown()
+        remote_monitor = getattr(application, 'remote_monitor', None)
+        if remote_monitor is not None:
+            remote_monitor.stop()
+        github = getattr(application, 'github', None)
+        if github is not None:
+            github.close()
 
-class DesktopHandler(BaseHTTPRequestHandler):
-    server_version = 'ModPortDesktop'
-    sys_version = ''
+    def serve_forever(self, poll_interval=0.25):
+        return self._handle.serve_forever(poll_interval=poll_interval)
 
-    def setup(self):
-        self.request.settimeout(10)
-        super().setup()
+    def shutdown(self):
+        handle = getattr(self, '_handle', None)
+        if handle is not None:
+            return handle.shutdown()
+        return None
 
-    def log_message(self, *args):
-        pass
+    def server_close(self):
+        handle = getattr(self, '_handle', None)
+        if handle is not None:
+            return handle.server_close()
+        self._cleanup_application()
+        return None
 
-    def reply(self, code, data, content_type='application/json; charset=utf-8'):
-        payload = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8')
-        if len(payload) > MAX_RESPONSE:
-            code, payload = 503, json.dumps({'error': t('Application response exceeds its limit')}, ensure_ascii=False).encode('utf-8')
-        self.send_response(code)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(payload)))
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-        self.end_headers()
-        self.wfile.write(payload)
+    def __enter__(self):
+        return self
 
-    def handle_api(self):
-        # Each handler thread owns its language; concurrent requests cannot
-        # change one another's labels or validation feedback.
-        with language_scope(request_language(self.headers.get('Accept-Language'))):
-            self._handle_api()
-
-    def _handle_api(self):
-        expected_host = f'127.0.0.1:{self.server.server_address[1]}'
-        if self.headers.get('Host') != expected_host or self.headers.get('Origin') not in (None, 'http://' + expected_host) or self.headers.get('Sec-Fetch-Site') == 'cross-site':
-            self.reply(403, {'error': t('请求来源不正确。')})
-            return
-        supplied = self.headers.get('Authorization', '')
-        if len(supplied) > 100 or not hmac.compare_digest(supplied.encode('utf-8'), ('Bearer ' + self.server.token).encode('ascii')):
-            self.reply(401, {'error': t('Application authentication required')})
-            return
-        try:
-            body = None
-            if self.command == 'POST':
-                if self.headers.get('Transfer-Encoding') or self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
-                    self.reply(415, {'error': t('请求须使用 JSON。')})
-                    return
-                length = int(self.headers.get('Content-Length', '0'))
-                body_limit = 2 * 1024 * 1024 if self.path.startswith('/api/wiki/contributions/') else MAX_BODY
-                if length <= 0 or length > body_limit:
-                    self.reply(413, {'error': t('请求大小不正确。')})
-                    return
-                raw = self.rfile.read(length)
-                if len(raw) != length:
-                    raise ValueError(t('Incomplete request body'))
-                body = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(t('JSON numbers must be finite'))))
-            data = self.server.application.request(self.command, self.path, body)
-            self.reply(200, data)
-        except KeyError:
-            self.reply(404, {'error': t('实例或接口不存在。')})
-        except (BrokenPipeError, ConnectionResetError):
-            # The accepted operation has completed; a disconnected renderer
-            # cannot receive a reply and does not require another response.
-            return
-        except (ValueError, TypeError) as error:
-            self.reply(400, {'error': validation_message(error)})
-        except (OSError, RuntimeError, subprocess.TimeoutExpired, socket.timeout) as error:
-            self.reply(503, {'error': str(error)})
-        except Exception:
-            self.reply(503, {'error': t('本机服务无法完成此请求，请查看实例诊断。')})
-
-    def do_GET(self):
-        self.handle_api()
-
-    def do_POST(self):
-        self.handle_api()
+    def __exit__(self, exc_type, exc, tb):
+        self.server_close()
 
 
 @click.command(
@@ -761,26 +1754,12 @@ class DesktopHandler(BaseHTTPRequestHandler):
 @click.option('--data-root', required=True)
 @click.option('--token-stdin', is_flag=True, required=True)
 def _cli(data_root: str, token_stdin: bool) -> int:
-    del token_stdin
-    root = Path(data_root)
-    if not root.is_absolute():
-        raise click.UsageError('--data-root must be absolute')
-    token = sys.stdin.readline(129).strip()
-    application = DesktopApplication(root)
-    with DesktopServer(('127.0.0.1', 0), application, token) as server:
-        def close_with_parent():
-            # Only the inherited native-shell pipe controls service shutdown.
-            # EOF stops admission; accepted requests drain via server_close.
-            while sys.stdin.buffer.read(4096):
-                pass
-            server.shutdown()
-        threading.Thread(target=close_with_parent, name='desktop-parent-pipe', daemon=True).start()
-        print(json.dumps({'port': server.server_address[1]}), flush=True)
-        try:
-            server.serve_forever(poll_interval=.25)
-        except KeyboardInterrupt:
-            pass
-    return 0
+    from .ui_server.__main__ import main as ui_server_main
+
+    args = ['--mode', 'desktop', '--data-root', data_root]
+    if token_stdin:
+        args.append('--token-stdin')
+    return ui_server_main(args)
 
 
 def main(argv=None):

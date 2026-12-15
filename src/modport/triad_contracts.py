@@ -170,6 +170,8 @@ TARGET_VERIFY_OUT_SCHEMA = _obj(
         "forbidden_imports": S_LIST,
         "loaded_mods": S_LIST,
         "reached_title": B_T,
+        "probe_source": S_ANY,
+        "probe_unverified_checks": S_LIST,
     },
 )
 PROBE_PREPARE_OUT_SCHEMA = _obj(
@@ -229,12 +231,18 @@ DEV_SUBWF_OUT_SCHEMA = _obj({
 })
 BUILD_OR_DEV_SCHEMA: dict[str, Any] = {"anyOf": [DEV_SUBWF_OUT_SCHEMA, INTEGRATE_BUILD_OUT_SCHEMA]}
 JAR_META_SCHEMA = _obj({"name": S_NE, "relative_path": S_NE, "size_bytes": I_NN})
-DELIVERY_OUT_SCHEMA = _obj({
-    "status": {"type": "string", "enum": ["succeeded", "unverified"]},
-    "hard_gates_status": {"type": "string", "const": "passed"},
-    "acceptance_status": {"type": "string", "const": "unverified"},
-    "jars": {"type": "array", "items": JAR_META_SCHEMA, "minItems": 1},
-})
+DELIVERY_OUT_SCHEMA = _obj(
+    {
+        "status": {"type": "string", "enum": ["succeeded", "unverified"]},
+        "hard_gates_status": {"type": "string", "const": "passed"},
+        "acceptance_status": {"type": "string", "const": "unverified"},
+        "jars": {"type": "array", "items": JAR_META_SCHEMA, "minItems": 1},
+    },
+    opt={
+        "probe_source": S_ANY,
+        "probe_unverified_checks": S_LIST,
+    },
+)
 ARTIFACT_REPORT_OUT_SCHEMA = _obj({"status": S_NE, "hard_gates_status": S_NE, "acceptance_status": {"type": "string", "const": "unverified"}})
 SKILL_LOOKUP_OUT_SCHEMA = _obj({"requested_kinds": S_LIST, "reusable_kinds": S_LIST, "identities": {"type": "object"}})
 SKILL_DIFF_OUT_SCHEMA = _obj({"kind": {"type": "string", "enum": ["platform", "java"]}, "skill_id": S_NE, "rule_count": I_NN})
@@ -497,7 +505,7 @@ STEP_SPECS: dict[str, dict[str, Any]] = {
 MODPORT_AGENT_SPEC: dict[str, Any] = {
     "version": 1,
     "defaults": {
-        "runtime": {"name": "bash", "model": "bailian/deepseek-v4-flash-0731", "reasoning": "xhigh"},
+        "runtime": {"name": "durable", "model": "bailian/deepseek-v4-flash-0731", "reasoning": "xhigh"},
         "session": {"mode": "keyed"},
         "concurrency": {"application": 8},
         "files": {"mode": "tools", "read": ["."], "write": ["."]},
@@ -549,7 +557,7 @@ MODPORT_AGENT_SPEC: dict[str, Any] = {
             "session_mode": "keyed",
         },
         "code_review": {
-            "prompt_text": "Review target build, alignment, probe reports, and migrated code; call submit_decision with action ok or rework.",
+            "prompt_text": "Review target build, alignment, probe reports, and migrated code; call decide with action ok or rework.",
             "input": {"schema": _obj({"build": INTEGRATE_BUILD_OUT_SCHEMA, "verify": TARGET_VERIFY_OUT_SCHEMA}, opt={"coders": {"type": "array", "items": CODER_OUT_SCHEMA}, "candidate": CODER_OUT_SCHEMA, "base_commit": {}})},
             "output": {"schema": DECISION_SCHEMA, "declared": {"code_review_report": {"path": ".modport/code-review.json", "required": False}}},
             "consumed_artifacts": {
@@ -582,7 +590,7 @@ MODPORT_AGENT_SPEC: dict[str, Any] = {
             "session_mode": "keyed",
         },
         "skill_review": {
-            "prompt_text": "Review migration skill archive and manifest; call submit_decision with action ok or rework.",
+            "prompt_text": "Review migration skill archive and manifest; call decide with action ok or rework.",
             "input": {"schema": _obj({"candidate": SKILL_DIFF_OUT_SCHEMA, "lookup": SKILL_LOOKUP_OUT_SCHEMA, "kind": {"type": "string", "enum": ["platform", "java"]}})},
             "output": {"schema": DECISION_SCHEMA, "declared": {"skill_review_report": {"path": "review.json", "required": False}}},
             "consumed_artifacts": {

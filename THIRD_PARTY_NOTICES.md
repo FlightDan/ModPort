@@ -16,7 +16,7 @@ adaptation. Upstream license locations were checked on 2026-10-06.
 
 ## Runtime dependencies
 
-`dispatcher-sdk==0.9.0.dev1` is a separate Apache-2.0 project.
+`dispatcher-sdk==0.9.0.dev2` is a separate Apache-2.0 project.
 
 > Agent Dispatcher SDK\
 > Copyright 2026 The Agent Dispatcher Authors\
@@ -31,17 +31,24 @@ ModPort also declares open-source Python runtime dependencies installed from
 PyPI wheels under their respective upstream permissive terms: `pydantic` (MIT),
 `click` (BSD-3-Clause), `httpx` (BSD-3-Clause), `packaging` (Apache-2.0 OR
 BSD-2-Clause), `psutil` (BSD-3-Clause), `tree-sitter` (MIT),
-`tree-sitter-java` (MIT), `tree-sitter-kotlin` (MIT), and `tomli` (MIT, on
-Python < 3.11).
+`tree-sitter-java` (MIT), `tree-sitter-kotlin` (MIT), `fastapi` (MIT),
+`uvicorn` (BSD-3-Clause), and `tomli` (MIT, on Python < 3.11).
 
-## Desktop runtimes
+## Frontend and desktop shell
 
-Desktop bundles additionally contain Electron, Python and OpenCode, each under
-its own upstream terms. Preserve the license and third-party notice files
-shipped in their official runtime archives. The desktop assembly script also
-copies the supplied OpenCode license into `licenses/OpenCode-LICENSE.txt`.
-The complete runtime archives, including their notices, must accompany a
-binary distribution. ModPort's license does not relicense these runtimes.
+The unified UI bundle (`src/modport/ui_static/`) is built from `frontend/` using
+open-source JavaScript/TypeScript packages (including React, React Flow, Dagre,
+Radix UI, TanStack Query, i18next, Lucide, Tailwind CSS, and IBM Plex fonts under
+their respective MIT / OFL-1.1 licenses).
+
+Desktop bundles use Tauri v2 (Apache-2.0 OR MIT) with the host OS WebView
+(WebKitGTK on Linux, WebView2 on Windows, WKWebView on macOS), and additionally
+contain embedded Python and optionally OpenCode, each under its own upstream
+terms. Preserve the license and third-party notice files shipped in their
+official runtime archives. The desktop assembly script also copies the supplied
+OpenCode license into `licenses/OpenCode-LICENSE.txt`. The complete runtime
+archives, including their notices, must accompany a binary distribution.
+ModPort's license does not relicense these runtimes.
 
 Runtime download inputs and build requirements are documented in
 [docs/BUILDING.md](docs/BUILDING.md). A source-only ModPort distribution does

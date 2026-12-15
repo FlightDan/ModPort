@@ -23,8 +23,6 @@ ModPort is an AI-agent-powered tool for migrating Minecraft mods from Forge to N
 
 ## Getting started
 
-### Desktop: download, configure, and start a migration
-
 Windows and Linux users can download the desktop bundle for their platform from **[GitHub Releases](https://github.com/FlightDan/ModPort/releases)**.
 
 | Platform | How to start |
@@ -32,7 +30,7 @@ Windows and Linux users can download the desktop bundle for their platform from 
 | Windows | Extract the package to a local folder and run `ModPort.exe` |
 | Linux | Extract the package to a local folder and run `./ModPort` |
 
-The desktop bundle includes Python and Dispatcher SDK (using the embedded `BashHarnessAdapter` by default; OpenCode is optional). You will also need **Git, a JDK suitable for your project version, and access to a model service**. Linux project execution requires bubblewrap; client tests also require Xvfb. The environment check will point out missing dependencies.
+The desktop bundle includes Python and Dispatcher SDK (using the embedded `DurableAgentRuntime` by default; OpenCode is optional). You will also need **Git, a JDK suitable for your project version, and access to a model service**. Linux project execution requires bubblewrap; client tests also require Xvfb. The environment check will point out missing dependencies.
 
 1. **Configure a model.** Open “Configure Models” in the top-right corner and enter the API address, key, and model. You can choose separate models for complex tasks and routine coding, or use one model for both.
 2. **Choose a project.** Provide the source repository and a branch, tag, or commit, or choose a local source directory. Confirm the source and target versions, then choose a development workspace.
@@ -40,117 +38,7 @@ The desktop bundle includes Python and Dispatcher SDK (using the embedded `BashH
 
 The interface supports Simplified Chinese and English, and you can switch languages at any time from the top-right corner. The desktop app supervises migrations through systemd on Linux or Task Scheduler on Windows. Once a background task has started successfully, closing the window does not cancel it; reopen the app to check its progress. See the [desktop documentation](docs/DESKTOP.md) for environment requirements.
 
-Platform dependencies, background execution, and current verification limits are described in the [desktop documentation](docs/DESKTOP.md). A Windows package is available, while native startup, recovery, and sandbox behavior still need full verification. macOS testing is on the roadmap below.
-
-### CLI: start from a terminal
-
-The CLI is suited to terminal users, remote development, and scripts, and it also supports English and Simplified Chinese. First install **Python 3.10+, Git, and a JDK suitable for your project**, then follow the instructions for your platform.
-
-Install Dispatcher SDK `0.9.0.dev1` separately. See the [build guide](docs/BUILDING.md) for the required inputs.
-
-<details>
-<summary><strong>Linux installation</strong></summary>
-
-```bash
-git clone https://github.com/FlightDan/ModPort.git
-cd ModPort
-python3 -m venv .venv
-source .venv/bin/activate
-
-python -m pip install --upgrade pip "setuptools>=77" wheel
-git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
-python -m pip wheel --no-deps ./dispatcher-sdk -w .
-python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-python -m pip install -e .
-python -m pip check
-
-modport --lang en --help
-```
-
-Linux project execution also requires bubblewrap. Install Xvfb if you need to run client tests. The exact installation steps depend on your Linux distribution.
-
-</details>
-
-<details>
-<summary><strong>Windows installation (PowerShell)</strong></summary>
-
-```powershell
-git clone https://github.com/FlightDan/ModPort.git
-cd ModPort
-py -3 -m venv .venv
-
-.\.venv\Scripts\python.exe -m pip install --upgrade pip "setuptools>=77" wheel
-git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
-.\.venv\Scripts\python.exe -m pip wheel --no-deps ./dispatcher-sdk -w .
-.\.venv\Scripts\python.exe -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m pip check
-
-.\.venv\Scripts\modport.exe --lang en --help
-```
-
-For the `modport` commands below, use `.\.venv\Scripts\modport.exe` on Windows. Convert multiline Bash examples to a single line or use PowerShell backticks for line continuation.
-
-</details>
-
-After configuring your model service and credentials (the embedded `BashHarnessAdapter` is used by default; `opencode-ai@1.19.6` is optional if you explicitly select the OpenCode adapter), inspect or adjust ModPort's model settings:
-
-```bash
-modport models show
-modport models set --role planner --model PROVIDER/MODEL --reasoning-effort EFFORT
-modport models set --role coder --model PROVIDER/MODEL --reasoning-effort EFFORT
-```
-
-Replace `PROVIDER/MODEL` and `EFFORT` with model identifiers and reasoning levels supported by your service. Model settings are saved when a migration starts; later changes apply to new migrations.
-
-**CLI preview** (English help output):
-
-```text
-$ modport --lang en status --help
-usage: modport status [-h] [--lang {en,zh-CN}] --run-dir RUN_DIR --run-id
-                      RUN_ID [--detail | --task-id TASK_ID]
-
-options:
-  -h, --help         show this help message and exit
-  --lang {en,zh-CN}  interface language (en or zh-CN); manual selection is remembered
-  --run-dir RUN_DIR
-  --run-id RUN_ID
-  --detail           read the full Run snapshot; may require a bounded database backup
-  --task-id TASK_ID  read the latest SDK attempt for one task without expanding the whole Run
-```
-
-<details>
-<summary><strong>Start a migration</strong></summary>
-
-This is a Bash argument template. Replace the repository, revision, and version placeholders with values for your project:
-
-```bash
-modport run \
-  --mod-id examplemod \
-  --source-repository https://github.com/YOUR_NAME/YOUR_MOD.git \
-  --source-revision COMMIT_OR_TAG \
-  --source-minecraft SOURCE_MINECRAFT_VERSION \
-  --source-loader forge \
-  --source-loader-version SOURCE_FORGE_VERSION \
-  --source-java SOURCE_JAVA_VERSION \
-  --target-minecraft TARGET_MINECRAFT_VERSION \
-  --target-loader neoforge \
-  --target-loader-version TARGET_NEOFORGE_VERSION \
-  --target-java TARGET_JAVA_VERSION
-```
-
-Use `--max-seconds` to set the total time limit, `--max-tokens` to set the total token limit, `--max-agent-assignments` to set the agent assignment limit, and `--max-parallel-coders` to set the number of coding tasks that may run in parallel; for testing or local AI, pass `--unlimited-budget` (or set `MODPORT_UNLIMITED_BUDGET=1`) to remove total time, token, and agent call/turn caps while keeping rework-round and disk safety guards. The default verification scope is `full`. Choosing `--validation-scope compile_package` only builds the package; game behavior remains unverified.
-
-Use the Run directory and ID returned at startup to check its status:
-
-```bash
-modport status --run-dir /path/to/run --run-id RUN_ID
-modport status --run-dir /path/to/run --run-id RUN_ID --detail
-```
-
-Use `resume`, `cancel`, and `recover` to continue, cancel, or recover a Run. See `modport <command> --help` for the arguments. To change the interface language, use `--lang en` or `--lang zh-CN`.
-
-</details>
+Platform dependencies, background execution, and current verification limits are described in the [desktop documentation](docs/DESKTOP.md). A Windows package is available, while native startup, recovery, and sandbox behavior still need full verification. macOS testing is on the roadmap below. To build from source, see the [build guide](docs/BUILDING.md).
 
 ## Real migration case
 
@@ -166,7 +54,7 @@ If you have used ModPort for a migration, you are welcome to share it here so mo
 
 A migration involves version research, dependency adaptation, code changes, and behavior verification. Some tasks are independent while others depend on earlier work. ModPort organizes these relationships into an executable workflow so agents can move forward within clearly defined scopes.
 
-**[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** manages execution and scheduling. ModPort handles the migration process, task context, and artifact handoffs, running agent tasks via the embedded `BashHarnessAdapter` by default (with an optional OpenCode adapter). Each coding task has its own agent, which can use subagents within its permissions and budget.
+**[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** manages execution and scheduling. ModPort handles the migration process, task context, and artifact handoffs, running agent tasks via the embedded `DurableAgentRuntime` by default (with an optional OpenCode adapter). Each coding task has its own agent, which can use subagents within its permissions and budget.
 
 | Area | What it does |
 | --- | --- |
@@ -185,30 +73,16 @@ Budgets, progress, and recovery records are maintained throughout execution. Bac
 - **Reusable migration knowledge.** Use migration rules, skills, and community Wiki research packs to provide version-specific context for new tasks. You can review research drafts and contribute them to the community. See [Wiki knowledge and contributions](docs/WIKI_KNOWLEDGE.md).
 - **Conflict repair and recovery.** When integration encounters an actual conflict, an agent works on it in an isolated workspace before returning to the original integration stage. Recovery after a driver or supervisor crash retains the original deadline and cumulative budget; the execution page shows scheduling state and observed process state separately.
 - **Deterministic hard gates and pending verification.** Host executes compilation/packaging, static manifest alignment, and generic NeoForge server/client probes directly; passing all gates marks `hard_gates_status: passed` while keeping `acceptance_status: unverified` and `pending_verification` items for custom gameplay semantics that still require manual verification.
-- **A read-only progress page.** Use `modport web` to view saved Runs remotely. See the details below for configuration.
+- **LAN / remote progress monitor.** Enable the built-in progress monitor from the desktop settings page to view saved Runs and submit rework from phones or other devices using a temporary token. See the details below for security guidance.
 
 <details>
-<summary><strong>Data locations and progress page</strong></summary>
+<summary><strong>Data locations and remote monitor security</strong></summary>
 
-By default, the CLI stores data in the current user's application data directory:
+By default, the desktop app stores data in the OS application data directory (Tauri `app_data_dir`); set `MODPORT_DESKTOP_DATA_ROOT` to override it. `MODPORT_DATA_ROOT`, `MODPORT_OUTPUT_ROOT`, and `MODPORT_SKILL_STORE` can also override the default data, Run, and migration skill directories. For testing or local AI, enable the global unlimited-budget toggle in desktop settings or set `MODPORT_UNLIMITED_BUDGET=1` (retaining rework-round and disk safety guards).
 
-| Platform | Default directory |
-| --- | --- |
-| Linux | `$XDG_DATA_HOME/modport` when the variable is an absolute path; otherwise `~/.local/share/modport` |
-| Windows | `%LOCALAPPDATA%\ModPort`; if unset, `%USERPROFILE%\AppData\Local\ModPort` |
-| macOS | `~/Library/Application Support/ModPort` (platform testing is pending) |
+Run data may contain source code, logs, private model settings, and migration results, so keep it in a private directory and do not sync it to public storage.
 
-`MODPORT_DATA_ROOT` overrides the application data directory. `MODPORT_OUTPUT_ROOT` and `MODPORT_SKILL_STORE` override the Run and migration skill directories, respectively. `MODPORT_UNLIMITED_BUDGET=1` enables the global unlimited-budget switch (retaining rework-round and disk safety guards). The desktop app uses Electron's user data directory; set `MODPORT_DESKTOP_DATA_ROOT` to override it.
-
-Run data may contain source code, logs, and migration results, so keep it in a private directory.
-
-Example: bind the read-only page to the local machine address:
-
-```bash
-modport web --host 127.0.0.1 --password-file /path/to/password-file
-```
-
-The page does not start, cancel, or retry migrations and does not call a model. For remote access, use a trusted reverse proxy or SSH tunnel instead of exposing unencrypted HTTP to an untrusted network.
+The built-in remote progress monitor physically isolates API-key mutations and project creation routes, allowing only progress observation and explicit rework submission. For remote access across networks, use a trusted HTTPS reverse proxy or SSH tunnel instead of exposing unencrypted HTTP to an untrusted network.
 
 </details>
 

@@ -1370,7 +1370,7 @@ class EscalationAuditIntegrationTests(unittest.TestCase):
                             tool_calls=[
                                 ToolCallRequest(
                                     id="tc-sup-retry",
-                                    name="submit_decision",
+                                    name="decide",
                                     arguments={"action": "retry", "reason": "transient build fault"},
                                 )
                             ],
@@ -1388,7 +1388,7 @@ class EscalationAuditIntegrationTests(unittest.TestCase):
                                 tool_calls=[
                                     ToolCallRequest(
                                         id=f"tc-rev-{rn}",
-                                        name="submit_decision",
+                                        name="decide",
                                         arguments={"action": "rework", "target": "coder[u1]", "instructions": f"rework #{rn}"},
                                     )
                                 ],
@@ -1396,7 +1396,7 @@ class EscalationAuditIntegrationTests(unittest.TestCase):
                         return ModelTurnResponse(
                             text="",
                             tool_calls=[
-                                ToolCallRequest(id="tc-rev-ok", name="submit_decision", arguments={"action": "ok"})
+                                ToolCallRequest(id="tc-rev-ok", name="decide", arguments={"action": "ok"})
                             ],
                         )
                     return ModelTurnResponse(text="", tool_calls=[])
@@ -1413,12 +1413,12 @@ class EscalationAuditIntegrationTests(unittest.TestCase):
                         tool_calls=[
                             ToolCallRequest(
                                 id=f"tc-w-{r}",
-                                name="file_write",
+                                name="write",
                                 arguments={"path": "src/u1/A.java", "content": f"class A {{ int r = {r}; }}\n"},
                             ),
                             ToolCallRequest(
                                 id=f"tc-rep-{r}",
-                                name="file_write",
+                                name="write",
                                 arguments={
                                     "path": ".modport/goal-reports/report.json",
                                     "content": json.dumps({"unit": "u1", "round_marker": f"ROUND_{r}", "touched_files": ["src/u1/A.java"]}),
@@ -1573,7 +1573,7 @@ class EscalationAuditIntegrationTests(unittest.TestCase):
                     if not tool_msgs:
                         return ModelTurnResponse(
                             text="",
-                            tool_calls=[ToolCallRequest(id="t1", name="file_list", arguments={"path": "."})],
+                            tool_calls=[ToolCallRequest(id="t1", name="ls", arguments={"path": "."})],
                             input_tokens=100,
                             output_tokens=20,
                         )
@@ -1599,7 +1599,7 @@ class EscalationAuditIntegrationTests(unittest.TestCase):
                 app.invoke("coder", {"unit": "u1"}, workspace=c_ws).wait(timeout=10.0)
             finally:
                 app.close()
-            self.assertNotIn("update_working_goal", captured["tools"])
+            self.assertNotIn("goal", captured["tools"])
             self.assertNotIn("budget_left:", captured["tool_content"])
 
 

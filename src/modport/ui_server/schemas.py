@@ -1,0 +1,797 @@
+"""Pydantic v2 API schemas for the unified ModPort desktop & web UI service."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ErrorResponse(BaseModel):
+    error: str
+
+
+class Capabilities(BaseModel):
+    view_runs: bool = True
+    rework_run: bool = True
+    view_artifacts: bool = True
+    view_messages: bool = True
+    create_run: bool = False
+    cancel_run: bool = False
+    chat_supervisor: bool = False
+    configure_providers: bool = False
+    configure_roles: bool = False
+    configure_billing: bool = False
+    configure_environment: bool = False
+    local_folder_picker: bool = False
+    open_workspace: bool = False
+    open_artifacts: bool = False
+    open_data_dir: bool = False
+    wiki_contribute: bool = False
+    remote_monitor_control: bool = False
+    app_updates: bool = False
+
+
+class JavaInstallStatus(BaseModel):
+    active: bool = False
+    state: Literal["idle", "running", "cancelling", "succeeded", "failed", "cancelled"] = "idle"
+    stage: Literal[
+        "idle",
+        "checking",
+        "resolving",
+        "downloading",
+        "extracting",
+        "verifying",
+        "configuring",
+        "succeeded",
+        "failed",
+        "cancelled",
+    ] = "idle"
+    scope: Literal["modport", "global"] | None = None
+    mirror_preference: Literal["auto", "tuna", "adoptium"] = "auto"
+    mirror_id: Literal["tuna", "adoptium"] | None = None
+    source_host: str | None = None
+    fallback_used: bool = False
+    attempt: int = 0
+    total_attempts: int = 0
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    percent: float | None = None
+    speed_bps: float | None = None
+    eta_seconds: float | None = None
+    elapsed_seconds: float = 0.0
+    extracted_entries: int = 0
+    total_entries: int | None = None
+    stalled: bool = False
+    message: str | None = None
+    error: str | None = None
+    error_stage: str | None = None
+    started_at: float | None = None
+    updated_at: float | None = None
+    finished_at: float | None = None
+
+
+class EnvironmentCheck(BaseModel):
+    id: str
+    label: str
+    ready: bool
+    detail: str
+    source: str | None = None
+    optional: bool | None = None
+    action: str | None = None
+    action_label: str | None = None
+    secondary_action: str | None = None
+    secondary_action_label: str | None = None
+
+
+class EnvironmentStatus(BaseModel):
+    ready: bool
+    checks: list[EnvironmentCheck] = Field(default_factory=list)
+    java_install: JavaInstallStatus | None = None
+
+
+class ModelSelectionBase(BaseModel):
+    model: str
+    reasoning_effort: str
+
+
+class ModelSelection(ModelSelectionBase):
+    fallback: ModelSelectionBase | None = None
+
+
+class ModelConfig(BaseModel):
+    default: ModelSelection
+    roles: dict[str, ModelSelection] = Field(default_factory=dict)
+    stages: dict[str, ModelSelection] = Field(default_factory=dict)
+
+
+class RoleEntry(BaseModel):
+    id: str
+    label: str
+    group: str
+    target: str
+    stage: str | None = None
+    selection: ModelSelection
+
+
+class ModelPriceTierSpec(BaseModel):
+    min_context_tokens: int = Field(ge=1, le=100_000_000)
+    input: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+    output: float = 0.0
+
+
+class ModelPriceSpec(BaseModel):
+    input: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+    output: float = 0.0
+    tiers: list[ModelPriceTierSpec] = Field(default_factory=list)
+
+
+class BillingSettings(BaseModel):
+    currency: Literal["USD", "CNY"] = "USD"
+    soft_alert_usd: float | None = 15.0
+    default_max_hours: float = 4.0
+    default_max_tokens: int = 5_000_000
+    prices: dict[str, ModelPriceSpec] = Field(default_factory=dict)
+
+
+class PreferencesSettings(BaseModel):
+    max_parallel_coders: int = 3
+    default_workspace_mode: Literal["git_worktree", "copy", "direct"] = "git_worktree"
+    watchdog_enabled: bool = True
+    remote_monitor_host: str = "127.0.0.1"
+    remote_monitor_port: int = 8740
+
+
+class RemoteMonitorStatus(BaseModel):
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8740
+    url: str | None = None
+    token: str | None = None
+
+
+class CacheSummary(BaseModel):
+    cache_bytes: int = 0
+    file_count: int = 0
+    probe_cache_versions: list[str] = Field(default_factory=list)
+
+
+class BootstrapDefaults(BaseModel):
+    max_seconds: int = 14400
+    max_tokens: int = 5_000_000
+    unlimited_budget: bool = False
+    source_loader: str = "forge"
+    target_loader: str = "neoforge"
+    max_parallel_coders: int = 3
+    default_workspace_mode: Literal["git_worktree", "copy", "direct"] = "git_worktree"
+    validation_scope: Literal["full", "compile_package"] = "full"
+
+
+class RunSummary(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    project_name: str
+    mod_id: str | None = None
+    status: str
+    source_minecraft: str | None = None
+    target_minecraft: str | None = None
+    source_loader: str | None = None
+    target_loader: str | None = None
+    branch: str | None = None
+    acceptance_status: str | None = None
+    created_at: float | None = None
+    updated_at: float | None = None
+    message_count: int = 0
+    last_message_at: float | None = None
+
+
+class RunListResponse(BaseModel):
+    runs: list[RunSummary] = Field(default_factory=list)
+
+
+class BootstrapResponse(BaseModel):
+    mode: Literal["desktop", "web"]
+    auth_state: Literal["authenticated", "login_required"]
+    capabilities: Capabilities
+    app_version: str = "2.0.0"
+    workflow_version: int = 1
+    platform: str | None = None
+    data_root: str | None = None
+    defaults: BootstrapDefaults | None = None
+    model_config_data: ModelConfig | None = Field(default=None, alias="model_config")
+    billing: BillingSettings | None = None
+    preferences: PreferencesSettings | None = None
+    remote_monitor: RemoteMonitorStatus | None = None
+    cache_summary: CacheSummary | None = None
+    roles: list[RoleEntry] = Field(default_factory=list)
+    environment: EnvironmentStatus | None = None
+    recent_runs: list[RunSummary] = Field(default_factory=list)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class TokenBreakdown(BaseModel):
+    input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    total_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    visible_output_tokens: int | None = None
+    total_tokens: int | None = None
+    model_turns: int | None = None
+    cache_hit_ratio: float | None = None
+    reasoning_ratio: float | None = None
+    breakdown_complete: bool = False
+
+
+class RoleTokenUsage(TokenBreakdown):
+    role: str
+    calls: int = 0
+    model_turns: int = 0
+
+
+class RunBudget(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    max_seconds: int | None = None
+    max_tokens: int | None = None
+    used_tokens: int | None = None
+    token_usage_complete: bool | None = None
+    exhausted: bool | None = None
+    token_breakdown: TokenBreakdown | None = None
+
+
+class WorkerProcessInfo(BaseModel):
+    state: str = "unknown"
+    reason: str | None = None
+    observed_at: float | None = None
+
+
+class StageItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    label: str
+    stage_id: str | None = None
+    state: str
+    sdk_state: str | None = None
+    detail: str | None = None
+    attempts: int | None = None
+    active_agents: int | None = None
+    sdk_active_agents: int | None = None
+    label_is_stage: bool | None = None
+    execution_id: str | None = None
+    worker_process: WorkerProcessInfo | None = None
+
+
+class StageGroup(BaseModel):
+    label: str
+    state: str
+    items: list[StageItem] = Field(default_factory=list)
+
+
+class GraphArtifactRef(BaseModel):
+    name: str
+    path: str
+
+
+class GraphNode(BaseModel):
+    id: str
+    stage_id: str
+    label: str
+    objective: str | None = None
+    state: str
+    dependencies: list[str] = Field(default_factory=list)
+    attempt_count: int = 0
+    detail: str = ""
+    error_code: str | None = None
+    updated_at: float | None = None
+    paths: list[str] = Field(default_factory=list)
+    artifacts: list[GraphArtifactRef] = Field(default_factory=list)
+
+
+class LiveEvent(BaseModel):
+    id: str
+    request_id: str = ""
+    agent: str = ""
+    state: str = "unknown"
+    created_at: float | None = None
+
+
+class DeliveryGate(BaseModel):
+    id: str
+    index: int
+    artifact: str
+    available: bool
+    status: Literal["passed", "failed", "pending", "deferred"]
+    summary: str | None = None
+    errors: list[str] = Field(default_factory=list)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeliveryJar(BaseModel):
+    name: str
+    relative_path: str = ""
+    size_bytes: int | None = None
+
+
+class DeliveryDiffFile(BaseModel):
+    path: str
+    added: int | None = None
+    removed: int | None = None
+    note: str = ""
+
+
+class DeliverySummary(BaseModel):
+    validation_scope: str = "full"
+    gates: list[DeliveryGate] = Field(default_factory=list)
+    passed_gates: int = 0
+    total_gates: int = 3
+    all_hard_gates_passed: bool = False
+    jars: list[DeliveryJar] = Field(default_factory=list)
+    pending_verification: list[str] = Field(default_factory=list)
+    diff_files: list[DeliveryDiffFile] = Field(default_factory=list)
+    mixin_check_available: bool = False
+    mixin_mismatches: list[Any] = Field(default_factory=list)
+    delivery_report_available: bool = False
+
+
+class DriverHealthSummary(BaseModel):
+    lease_held: bool = False
+    status: str = "unknown"
+    heartbeat_age_seconds: float | None = None
+    watchdog_state: str = "unknown"
+
+
+class UnblockTarget(BaseModel):
+    ticket_id: str
+    role: str
+    instance_key: str | None = None
+    display: str
+    label: str | None = None
+    reworkable: bool = False
+    state: str = "unknown"
+
+
+class UnblockAction(BaseModel):
+    can_unblock: bool = False
+    block_kind: str = "unknown"
+    block_reason: str | None = None
+    disabled_reason: str | None = None
+    recommended_targets: list[str] = Field(default_factory=list)
+    recommended_displays: list[str] = Field(default_factory=list)
+    recommended_labels: list[str] = Field(default_factory=list)
+    recommended_instructions: str | None = None
+    available_targets: list[UnblockTarget] = Field(default_factory=list)
+
+
+class ChatMessage(BaseModel):
+    id: str
+    role: Literal["user", "supervisor"]
+    content: str
+    state: str
+    created: float | None = None
+
+
+class SupervisorState(BaseModel):
+    busy: bool = False
+
+
+class WorkspaceSpec(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    mode: str | None = None
+    path: str | None = None
+    branch: str | None = None
+
+
+class RunRequestInfo(BaseModel):
+    mod_id: str | None = None
+    source_minecraft: str | None = None
+    target_minecraft: str | None = None
+    source_loader: str | None = None
+    target_loader: str | None = None
+    source_loader_version: str | None = None
+    target_loader_version: str | None = None
+    validation_scope: str | None = None
+    workflow_mode: str | None = None
+
+
+class RunDetail(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    execution_run_id: str | None = None
+    run_id: str | None = None
+    project_name: str | None = None
+    mod_id: str | None = None
+    status: str = "unknown"
+    state: str | None = None
+    desired_state: str | None = None
+    acceptance_status: str | None = None
+    workflow_version: int | None = None
+    elapsed_seconds: float | None = None
+    observed_at: float | None = None
+    created_at: float | None = None
+    updated_at: float | None = None
+    stale: bool | None = None
+    notice: str | None = None
+    error: str | None = None
+    sdk_state: str | None = None
+    sdk_revision: int | None = None
+    request: RunRequestInfo | None = None
+    budget: RunBudget = Field(default_factory=RunBudget)
+    token_by_role: list[RoleTokenUsage] = Field(default_factory=list)
+    stages: dict[str, StageGroup] = Field(default_factory=dict)
+    graph: list[GraphNode] = Field(default_factory=list)
+    live_events: list[LiveEvent] = Field(default_factory=list)
+    delivery: DeliverySummary | None = None
+    driver_health: DriverHealthSummary | None = None
+    unblock_action: UnblockAction | None = None
+    messages: list[ChatMessage] = Field(default_factory=list)
+    supervisor: SupervisorState = Field(default_factory=SupervisorState)
+    workspace: WorkspaceSpec | None = None
+    workspace_branch: str | None = None
+    model_policy: ModelConfig | None = None
+    groups: list[dict[str, Any]] | None = None
+
+
+class RunArtifactResponse(BaseModel):
+    name: str
+    relative_path: str
+    content: str
+    truncated: bool = False
+
+
+class ReworkRequest(BaseModel):
+    target_ticket_ids: list[str] | None = None
+    instructions: str | None = None
+    resume_only: bool = False
+    operation_id: str | None = None
+
+
+class ReworkResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    run_id: str | None = None
+    reopen_epoch: int | None = None
+    applied_action: str | None = None
+    target_displays: list[str] = Field(default_factory=list)
+    driver_launched: bool | None = None
+    driver_mode: str | None = None
+    run: RunDetail | None = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+class ChatResponse(BaseModel):
+    id: str
+    role: Literal["user"] = "user"
+    content: str
+    state: str
+
+
+class CancelRequest(BaseModel):
+    confirmed: Literal[True]
+
+
+class CreateRunRequest(BaseModel):
+    operation_id: str
+    project_name: str
+    source_mode: Literal["remote", "local"] = "remote"
+    local_source_token: str | None = None
+    source_repository: str | None = None
+    source_revision: str | None = None
+    source_minecraft: str
+    target_minecraft: str
+    source_loader: Literal["forge", "neoforge", "fabric"] = "forge"
+    target_loader: Literal["forge", "neoforge", "fabric"] = "neoforge"
+    source_loader_version: str | None = None
+    target_loader_version: str | None = None
+    max_seconds: int | None = None
+    max_tokens: int | None = None
+    unlimited_budget: bool | None = None
+    model_config_data: ModelConfig | None = Field(default=None, alias="model_config")
+    max_parallel_coders: int | None = None
+    local_workspace_mode: Literal["git_worktree", "copy", "direct"] | None = None
+    local_branch_name: str | None = None
+    direct_workspace_confirmed: bool | None = None
+    validation_scope: Literal["full", "compile_package"] = "full"
+    workflow_mode: Literal["migration", "artifact_verification"] | None = None
+    start_stage: str | None = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class CreateRunResponse(BaseModel):
+    id: str
+    project_name: str
+    status: str
+
+
+class RepositoryInspectRequest(BaseModel):
+    repository: str
+    revision: str | None = None
+
+
+class RepositoryInspectResponse(BaseModel):
+    branches: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    default_revision: str | None = None
+    detected: dict[str, Any] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    warnings_translations: dict[str, list[str]] | None = None
+
+
+class LocalSourceRequest(BaseModel):
+    path: str
+
+
+class LocalSourceResponse(BaseModel):
+    token: str
+    display_path: str
+    name: str
+    detected: dict[str, Any] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    warnings_translations: dict[str, list[str]] | None = None
+    git: dict[str, Any] = Field(default_factory=dict)
+
+
+class LocalJavaRequest(BaseModel):
+    path: str
+
+
+class LocalJavaResponse(BaseModel):
+    cancelled: bool = False
+    java_home: str
+    major: int | None = None
+    detail: str
+    message: str
+    environment: EnvironmentStatus
+
+
+class SetupRequest(BaseModel):
+    action: Literal["prepare_workspace", "check_environment", "install_java_modport", "install_java_global"]
+    mirror: Literal["auto", "tuna", "adoptium"] | None = None
+
+
+class SetupResponse(BaseModel):
+    message: str
+    environment: EnvironmentStatus
+
+
+class JavaInstallStartRequest(BaseModel):
+    scope: Literal["modport", "global"]
+    mirror: Literal["auto", "tuna", "adoptium"] = "auto"
+    replace_active: bool = False
+
+
+class JavaInstallStartResponse(BaseModel):
+    started: bool
+    message: str
+    java_install: JavaInstallStatus
+    environment: EnvironmentStatus
+
+
+class ProviderModelSpec(BaseModel):
+    id: str
+    context_window: int
+    max_output_tokens: int
+    reasoning_efforts: list[str]
+
+
+class ProviderSpec(BaseModel):
+    id: str
+    name: str
+    api_type: Literal["openai", "openai-compatible", "anthropic"]
+    base_url: str
+    models: list[ProviderModelSpec]
+    api_key_configured: bool | None = None
+    api_key: str | None = None
+
+
+class ProviderSaveSpec(BaseModel):
+    id: str
+    name: str
+    api_type: Literal["openai", "openai-compatible", "anthropic"]
+    base_url: str
+    models: list[ProviderModelSpec]
+    api_key: str | None = None
+
+
+class ModelSettingsResponse(BaseModel):
+    providers: list[ProviderSpec] = Field(default_factory=list)
+    model_config_data: ModelConfig = Field(alias="model_config")
+    unlimited_budget: bool = False
+    billing: BillingSettings = Field(default_factory=BillingSettings)
+    preferences: PreferencesSettings = Field(default_factory=PreferencesSettings)
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ModelSettingsSaveRequest(BaseModel):
+    providers: list[ProviderSaveSpec]
+    model_config_data: ModelConfig = Field(alias="model_config")
+    unlimited_budget: bool | None = None
+    billing: BillingSettings | None = None
+    preferences: PreferencesSettings | None = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ProviderProbeRequest(BaseModel):
+    provider_id: str | None = None
+    base_url: str
+    api_type: Literal["openai", "openai-compatible", "anthropic"] = "openai-compatible"
+    api_key: str | None = None
+
+
+class ProviderProbeResponse(BaseModel):
+    ok: bool
+    status: int
+    latency_ms: int
+    models: list[str] = Field(default_factory=list)
+    detail: str
+
+
+class BudgetSettingsRequest(BaseModel):
+    unlimited_budget: bool
+
+
+class BudgetSettingsResponse(BaseModel):
+    unlimited_budget: bool
+
+
+class BillingSettingsRequest(BaseModel):
+    unlimited_budget: bool | None = None
+    billing: BillingSettings | None = None
+
+
+class BillingSettingsResponse(BaseModel):
+    unlimited_budget: bool
+    billing: BillingSettings
+
+
+class PriceLookupModelItem(BaseModel):
+    key: str
+    provider_id: str
+    model_id: str
+    base_url: str | None = None
+
+
+class PriceLookupRequest(BaseModel):
+    models: list[PriceLookupModelItem] | None = None
+    force_refresh: bool = False
+
+
+class PriceLookupResponse(BaseModel):
+    prices: dict[str, ModelPriceSpec] = Field(default_factory=dict)
+    matched_sources: dict[str, str] = Field(default_factory=dict)
+    sources: list[str] = Field(default_factory=list)
+    matched_count: int = 0
+    unmatched_models: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+class PreferencesResponse(BaseModel):
+    preferences: PreferencesSettings
+
+
+class RemoteMonitorRequest(BaseModel):
+    action: Literal["start", "stop", "regenerate_token"]
+    host: str | None = None
+    port: int | None = None
+
+
+class ModelUsageBucket(BaseModel):
+    input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    model_turns: int = 0
+
+
+class UsageSummaryResponse(BaseModel):
+    days: int = 7
+    total_tokens: int = 0
+    input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    total_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    runs_counted: int = 0
+    runs_incomplete: int = 0
+    cache_hit_ratio: float | None = None
+    by_model: dict[str, ModelUsageBucket] = Field(default_factory=dict)
+
+
+class CachePruneResponse(BaseModel):
+    removed_files: int = 0
+    freed_bytes: int = 0
+    cache_summary: CacheSummary
+
+
+class GitHubStatusResponse(BaseModel):
+    available: bool
+    authenticated: bool
+    login: str | None = None
+    credential_notice: str | None = None
+    repository: str | None = None
+    error: str | None = None
+
+
+class GitHubLoginResponse(BaseModel):
+    state: str
+    verification_url: str | None = None
+    user_code: str | None = None
+    login: str | None = None
+    error: str | None = None
+
+
+class WikiDraftSummary(BaseModel):
+    id: str
+    title: str
+    kind: str | None = None
+    source: str | None = None
+    target: str | None = None
+    status: str | None = None
+    pr_url: str | None = None
+
+
+class WikiDraftListResponse(BaseModel):
+    drafts: list[WikiDraftSummary] = Field(default_factory=list)
+
+
+class WikiDraftDetail(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    title: str = ""
+    body: str = ""
+    content: str = ""
+    status: str | None = None
+    pr_url: str | None = None
+
+
+class WikiDraftUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    title: str | None = None
+    body: str | None = None
+    content: str | None = None
+
+
+class WikiExportRequest(BaseModel):
+    instance_id: str
+
+
+class WikiUpdateRequest(BaseModel):
+    revision: str | None = None
+
+
+class WikiSubmitRequest(BaseModel):
+    expected_login: str
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class SessionStatusResponse(BaseModel):
+    authenticated: bool
+
+
+class SseRunSnapshotEvent(BaseModel):
+    event: Literal["run_snapshot"] = "run_snapshot"
+    data: RunDetail

@@ -18,14 +18,17 @@ import tempfile
 PROJECT_FILES = (
     'pyproject.toml', 'setup.py', 'MANIFEST.in', 'README.md', 'README.en.md', 'LICENSE', 'NOTICE',
     'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
-    'desktop/package.json', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/i18n.cjs', 'desktop/updates.cjs',
-    'scripts/build_source.py', 'scripts/build_desktop.py',
+    'scripts/build_source.py', 'scripts/build_desktop.py', 'scripts/export_openapi.py',
     'scripts/lint_repo_invariants.py', 'scripts/run_robustness.py',
     'docs/README.md', 'docs/WORKFLOW.md', 'docs/EVIDENCE_PROTOCOL.md',
     'docs/DESKTOP.md', 'docs/BUILDING.md', 'docs/WIKI_KNOWLEDGE.md',
 )
-SOURCE_SUFFIXES = {'.py', '.md', '.json', '.js', '.cjs', '.css', '.html', '.ts', '.sh', '.java', '.typed'}
-EXCLUDED_DIRECTORIES = {'__pycache__', '.git', '.aws', '.ssh', '.codex', 'node_modules'}
+SOURCE_SUFFIXES = {
+    '.py', '.md', '.json', '.js', '.cjs', '.mjs', '.css', '.html', '.ts', '.tsx', '.jsx',
+    '.sh', '.java', '.typed', '.woff', '.woff2', '.svg', '.rs', '.toml', '.ico', '.icns', '.png',
+    '.yaml', '.yml', '.lock',
+}
+EXCLUDED_DIRECTORIES = {'__pycache__', '.git', '.aws', '.ssh', '.codex', 'node_modules', 'target', 'gen'}
 
 
 def require_local_path(source: Path, root: Path):
@@ -65,10 +68,10 @@ def copy_source_tree(root: Path, relative: str, destination: Path):
 
 
 def copy_project_sources(root: Path, destination: Path):
-    """Copy current editable source, tests and reusable docs, not local state."""
+    """Copy current editable source, tests, frontend, Tauri shell and reusable docs, not local state."""
     for name in PROJECT_FILES:
         copy_file(root / name, destination / name, root=root)
-    for name in ('src/modport', 'tests'):
+    for name in ('src/modport', 'tests', 'frontend', 'src-tauri'):
         copy_source_tree(root, name, destination / name)
 
 

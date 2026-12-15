@@ -4,7 +4,7 @@
 执行；源码目录保存框架程序。这三个对象分别管理。
 
 Linux 解压后运行 `ModPort`，Windows 解压后运行 `ModPort.exe`。启动的是
-独立桌面窗口，默认最大化。包内提供 Electron、Python 和 Dispatcher SDK（默认使用内嵌 `BashHarnessAdapter`，OpenCode 运行时为可选项），不需要先安装 Python、Node.js 或 OpenCode。程序文件和迁移
+独立桌面窗口（基于 Tauri v2 与系统原生 WebView），默认最大化。前端界面采用单一 React + TypeScript + Tailwind + React Flow 工作台，通过 Rust 零信任代理与本机 FastAPI/Uvicorn/SSE Python 服务通信。包内提供 Tauri 桌面外壳、Python 和 Dispatcher SDK（默认使用内嵌 `DurableAgentRuntime`，OpenCode 运行时为可选项），不需要先安装 Python、Node.js 或 OpenCode。程序文件和迁移
 数据分开保存；请把包解压到本地目录，
 不要从压缩包里直接运行。
 
@@ -13,11 +13,6 @@ Linux 解压后运行 `ModPort`，Windows 解压后运行 `ModPort.exe`。启动
 模型和对话草稿保持不变；选择保存在应用数据目录的 `ui-settings.json`，
 重开窗口继续使用。语言仅影响界面、原生提示及服务自身的展示文案；
 项目名称、路径、模型回复和原始诊断保留原文，不改变实例的冻结输入。
-
-命令行也支持中英文，例如 `modport --lang zh-CN --help` 和
-`modport run --lang en --help`。手动选择记在 ModPort 用户数据目录的
-`cli-language.json`，与桌面偏好分别保存；未选择时跟随系统语言。
-参数名、状态码和 JSON 输出字段保持稳定，便于脚本调用。
 
 项目页填写项目名称、GitHub/Gitee 仓库以及分支或标签。读取版本信息只
 读取仓库文件，不执行仓库代码；自动识别结果可以修改。设置页填写整体时间和 Token 预算，也可开启持久化的“无限预算（全局开关）”以解除总时长、
@@ -165,15 +160,14 @@ AppContainer 权限拒绝、文件锁及真实目标 GameTest/客户端验收，
 异常退出后未确认的 AppContainer 权限或配置文件清理会保留诊断；当前
 未实现遗留配置文件的自动回收，不应把驱动恢复视为权限清理已完成。
 
-从源码启动：安装当前 ModPort 和 SDK 后，用官方 Electron 运行
-`desktop/`。构建包使用 `scripts/build_desktop.py`，只包含当前源码及
+从源码启动：安装当前 ModPort 和 SDK 后，构建前端静态资源（`cd frontend && pnpm install && pnpm build`）并用 Tauri v2 运行 `src-tauri/`（`./frontend/node_modules/.bin/tauri dev` 或 `tauri build`）。构建便携包使用 `scripts/build_desktop.py`，只包含当前源码（含 `frontend/` 与 `src-tauri/`）及
 运行时，不包含历史迁移实例、SDK 数据库、模型凭据或源代码归档。
 
 ## 应用更新
 
 桌面窗口启动后在后台检查 `FlightDan/ModPort` 的 GitHub Releases 正式版，
-发现新版时底栏显示版本提醒。设置页和底栏均可打开“应用更新”，查看当前
+发现新版时侧栏/底栏显示版本提醒。设置页和导航栏均可打开“应用更新”，查看当前
 应用版本、检查结果和上次检查时间，手动重试或前往发布页选择对应平台下载。
-检查使用桌面 `package.json` 的应用版本，不使用工作流版本。
+检查使用 `src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 中的应用版本，不使用工作流版本。
 网络失败、限流或没有正式版不会阻止启动及迁移；检查不会发送模型密钥、
 项目源码或实例数据，也不会自动下载、安装或重启应用。

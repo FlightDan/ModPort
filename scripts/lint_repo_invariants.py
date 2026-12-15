@@ -181,7 +181,7 @@ RULE_OR_SKILL_REF_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.-])vendor_skills/[A-Za-z0-9_./-]+)"
 )
 STALE_REQUEST_REWORK_ALLOW = re.compile(
-    r"(?:alias|compatibility|legacy|submit_decision)",
+    r"(?:alias|compatibility|legacy|submit_decision|decide)",
     re.IGNORECASE,
 )
 
@@ -196,6 +196,24 @@ REQUIRED_RELEASE_NOTICES = (
     "THIRD_PARTY_NOTICES.md",
 )
 FORBIDDEN_RELEASE_PREFIXES = ("devdoc/", "legacy/", ".codex/", "runs/")
+
+POSIX_ONLY_STDLIB_MODULES = frozenset({
+    "crypt",
+    "curses",
+    "dbm.gnu",
+    "dbm.ndbm",
+    "fcntl",
+    "grp",
+    "nis",
+    "pty",
+    "pwd",
+    "readline",
+    "resource",
+    "spwd",
+    "syslog",
+    "termios",
+    "tty",
+})
 
 
 @dataclass(frozen=True)
@@ -1286,6 +1304,85 @@ def check_runtime_rule_and_skill_integrity(root: Path) -> list[Violation]:
     return violations
 
 
+def _is_platform_guard_expr(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+            if (sub.value.id, sub.attr) in {("os", "name"), ("sys", "platform"), ("platform", "system")}:
+                return True
+    return False
+
+
+def _try_catches_import_error(node: ast.Try) -> bool:
+    caught = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+    for handler in node.handlers:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name) and handler.type.id in caught:
+            return True
+        if isinstance(handler.type, ast.Tuple) and any(
+            isinstance(elt, ast.Name) and elt.id in caught for elt in handler.type.elts
+        ):
+            return True
+    return False
+
+
+def check_cross_platform_posix_import_safety(root: Path) -> list[Violation]:
+    """Ensure POSIX-only stdlib modules are never imported without an ImportError or OS guard."""
+    rule = "cross_platform_posix_import_safety"
+    src_pkg = root / "src" / "modport"
+    if not src_pkg.is_dir():
+        return []
+    violations: list[Violation] = []
+    for py_path in sorted(src_pkg.rglob("*.py")):
+        parsed = _parse_python(py_path, root, rule)
+        if isinstance(parsed, list):
+            violations.extend(parsed)
+            continue
+        _source_text, tree = parsed
+        rel_path = _rel(py_path, root)
+
+        parent_map: dict[int, tuple[ast.AST, str]] = {}
+        for parent in ast.walk(tree):
+            for field_name, value in ast.iter_fields(parent):
+                if isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, ast.AST):
+                            parent_map[id(item)] = (parent, field_name)
+                elif isinstance(value, ast.AST):
+                    parent_map[id(value)] = (parent, field_name)
+
+        def _is_guarded(import_node: ast.AST) -> bool:
+            cur = import_node
+            while id(cur) in parent_map:
+                anc, field_name = parent_map[id(cur)]
+                if isinstance(anc, ast.Try) and field_name == "body" and _try_catches_import_error(anc):
+                    return True
+                if isinstance(anc, ast.If) and field_name in {"body", "orelse"} and _is_platform_guard_expr(anc.test):
+                    return True
+                cur = anc
+            return False
+
+        for node in ast.walk(tree):
+            imported: list[str] = []
+            if isinstance(node, ast.Import):
+                imported = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported = [node.module]
+            for mod_name in imported:
+                top = mod_name.split(".")[0]
+                if (mod_name in POSIX_ONLY_STDLIB_MODULES or top in POSIX_ONLY_STDLIB_MODULES) and not _is_guarded(node):
+                    violations.append(
+                        Violation(
+                            rule,
+                            rel_path,
+                            node.lineno,
+                            f"unguarded POSIX-only stdlib import '{mod_name}' breaks Windows startup; "
+                            "wrap in try/except ImportError or an os.name/sys.platform guard",
+                        )
+                    )
+    return violations
+
+
 ALL_CHECKS = (
     ("no_unsolicited_hash_verification", check_no_unsolicited_hash_verification),
     ("public_docs_audience_boundary", check_public_docs_audience_boundary),
@@ -1296,6 +1393,7 @@ ALL_CHECKS = (
     ("value_model_purity", check_value_model_purity),
     ("coding_style_and_test_conventions", check_coding_style_and_test_conventions),
     ("runtime_rule_and_skill_integrity", check_runtime_rule_and_skill_integrity),
+    ("cross_platform_posix_import_safety", check_cross_platform_posix_import_safety),
 )
 
 

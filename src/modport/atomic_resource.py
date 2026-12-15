@@ -81,7 +81,7 @@ def read_bounded_bytes(path: Path | str, *, max_bytes: int, require_host_owned: 
     target = safe_host_path(path)
     fd = _fos.open(target, _fos.O_RDONLY | _fos.O_NOFOLLOW | _fos.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
+        info = _fos.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             raise ValueError(f"not a bounded regular file: {target}")
         if require_host_owned and not metadata_is_host_owned(info):
@@ -184,6 +184,19 @@ def fsync_path(path: Path) -> None:
         finally:
             os.close(fd)
         return
+    if os.name == "nt":
+        try:
+            fd = _fos.open(path, _fos.O_RDWR | _fos.O_NOFOLLOW)
+        except PermissionError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EPERM, errno.EACCES, errno.EBADF):
+                raise
+        finally:
+            os.close(fd)
+        return
     fd = _fos.open(path, _fos.O_RDONLY | _fos.O_NOFOLLOW)
     try:
         os.fsync(fd)
@@ -211,11 +224,14 @@ def open_held_flock(
 ) -> int | None:
     """Open ``lock_path`` securely and acquire an advisory flock, returning the open FD."""
     lock_p = safe_host_path(lock_path)
-    lock_p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "nt":
+        make_private_directory(lock_p.parent)
+    else:
+        lock_p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = _fos.open(lock_p, _fos.O_CREAT | _fos.O_RDWR | _fos.O_NOFOLLOW | _fos.O_NONBLOCK, 0o600)
     acquired = False
     try:
-        st = os.fstat(fd)
+        st = _fos.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or not metadata_is_host_owned(st):
             raise ValueError(f"lock file must be a private regular file: {lock_p.name}")
         mode_flag = _pf.LOCK_SH if shared else _pf.LOCK_EX
@@ -346,9 +362,9 @@ def atomic_publish_dir(
             builder(staging)
             if validator is not None:
                 validator(staging)
+            fsync_tree(staging)
             if freeze_readonly:
                 freeze_readonly_tree(staging)
-            fsync_tree(staging)
             os.replace(staging, dest_p)
             fsync_path(dest_p.parent)
             return dest_p

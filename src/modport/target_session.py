@@ -14,11 +14,12 @@ PROJECT_CACHE_ROOT_ENV = 'MODPORT_PROJECT_CACHE_ROOT'
 BUILD_CACHE_ENV = 'MODPORT_GRADLE_BUILD_CACHE'
 WORLD_RESET_ENV = 'MODPORT_WORLD_RESET'
 FORCE_RERUN_ENV = 'MODPORT_GRADLE_FORCE_RERUN'
+READONLY_WORKSPACE_ENV = 'MODPORT_READONLY_WORKSPACE'
 GRADLE_PROTOCOL_ENV = frozenset({
     GRADLE_LAUNCHER_ENV, GRADLE_HOME_ENV, GRADLE_INIT_SCRIPTS_ENV,
     GRADLE_PYTHON_ENV, GRADLE_JDK_PATHS_ENV, ARTIFACT_INIT_SCRIPT_ENV,
     BUILD_ROOT_ENV, PROJECT_CACHE_ROOT_ENV, BUILD_CACHE_ENV,
-    WORLD_RESET_ENV, FORCE_RERUN_ENV,
+    WORLD_RESET_ENV, FORCE_RERUN_ENV, READONLY_WORKSPACE_ENV,
 })
 
 
@@ -30,7 +31,7 @@ def reject_nested_gradle_override(environment):
 
 def nested_gradle_environment(gradle_home, launcher, init_scripts=(), *, python_executable='python3',
                               build_root=None, project_cache_root=None, build_cache=None,
-                              world_reset=False, force_rerun=False):
+                              world_reset=False, force_rerun=False, readonly_workspace=False):
     """Publish sandbox paths, never a credentialed host Gradle home."""
     environment = {
         GRADLE_HOME_ENV: str(gradle_home),
@@ -39,6 +40,7 @@ def nested_gradle_environment(gradle_home, launcher, init_scripts=(), *, python_
         GRADLE_PYTHON_ENV: str(python_executable),
         WORLD_RESET_ENV: 'true' if world_reset else 'false',
         FORCE_RERUN_ENV: 'true' if force_rerun else 'false',
+        READONLY_WORKSPACE_ENV: 'true' if readonly_workspace else 'false',
     }
     for key, value in ((BUILD_ROOT_ENV, build_root),
                        (PROJECT_CACHE_ROOT_ENV, project_cache_root),
@@ -136,6 +138,7 @@ def command(arguments, environment):
     shared_storage = bool(environment.get('MODPORT_BUILD_ROOT') or environment.get('MODPORT_GRADLE_BUILD_CACHE'))
     scope = nested_scope(arguments) if shared_storage else None
     nested_session = is_nested_session(arguments)
+    readonly_ws = environment.get('MODPORT_READONLY_WORKSPACE', 'false').casefold() == 'true'
     # A nested author cannot accidentally select another download cache with
     # a wrapper flag while using this host cache protocol.
     retained = []
@@ -188,7 +191,7 @@ def command(arguments, environment):
             options.append('--rerun-tasks')
     for key, option in (('MODPORT_PROJECT_CACHE_ROOT', '--project-cache-dir'),
                         ('MODPORT_BUILD_ROOT', '-Pmodport.sessionBuildDirectory=')):
-        if key == 'MODPORT_BUILD_ROOT' and not nested_session:
+        if key == 'MODPORT_BUILD_ROOT' and not (nested_session or readonly_ws):
             continue
         if shared_storage and environment.get(key):
             directory = Path(environment[key]) / scope
@@ -197,6 +200,10 @@ def command(arguments, environment):
                 options.append(option + str(directory))
             else:
                 options.extend([option, str(directory)])
+    if readonly_ws and not any(v.startswith('-Pmodport.sessionBuildDirectory=') for v in options):
+        fallback_dir = Path('/tmp/modport-session-build') / (scope if scope is not None else 'readonly')
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        options.append('-Pmodport.sessionBuildDirectory=' + str(fallback_dir))
     if environment.get('MODPORT_GRADLE_JDK_PATHS'):
         options.append('-Dorg.gradle.java.installations.paths=' +
             ','.join(dict.fromkeys([*environment['MODPORT_GRADLE_JDK_PATHS'].split(','),

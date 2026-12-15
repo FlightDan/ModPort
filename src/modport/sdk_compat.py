@@ -1,4 +1,4 @@
-"""Read-only preflight and single-DB state inspection for dispatcher-sdk 0.9.0.dev1."""
+"""Read-only preflight and single-DB state inspection for dispatcher-sdk 0.9.0.dev2."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from urllib.parse import quote
 import dispatcher_sdk
 from dispatcher_sdk.workflows.store import WORKFLOW_SCHEMA_VERSION
 
-SDK_VERSION = "0.9.0.dev1"
-COMPATIBLE_RUN_SDK_VERSIONS = frozenset({"0.9.0.dev0", "0.9.0.dev1"})
+SDK_VERSION = "0.9.0.dev2"
+COMPATIBLE_RUN_SDK_VERSIONS = frozenset({"0.9.0.dev0", "0.9.0.dev1", "0.9.0.dev2"})
 SINGLE_DB_SCHEMA_VERSION = int(WORKFLOW_SCHEMA_VERSION)
 POSIX_CONTAINMENT_PROOF = "posix_containment_and_supervisor_gone"
 LOCAL_PROCESS_CLEANUP_CODES = ("runtime_supervisor_reaped", POSIX_CONTAINMENT_PROOF)
@@ -62,7 +62,7 @@ def _has_legacy_split_stores(root: Path) -> list[str]:
 
 
 def sdk_release() -> str:
-    """Validate installed dispatcher-sdk version and required 0.9.0.dev1 cleanroom APIs."""
+    """Validate installed dispatcher-sdk version and required 0.9.0.dev2 cleanroom APIs."""
     version = getattr(dispatcher_sdk, "__version__", None)
     if version != SDK_VERSION:
         raise SDKCompatibilityError(
@@ -70,7 +70,7 @@ def sdk_release() -> str:
             "Install matching SDK source and distribution before opening writers."
         )
     required = (
-        "AgentApp", "ApplicationSpec", "BashHarnessAdapter", "DatabaseManager",
+        "AgentApp", "ApplicationSpec", "DatabaseManager", "DurableAgentRuntime",
         "RecoveryRequiredError", "WorkflowEngine", "run_supervised_subprocess",
         "workflow", "step", "Role",
     )
@@ -83,13 +83,13 @@ def sdk_release() -> str:
 
 
 def require_agent_control() -> None:
-    """Verify embedded cleanroom `AgentApp` and `BashHarnessAdapter` support."""
+    """Verify embedded cleanroom `AgentApp` and `DurableAgentRuntime` support."""
     sdk_release()
     from dispatcher_sdk.agents.app import AgentApp
-    from dispatcher_sdk.agents.bash_harness import BashHarnessAdapter
+    from dispatcher_sdk.agents.durable_runtime import DurableAgentRuntime
 
-    if not callable(getattr(AgentApp, "invoke", None)) or not callable(getattr(AgentApp, "terminate", None)) or not callable(getattr(BashHarnessAdapter, "execute", None)):
-        raise SDKCompatibilityError(f"dispatcher-sdk {SDK_VERSION} lacks embedded AgentApp/BashHarnessAdapter capabilities.")
+    if not callable(getattr(AgentApp, "invoke", None)) or not callable(getattr(AgentApp, "terminate", None)) or not callable(getattr(DurableAgentRuntime, "execute", None)):
+        raise SDKCompatibilityError(f"dispatcher-sdk {SDK_VERSION} lacks embedded AgentApp/DurableAgentRuntime capabilities.")
 
 
 def sdk_module_identity() -> dict[str, Any]:
@@ -133,7 +133,7 @@ def inspect_agent_control(root: str | Path) -> dict[str, Any]:
     if info["status"] == "missing":
         legacy = _has_legacy_split_stores(root_path)
         if legacy:
-            return {"path": legacy[0], "exists": True, "status": "unsupported", "schema_version": None, "reason": "legacy split-store database cannot be opened by 0.9.0.dev1"}
+            return {"path": legacy[0], "exists": True, "status": "unsupported", "schema_version": None, "reason": "legacy split-store database cannot be opened by 0.9.0.dev2"}
         return {"path": str(db_path), "exists": False, "status": "missing", "schema_version": None}
     return {
         "path": str(db_path), "exists": info["exists"], "status": info["status"],

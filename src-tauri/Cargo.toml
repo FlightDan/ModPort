@@ -1,0 +1,29 @@
+[package]
+name = "modport-desktop"
+version = "2.0.0"
+description = "ModPort 2.0 Zero-Trust Desktop Shell"
+authors = ["FlightDan"]
+license = "AGPL-3.0-only"
+edition = "2021"
+
+[lib]
+name = "modport_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }

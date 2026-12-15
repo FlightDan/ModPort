@@ -109,14 +109,19 @@ def compile_source_probe(
         }
     identity = (probe.stat().st_dev, probe.stat().st_ino)
     try:
+        from dispatcher_sdk.core._shell_env import windows_needs_utf8_override
+
         java_home = probe_java_home(root_p, manifest)
         prop_args = [f"-P{k}={v}" for k, v in dict(properties).items()]
+        needs_utf8 = bool(windows_needs_utf8_override())
+        jvmargs = "-Xmx1536m -Dfile.encoding=UTF-8" if needs_utf8 else "-Xmx1536m"
+        encoding_args = ["-Dfile.encoding=UTF-8"] if needs_utf8 else []
         args = handlers._sandboxed_build_command(
             root_p,
             probe,
             [
                 "bash", "/workspace/gradlew", "--no-daemon", "--max-workers=1",
-                "-Dorg.gradle.jvmargs=-Xmx1536m", *prop_args, "compileJava",
+                f"-Dorg.gradle.jvmargs={jvmargs}", *encoding_args, *prop_args, "compileJava",
             ],
             java_home=java_home,
         )

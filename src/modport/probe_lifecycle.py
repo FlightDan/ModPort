@@ -105,21 +105,23 @@ def lock_probe_files(
     files: Mapping[str, str],
     *,
     target_loader: str,
+    target_minecraft: str | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> Path:
     """Validate and atomically publish probe files into the host-owned locked-probe directory."""
+    eff_mc = str(target_minecraft or (metadata or {}).get("target_minecraft") or "").strip() or None
     wiring_root = root / "artifacts" / "harness-wiring"
     wiring_root.mkdir(parents=True, exist_ok=True)
     target = locked_probe_dir(root)
     staging = Path(tempfile.mkdtemp(prefix=".locked-probe.tmp-", dir=wiring_root))
     try:
-        for rel in expected_probe_files(target_loader):
+        for rel in expected_probe_files(target_loader, eff_mc):
             if rel not in files:
                 raise ValueError(f"cannot lock probe missing required file {rel}")
             dest = staging / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             atomic_write(dest, str(files[rel]).encode("utf-8"))
-        errs = validate_probe_source_tree(staging, target_loader=target_loader)
+        errs = validate_probe_source_tree(staging, target_loader=target_loader, target_minecraft=eff_mc)
         if errs:
             raise ValueError(f"refusing to lock invalid probe: {'; '.join(errs)}")
         manifest_payload = {
@@ -374,6 +376,13 @@ def compile_negctrl_against_mdk(
         cancel_check=cancel_check,
     )
     if res.get("status") != "passed":
+        err_code = str(res.get("error_code") or "compile_failed")
+        if err_code != "compile_failed":
+            return staged, {
+                "status": "failed",
+                "error_code": err_code,
+                "log_tail": res.get("log_tail", ""),
+            }
         return staged, {
             "status": "unverified",
             "reason": "host_fixture_compile_incompatible",
@@ -423,7 +432,9 @@ def validate_probe_candidate(
 
     try:
         src_dir = _write_probe_files_to_dir(val_root / "candidate", probe_files)
-        static_errs = validate_probe_source_tree(src_dir, target_loader=target_loader)
+        static_errs = validate_probe_source_tree(
+            src_dir, target_loader=target_loader, target_minecraft=str(target_mc) if target_mc else None
+        )
         checks["static_contract"] = {"status": "failed" if static_errs else "passed", "errors": static_errs}
         if static_errs:
             return {
@@ -494,6 +505,7 @@ def validate_probe_candidate(
             log_path_override=root / "logs" / f"probe-validate-base-srv-{safe_id}.log",
             write_workspace_summary=False,
             fatal_only_log_scan=True,
+            discard_runtime_tx=True,
         )
         if (blk := _host_blocker_phase(srv)) is not None:
             checks["baseline_server"] = {"status": "failed", "errors": [str(srv.get("detail") or blk)]}
@@ -539,6 +551,7 @@ def validate_probe_candidate(
             log_path_override=root / "logs" / f"probe-validate-base-cli-{safe_id}.log",
             write_workspace_summary=False,
             fatal_only_log_scan=True,
+            discard_runtime_tx=True,
         )
         if (blk := _host_blocker_phase(cli)) is not None:
             checks["baseline_client"] = {"status": "failed", "errors": [str(cli.get("detail") or blk)]}
@@ -584,6 +597,7 @@ def validate_probe_candidate(
             log_path_override=root / "logs" / f"probe-validate-negctrl-missing-{safe_id}.log",
             write_workspace_summary=False,
             fatal_only_log_scan=True,
+            discard_runtime_tx=True,
         )
         if (blk := _host_blocker_phase(missing_srv)) is not None:
             checks["negative_control_missing_mod"] = {"status": "failed", "errors": [str(missing_srv.get("detail") or blk)]}
@@ -628,6 +642,18 @@ def validate_probe_candidate(
             target_minecraft=target_mc,
             cancel_check=cancel_check,
         )
+        if neg_comp.get("status") == "failed":
+            neg_code = str(neg_comp.get("error_code") or "negative_control_compile")
+            neg_phase = neg_code if neg_code in HOST_BLOCKER_PROBE_PHASES else "negative_control_compile"
+            checks["negative_control_faulty_fixture"] = dict(neg_comp)
+            return {
+                "status": "failed",
+                "phase": neg_phase,
+                "errors": [f"negative-control fixture compilation failed (code={neg_code})"],
+                "checks": checks,
+                "unverified_checks": unverified_checks,
+                "log_tail": str(neg_comp.get("log_tail") or ""),
+            }
         if staged_negctrl is None or neg_comp.get("status") != "passed":
             unverified_checks.append("negative_control_faulty_fixture")
             checks["negative_control_faulty_fixture"] = dict(neg_comp)
@@ -653,6 +679,7 @@ def validate_probe_candidate(
                 log_path_override=root / "logs" / f"probe-validate-negctrl-srv-{safe_id}.log",
                 write_workspace_summary=False,
                 fatal_only_log_scan=True,
+                discard_runtime_tx=True,
             )
             if (blk := _host_blocker_phase(neg_srv)) is not None:
                 checks["negative_control_server_fixture"] = {"status": "failed", "errors": [str(neg_srv.get("detail") or blk)]}
@@ -710,6 +737,7 @@ def validate_probe_candidate(
                 log_path_override=root / "logs" / f"probe-validate-negctrl-cli-{safe_id}.log",
                 write_workspace_summary=False,
                 fatal_only_log_scan=True,
+                discard_runtime_tx=True,
             )
             if (blk := _host_blocker_phase(neg_cli)) is not None:
                 checks["negative_control_client_fixture"] = {"status": "failed", "errors": [str(neg_cli.get("detail") or blk)]}
@@ -850,7 +878,8 @@ def step_probe_prepare(ctx: StepContext, *, env: Any, source: Any, epoch: int = 
         _write_out_json(ws, ".modport/out/probe-validation.json", val_report)
         _write_out_json(ws, ".modport/out/probe-bundle.json", {"source": "host_template", "files": ref_files})
         if val_report.get("status") == "passed":
-            if target_mc and loader_ver:
+            neg_reason = ((val_report.get("checks") or {}).get("negative_control_faulty_fixture") or {}).get("reason")
+            if target_mc and loader_ver and neg_reason != "host_fixture_compile_incompatible":
                 try:
                     publish_cached_probe(
                         target_loader,
@@ -882,6 +911,7 @@ def step_probe_prepare(ctx: StepContext, *, env: Any, source: Any, epoch: int = 
             "loader_version": loader_ver,
             "phase": phase,
             "errors": [str(e) for e in (val_report.get("errors") or ())[:16]],
+            "unverified_checks": list(val_report.get("unverified_checks") or ()),
         }
 
     # 3. Non-26.x targets: author probe via probe_adapter against fixed contract (with template as read-only reference)
@@ -907,6 +937,7 @@ def step_probe_prepare(ctx: StepContext, *, env: Any, source: Any, epoch: int = 
         "loader_version": loader_ver,
         "phase": "author_required",
         "errors": list(initial_val["errors"]),
+        "unverified_checks": [],
     }
 
 
@@ -945,7 +976,8 @@ def step_probe_validate(
     _write_out_json(ws, ".modport/out/probe-validation.json", val_report)
     _write_out_json(ws, ".modport/out/probe-bundle.json", {"source": "probe_adapter", "files": files})
 
-    if val_report.get("status") == "passed" and target_mc and loader_ver:
+    neg_reason = ((val_report.get("checks") or {}).get("negative_control_faulty_fixture") or {}).get("reason")
+    if val_report.get("status") == "passed" and target_mc and loader_ver and neg_reason != "host_fixture_compile_incompatible":
         try:
             publish_cached_probe(
                 target_loader,
@@ -999,6 +1031,7 @@ def step_probe_lock(
         root,
         files,
         target_loader=target_loader,
+        target_minecraft=target_mc or None,
         metadata={
             "source": probe_source,
             "target_minecraft": target_mc,

@@ -235,7 +235,7 @@ def diagnose_process_exit(
     scope = before.scope if before is not None and before.scope == getattr(after, "scope", None) else None
     signum = _exit_signal(returncode)
     cgroup_oom_observed = any(delta.get(name, 0) > 0 for name in _OOM_KILL_COUNTERS)
-    confirmed_oom = (exclusive_scope and signum == signal.SIGKILL
+    confirmed_oom = (exclusive_scope and signum == getattr(signal, "SIGKILL", 9)
                      and cgroup_oom_observed)
     attribution = "unknown" if cgroup_oom_observed else "not_applicable"
 

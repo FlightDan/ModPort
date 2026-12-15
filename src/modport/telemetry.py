@@ -123,7 +123,7 @@ def run_process(
 
     args, env = git_command(args, cwd=cwd, environment={**os.environ, **dict(env or {})})
     secrets = _secrets(env)
-    chunks: list[bytes] = []
+    combined_lines: list[bytes] = []
     stdout_chunks: list[bytes] = []
     errors: list[bytes] = []
     public_lines: list[str] = []
@@ -194,12 +194,13 @@ def run_process(
             from .platform_runtime import capture_started_process
 
             def stream_chunk(name: str, data: bytes) -> None:
-                chunks.append(data)
                 (errors if name == "stderr" else stdout_chunks).append(data)
                 pending[name] += data
                 while b"\n" in pending[name]:
                     raw, pending[name] = pending[name].split(b"\n", 1)
-                    record_line(name, raw + b"\n")
+                    line = raw + b"\n"
+                    combined_lines.append(line)
+                    record_line(name, line)
 
             capture = capture_started_process(process, timeout=timeout, max_output_bytes=0, on_chunk=stream_chunk)
             timed_out = capture.timed_out
@@ -247,15 +248,17 @@ def run_process(
                             selector.unregister(key.fileobj)
                             key.fileobj.close()
                             if pending[name]:
+                                combined_lines.append(pending[name])
                                 record_line(name, pending[name])
                                 pending[name] = b""
                             continue
-                        chunks.append(data)
                         (errors if name == "stderr" else stdout_chunks).append(data)
                         pending[name] += data
                         while b"\n" in pending[name]:
                             raw, pending[name] = pending[name].split(b"\n", 1)
-                            record_line(name, raw + b"\n")
+                            line = raw + b"\n"
+                            combined_lines.append(line)
+                            record_line(name, line)
                 remaining = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
                 try:
                     returncode = process.wait(timeout=remaining)
@@ -266,7 +269,12 @@ def run_process(
                     except ProcessLookupError:
                         pass
                     returncode = process.wait()
-        output = b"".join(chunks if combine_output else stdout_chunks).decode("utf-8", errors="replace")
+        for name in ("stdout", "stderr"):
+            if pending[name]:
+                combined_lines.append(pending[name])
+                record_line(name, pending[name])
+                pending[name] = b""
+        output = b"".join(combined_lines if combine_output else stdout_chunks).decode("utf-8", errors="replace")
         stderr = b"".join(errors).decode("utf-8", errors="replace")
         if timed_out:
             status = "timeout"

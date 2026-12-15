@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -457,8 +458,8 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
     git_home.mkdir(parents=True, exist_ok=True)
     git_env = {
         "HOME": str(git_home), "XDG_CONFIG_HOME": str(git_home),
-        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "" if os.name == "nt" else "/bin/false",
     }
     handoff_changed_paths: list[str] = []
     with TemporaryDirectory(prefix="modport-src-import-") as tmp:
@@ -1012,17 +1013,44 @@ def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any
     return {"status": "passed", "java_version": java_ver, "forbidden_imports": []}
 
 
+def _resolve_probe_metadata(root: Path, probe: Any = None) -> dict[str, Any]:
+    from .probe_lifecycle import locked_probe_dir
+
+    p_map = _unwrap_map(probe)
+    meta: dict[str, Any] = {}
+    if p_map:
+        if p_map.get("source"):
+            meta["probe_source"] = str(p_map["source"])
+        if "unverified_checks" in p_map:
+            meta["probe_unverified_checks"] = [str(x) for x in (p_map.get("unverified_checks") or ())]
+    if "probe_source" not in meta or "probe_unverified_checks" not in meta:
+        manifest_path = locked_probe_dir(root) / "locked-probe-manifest.json"
+        if manifest_path.is_file():
+            try:
+                doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(doc, Mapping):
+                    if "probe_source" not in meta and doc.get("source"):
+                        meta["probe_source"] = str(doc["source"])
+                    if "probe_unverified_checks" not in meta and "unverified_checks" in doc:
+                        meta["probe_unverified_checks"] = [str(x) for x in (doc.get("unverified_checks") or ())]
+            except (OSError, json.JSONDecodeError):
+                pass
+    return meta
+
+
 def execute_server_probe(
     ctx: StepContext,
     *,
     env: Any,
     source: Any,
     sealed_jars: list[tuple[str, Path]] | None = None,
+    probe_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .artifact_verification import extract_binary
     from .lifecycle import read_run_config_readonly
     from .manifest_alignment import extract_tree_manifest
     from .neoforge_probe import run_server_probe
+    from .probe_contract import validate_probe_report_against_contract
 
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
@@ -1049,7 +1077,7 @@ def execute_server_probe(
         with TemporaryDirectory(dir=rt_parent) as tmp:
             classes = Path(tmp) / "classes"
             extract_binary(jar_p, classes)
-            raw = run_server_probe(
+            raw = dict(run_server_probe(
                 root,
                 ws,
                 execution_id=f"{ctx.ticket_id}-srv-{idx}",
@@ -1061,7 +1089,20 @@ def execute_server_probe(
                 package_index=(idx if len(probe_jars) > 1 else None),
                 runtime_selection=rt_sel,
                 cancel_check=ctx._cancel_check,
-            )
+            ))
+            if raw.get("process_executed") is True:
+                c_errs = validate_probe_report_against_contract(
+                    raw,
+                    side="server",
+                    expected_mods=expected_mods,
+                    target_loader=target_loader,
+                    target_minecraft=target_mc,
+                    expect_pass=True,
+                )
+                if c_errs:
+                    raw["status"] = "failed"
+                    raw["contract_errors"] = c_errs
+                    raw["errors"] = [*list(raw.get("errors") or ()), *c_errs]
             probes.append(raw)
 
     probe = _combined_gate(probes)
@@ -1080,6 +1121,12 @@ def execute_server_probe(
     exec_ok = probe.get("process_executed") is True
     ok = probe.get("status") == "passed" and exec_ok and rt_align.get("status") == "passed"
     errors = list(probe.get("errors", [])) + ([] if exec_ok else ["server_probe_not_executed"]) + list(rt_align.get("errors", []))
+    pending_scopes = list(PENDING_VERIFICATION_SCOPES)
+    eff_probe_meta = dict(probe_meta) if isinstance(probe_meta, Mapping) else _resolve_probe_metadata(root)
+    for extra in (eff_probe_meta.get("probe_unverified_checks") or ()):
+        tag = f"probe:{extra}"
+        if tag not in pending_scopes:
+            pending_scopes.append(tag)
     report_doc = {
         "schema_version": 1,
         "kind": "neoforge_server_probe_gate",
@@ -1088,7 +1135,9 @@ def execute_server_probe(
         "runtime_alignment": rt_align,
         "errors": errors,
         "acceptance_status": "unverified",
-        "pending_verification": list(PENDING_VERIFICATION_SCOPES),
+        "pending_verification": pending_scopes,
+        **({"probe_source": eff_probe_meta["probe_source"]} if eff_probe_meta.get("probe_source") else {}),
+        **({"probe_unverified_checks": list(eff_probe_meta["probe_unverified_checks"])} if "probe_unverified_checks" in eff_probe_meta else {}),
     }
     if not ok:
         log_tail = _probe_failure_log_tail(root, probe)
@@ -1116,23 +1165,36 @@ def execute_client_smoke(
     ctx: StepContext,
     *,
     source: Any,
+    env: Any = None,
     sealed_jars: list[tuple[str, Path]] | None = None,
+    probe_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .artifact_verification import extract_binary
     from .lifecycle import read_run_config_readonly
     from .manifest_alignment import extract_tree_manifest
     from .neoforge_probe import run_client_probe
+    from .probe_contract import validate_probe_report_against_contract
 
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map = _unwrap_map(source)
+    env_map = _unwrap_map(env)
     mod_id = str(src_map.get("mod_id") or "").strip() or None
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
     locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
     manifest_obj = LockedManifest.from_mapping(locked_doc) if (locked_doc and "sdk_version" in locked_doc) else None
+    target_mc = (
+        str(
+            env_map.get("minecraft_version")
+            or src_map.get("target_minecraft")
+            or (manifest_obj.minecraft_version if manifest_obj is not None else "")
+            or ""
+        ).strip()
+        or None
+    )
     target_loader = (
         manifest_obj.effective_target_loader if manifest_obj is not None
-        else str(src_map.get("target_loader") or "neoforge").strip().lower()
+        else str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge").strip().lower()
     )
     expected_mods = list(target_manifest.get("declared_mod_ids") or ([mod_id] if mod_id else []))
     rt_sel = read_run_config_readonly(root).get("target_runtime_selection")
@@ -1146,26 +1208,44 @@ def execute_client_smoke(
         with TemporaryDirectory(dir=rt_parent) as tmp:
             classes = Path(tmp) / "classes"
             extract_binary(jar_p, classes)
-            probes.append(
-                run_client_probe(
-                    root,
-                    ws,
-                    execution_id=f"{ctx.ticket_id}-cli-{idx}",
-                    manifest=manifest_obj,
-                    mod_ids=expected_mods,
-                    cache_name="acceptance-client-gradle-cache",
-                    binary_classes_dir=classes,
-                    package_index=(idx if len(probe_jars) > 1 else None),
-                    runtime_selection=rt_sel,
-                    cancel_check=ctx._cancel_check,
+            raw = dict(run_client_probe(
+                root,
+                ws,
+                execution_id=f"{ctx.ticket_id}-cli-{idx}",
+                manifest=manifest_obj,
+                mod_ids=expected_mods,
+                cache_name="acceptance-client-gradle-cache",
+                binary_classes_dir=classes,
+                package_index=(idx if len(probe_jars) > 1 else None),
+                runtime_selection=rt_sel,
+                cancel_check=ctx._cancel_check,
+            ))
+            if raw.get("process_executed") is True:
+                c_errs = validate_probe_report_against_contract(
+                    raw,
+                    side="client",
+                    expected_mods=expected_mods,
+                    target_loader=target_loader,
+                    target_minecraft=target_mc,
+                    expect_pass=True,
                 )
-            )
+                if c_errs:
+                    raw["status"] = "failed"
+                    raw["contract_errors"] = c_errs
+                    raw["errors"] = [*list(raw.get("errors") or ()), *c_errs]
+            probes.append(raw)
 
     probe = _combined_gate(probes)
     reached_title = bool(probe.get("reached_title"))
     exec_ok = probe.get("process_executed") is True
     ok = probe.get("status") == "passed" and exec_ok and reached_title
     errors = list(probe.get("errors", [])) + ([] if exec_ok else ["client_probe_not_executed"])
+    pending_scopes = list(PENDING_VERIFICATION_SCOPES)
+    eff_probe_meta = dict(probe_meta) if isinstance(probe_meta, Mapping) else _resolve_probe_metadata(root)
+    for extra in (eff_probe_meta.get("probe_unverified_checks") or ()):
+        tag = f"probe:{extra}"
+        if tag not in pending_scopes:
+            pending_scopes.append(tag)
     report_doc = {
         "schema_version": 1,
         "kind": "neoforge_client_probe_gate",
@@ -1174,7 +1254,9 @@ def execute_client_smoke(
         "reached_title": reached_title,
         "errors": errors,
         "acceptance_status": "unverified",
-        "pending_verification": list(PENDING_VERIFICATION_SCOPES),
+        "pending_verification": pending_scopes,
+        **({"probe_source": eff_probe_meta["probe_source"]} if eff_probe_meta.get("probe_source") else {}),
+        **({"probe_unverified_checks": list(eff_probe_meta["probe_unverified_checks"])} if "probe_unverified_checks" in eff_probe_meta else {}),
     }
     if not ok:
         log_tail = _probe_failure_log_tail(root, probe)
@@ -1212,9 +1294,10 @@ def step_target_verify(
     """Unified preflight, server boot/registry probe, client TitleScreen smoke, and artifact verification."""
     from .artifact_verification import execute_artifact_verification
 
-    del base_commit, probe
+    del base_commit
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
+    probe_meta = _resolve_probe_metadata(root, probe)
     src_map = _unwrap_map(source)
     mode = str(src_map.get("workflow_mode") or "")
     has_handoff_input = (
@@ -1229,7 +1312,7 @@ def step_target_verify(
         )
     )
     if has_handoff_input:
-        return execute_artifact_verification(ctx, source=source, env=env)
+        return execute_artifact_verification(ctx, source=source, env=env, probe_meta=probe_meta)
 
     _materialize_build_inputs_from_snapshot(ws, build)
     pref = execute_acceptance_preflight(ctx, env=env)
@@ -1264,9 +1347,9 @@ def step_target_verify(
         }
 
     sealed_jars = _materialize_sealed_jars(ctx, ws)
-    srv = execute_server_probe(ctx, env=env, source=source, sealed_jars=sealed_jars)
-    cli = execute_client_smoke(ctx, source=source, sealed_jars=sealed_jars)
-    return {
+    srv = execute_server_probe(ctx, env=env, source=source, sealed_jars=sealed_jars, probe_meta=probe_meta)
+    cli = execute_client_smoke(ctx, source=source, env=env, sealed_jars=sealed_jars, probe_meta=probe_meta)
+    verify_res: dict[str, Any] = {
         "preflight_status": "passed",
         "alignment_status": "passed",
         "server_probe_status": "passed",
@@ -1276,6 +1359,11 @@ def step_target_verify(
         "loaded_mods": list(srv["loaded_mods"]),
         "reached_title": bool(cli["reached_title"]),
     }
+    if probe_meta.get("probe_source"):
+        verify_res["probe_source"] = str(probe_meta["probe_source"])
+    if "probe_unverified_checks" in probe_meta:
+        verify_res["probe_unverified_checks"] = list(probe_meta["probe_unverified_checks"])
+    return verify_res
 
 
 @triad_step("delivery")
@@ -1369,18 +1457,39 @@ def step_delivery(
         local_sync = export_verified_tree_to_local_workspace(ws, ws_spec)
 
     terminal_status = "succeeded" if full_scope else "unverified"
-    report = {
+    probe_meta = _resolve_probe_metadata(root)
+    eff_probe_source = ver_map.get("probe_source") or probe_meta.get("probe_source")
+    eff_probe_unverified = list(
+        ver_map["probe_unverified_checks"]
+        if "probe_unverified_checks" in ver_map
+        else (probe_meta.get("probe_unverified_checks") or ())
+    )
+    pending_scopes = list(PENDING_VERIFICATION_SCOPES)
+    for extra in eff_probe_unverified:
+        tag = f"probe:{extra}"
+        if tag not in pending_scopes:
+            pending_scopes.append(tag)
+    report: dict[str, Any] = {
         "schema_version": 1, "status": terminal_status, "hard_gates_status": "passed",
-        "acceptance_status": "unverified", "pending_verification": list(PENDING_VERIFICATION_SCOPES),
+        "acceptance_status": "unverified", "pending_verification": pending_scopes,
         "candidate_commit": ctx.base_sha, "target_commit": ctx.base_sha,
         "jars": exported_jars, "local_workspace_sync": local_sync, "events": ".modport/sdk/state.sqlite3",
     }
+    if eff_probe_source:
+        report["probe_source"] = str(eff_probe_source)
+    if eff_probe_unverified or "probe_unverified_checks" in ver_map:
+        report["probe_unverified_checks"] = [str(x) for x in eff_probe_unverified]
     encoded = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     atomic_publish_file(ws / ".modport/out/delivery-report.json", encoded)
     atomic_publish_file(root / "artifacts" / "delivery-report.json", encoded)
-    return {
+    deliv_out: dict[str, Any] = {
         "status": terminal_status,
         "hard_gates_status": "passed",
         "acceptance_status": "unverified",
         "jars": exported_jars,
     }
+    if eff_probe_source:
+        deliv_out["probe_source"] = str(eff_probe_source)
+    if eff_probe_unverified or "probe_unverified_checks" in ver_map:
+        deliv_out["probe_unverified_checks"] = [str(x) for x in eff_probe_unverified]
+    return deliv_out

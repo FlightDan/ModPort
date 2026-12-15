@@ -18,7 +18,7 @@ from pathlib import Path
 import secrets
 import stat
 import time
-from typing import Iterator
+from typing import Any, Iterator
 
 
 LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = 1, 2, 4, 8
@@ -41,21 +41,22 @@ class _FILE_INFORMATION(ctypes.Structure):
                 ("index_high", ctypes.c_uint32), ("index_low", ctypes.c_uint32)]
 
 
-def flock(fd: int, operation: int) -> None:
+def flock(fd: int | Any, operation: int) -> None:
     """Advisory lock; Windows uses one reserved byte and no descriptor cache.
 
 Windows callers acquire once, then unlock or close. Reentrant acquisition and
 lock upgrading are intentionally not emulated: caching fd/inode ownership is
 unsafe because close/reopen can reuse both identities.
 """
+    raw_fd = fd if isinstance(fd, int) else int(fd.fileno())
     if os.name != "nt":
         import fcntl
-        fcntl.flock(fd, operation)
+        fcntl.flock(raw_fd, operation)
         return
     from .windows_process import kernel32, win_error
     import msvcrt
     api = kernel32()
-    handle = msvcrt.get_osfhandle(fd)
+    handle = msvcrt.get_osfhandle(raw_fd)
     offset = _OVERLAPPED()
     offset.offset, offset.offset_high = 0xFFFFFFFE, 0x7FFFFFFF
     requested = operation & (LOCK_SH | LOCK_EX | LOCK_UN)

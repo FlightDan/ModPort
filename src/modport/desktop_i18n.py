@@ -45,6 +45,10 @@ def language_scope(locale):
         _language.reset(token)
 
 
+def current_language():
+    return _language.get()
+
+
 # Explicit desktop strings; unknown messages pass through unchanged.
 MESSAGES = {
     '子任务': 'Subagents',
@@ -94,6 +98,24 @@ MESSAGES = {
     '不支持此环境准备操作。': 'This environment preparation action is not supported.',
     '工作目录不能是符号链接。': 'The workspace directory must not be a symbolic link.',
     '工作目录已准备。': 'The workspace is ready.', '环境检查已完成。': 'The environment check is complete.',
+    '安装到 ModPort 目录（推荐）': 'Install to ModPort folder (Recommended)',
+    '安装到全局': 'Install globally',
+    '自定义': 'Custom',
+    '检测到本机已安装 Java，已直接复用：{detail}': 'Detected existing Java installation and reused it: {detail}',
+    'Java 21 已安装到 ModPort 目录：{detail}': 'Java 21 installed to ModPort folder: {detail}',
+    'Java 21 已安装到当前用户全局目录：{detail}': 'Java 21 installed to current user global directory: {detail}',
+    '自动安装 JDK 失败：{detail}': 'Automatic JDK installation failed: {detail}',
+    '已开始在后台安装 JDK 21。': 'Started installing JDK 21 in the background.',
+    'JDK 21 安装已在后台进行中。': 'JDK 21 installation is already running in the background.',
+    '已取消 JDK 21 安装，临时文件已清理。': 'Cancelled JDK 21 installation and cleaned up temporary files.',
+    '已有另一个安装进程正在运行，请等待其完成后重试。': 'Another JDK installer process is already running; wait for it to finish and try again.',
+    '已绑定本地 JDK：{detail}': 'Configured local JDK: {detail}',
+    '已清除自定义 JDK 配置，恢复自动检测。': 'Cleared custom JDK path and restored automatic detection.',
+    '不支持的 Java 安装参数。': 'Unsupported Java installation parameters.',
+    '不支持的本地 JDK 目录参数。': 'Unsupported local JDK folder parameters.',
+    '所选目录不存在或不是有效目录。': 'The selected path does not exist or is not a directory.',
+    '所选目录仅包含 JRE（缺少 javac），请选择完整的 JDK 目录。': 'The selected folder contains a JRE without javac. Please select a full JDK folder.',
+    '所选目录中未找到有效的 JDK（需要 bin/java 与 bin/javac）。': 'No valid JDK (bin/java and bin/javac) was found in the selected folder.',
     '请求必须是 JSON 对象。': 'The request must be a JSON object.',
     '不支持的本地目录参数。': 'Unsupported local folder parameters.',
     '请求来源不正确。': 'The request origin is invalid.', '请求须使用 JSON。': 'The request must use JSON.',
@@ -101,6 +123,22 @@ MESSAGES = {
     '本机服务无法完成此请求，请查看实例诊断。': 'The local service could not complete this request. Check the instance diagnostics.',
     'Application authentication required': 'Application authentication required',
     '无限预算开关必须是布尔值。': 'The unlimited budget switch must be a boolean.',
+    '客户端无头显示': 'Headless client display',
+    '未检测到 Xvfb（完整客户端冒烟探针需要；仅编译校验可不安装）。': 'Xvfb was not detected (required for full client smoke probe; optional for compile-only validation).',
+    '内嵌 Agent 运行时': 'Embedded agent runtime',
+    '验证范围须为 full 或 compile_package。': 'Validation scope must be full or compile_package.',
+    '工作流模式须为 migration 或 artifact_verification。': 'Workflow mode must be migration or artifact_verification.',
+    '不支持的连接测试参数。': 'Unsupported connection probe parameters.',
+    '不支持的单价查询参数。': 'Unsupported price lookup parameters.',
+    '单价查询模型列表格式不正确。': 'Invalid model list for price lookup.',
+    '不支持的远程监控参数。': 'Unsupported remote monitor parameters.',
+    '不支持的远程监控操作。': 'Unsupported remote monitor action.',
+    '缓存清理不接受额外参数。': 'Cache pruning does not accept extra parameters.',
+    '监听地址格式不正确。': 'Invalid listen host address.',
+    '端口须为 0–65535 的整数。': 'Port must be an integer between 0 and 65535.',
+    '模型列表响应超出读取上限': 'Model list response exceeded the read limit.',
+    '不允许重定向到其他地址': 'Redirects to another address are not followed.',
+    '连接成功': 'Connection succeeded',
 }
 
 # Translations for fixed English service and supervisor validation messages.
@@ -254,7 +292,9 @@ MESSAGES.update({
     '此实例已结束，不能再调度监督对话。': 'This instance has ended and cannot schedule another supervisor conversation.',
     'Supervisor 正在处理上一条消息，请稍后再发送。': 'The supervisor is processing the previous message. Send another one later.',
     '选择的模型 {model} 不在已配置的模型列表中，请添加该模型或修改角色选择。': 'Selected model {model} is not configured. Add it or change the role selection.',
+    '「{target}」选择的模型 {model} 不在已配置的模型列表中，请添加该模型或修改角色选择。': 'Selected model {model} for {target} is not configured. Add it or change the role selection.',
     '模型 {model} 不支持推理强度 {effort}，可选值为：{supported}。': 'Model {model} does not support reasoning effort {effort}. Available values: {supported}.',
+    '「{target}」选择的模型 {model} 不支持推理强度 {effort}，可选值为：{supported}。': 'Model {model} for {target} does not support reasoning effort {effort}. Available values: {supported}.',
     '版本声明文件 {path} 超出读取上限，请手动确认版本。': 'Version declaration file {path} exceeds the read limit. Confirm the versions manually.',
     '已排除 {count} 个命名文件或目录；目录内容未读取，按入口计数。': 'Excluded {count} named files or folders. Folder contents were not read; each folder counts as one entry.',
     '请选择 Git 仓库根目录：{path}': 'Select the Git repository root: {path}',
@@ -272,6 +312,10 @@ CHINESE_MESSAGES.update({
     'Configure between 1 and 64 models per provider': '每个提供方请配置 1–64 个模型',
     'Invalid model settings fields': '模型设置字段无效',
     'Invalid budget settings fields': '预算设置字段无效',
+    'Invalid billing settings fields': '计费设置字段无效',
+    'Invalid pricing model identifier': '计费模型标识无效',
+    'Invalid preferences fields': '环境偏好设置字段无效',
+    'Invalid remote monitor host': '远程监控监听地址无效',
     'Model IDs must be unique literal identifiers within a provider': '同一提供方的模型标识须唯一且为字面值',
     'Model token limits must be positive integers with output at most context': '模型 Token 上限须为正整数，且输出上限不能超过上下文上限',
     'Invalid model reasoning efforts': '模型推理强度配置无效', 'Invalid provider API key': '提供方 API 密钥无效',
@@ -295,7 +339,9 @@ _TEMPLATES = (
     ('请选择 Git 仓库根目录：{path}', r'请选择 Git 仓库根目录：(?P<path>.+)'),
     ('本地源码 Git 操作失败：{detail}', r'本地源码 Git 操作失败：(?P<detail>[\s\S]+)'),
     ('选择的模型 {model} 不在已配置的模型列表中，请添加该模型或修改角色选择。', r'选择的模型 (?P<model>.+) 不在已配置的模型列表中，请添加该模型或修改角色选择。'),
+    ('「{target}」选择的模型 {model} 不在已配置的模型列表中，请添加该模型或修改角色选择。', r'「(?P<target>[^」]+)」选择的模型 (?P<model>.+) 不在已配置的模型列表中，请添加该模型或修改角色选择。'),
     ('模型 {model} 不支持推理强度 {effort}，可选值为：{supported}。', r'模型 (?P<model>.+) 不支持推理强度 (?P<effort>[^，]+)，可选值为：(?P<supported>.+)。'),
+    ('「{target}」选择的模型 {model} 不支持推理强度 {effort}，可选值为：{supported}。', r'「(?P<target>[^」]+)」选择的模型 (?P<model>.+) 不支持推理强度 (?P<effort>[^，]+)，可选值为：(?P<supported>.+)。'),
 )
 
 
@@ -346,7 +392,9 @@ def validation_message(error):
         trace = trace.tb_next
     module = trace.tb_frame.f_globals.get('__name__')
     if module not in {'modport.desktop_service', 'modport.desktop_model_settings',
-                      'modport.desktop_local_source', 'modport.desktop_state', 'modport.model_policy', 'modport.models'}:
+                      'modport.desktop_local_source', 'modport.desktop_state', 'modport.model_policy', 'modport.models',
+                      'modport.ui_server.app', 'modport.ui_server.auth', 'modport.ui_server.projection',
+                      'modport.ui_server.router_common', 'modport.ui_server.router_desktop', 'modport.ui_server.router_web'}:
         return str(error)
     return owned_display(str(error))
 

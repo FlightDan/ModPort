@@ -27,6 +27,7 @@ from .lifecycle import (
 )
 from .native_projection import read_run_snapshot_readonly
 from .operations import header_matches_sdk_input
+from .platform_files import file_os as _fos
 from .platform_runtime import driver_namespace_match, process_alive
 from .sdk_compat import (
     COMPATIBLE_RUN_SDK_VERSIONS,
@@ -517,7 +518,7 @@ class ProgressStore:
         try:
             if not path.is_file() or path.is_symlink():
                 return None
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            fd = _fos.open(path, _fos.O_RDONLY | _fos.O_NONBLOCK | _fos.O_NOFOLLOW)
             with os.fdopen(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     return None
@@ -763,6 +764,7 @@ class ProgressStore:
                 "reasoning_tokens": self._metric(raw_bd.get("reasoning_tokens")),
                 "visible_output_tokens": self._metric(raw_bd.get("visible_output_tokens")),
                 "total_tokens": self._metric(raw_bd.get("total_tokens")),
+                "model_turns": self._metric(raw_bd.get("model_turns")),
                 "cache_hit_ratio": self._finite_number(raw_bd.get("cache_hit_ratio")),
                 "reasoning_ratio": self._finite_number(raw_bd.get("reasoning_ratio")),
                 "breakdown_complete": bool(raw_bd.get("breakdown_complete")),
@@ -1002,7 +1004,7 @@ class ProgressStore:
         path = self._contained(root / relative)
         if not path.resolve().is_relative_to(root):
             raise ProgressReadError("摘要引用超出运行目录")
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        descriptor = _fos.open(path, _fos.O_RDONLY | _fos.O_NONBLOCK | _fos.O_NOFOLLOW)
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ProgressReadError("摘要必须是普通文件")

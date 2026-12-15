@@ -297,7 +297,7 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
                                             "id": "call_write_1",
                                             "type": "function",
                                             "function": {
-                                                "name": "file_write",
+                                                "name": "write",
                                                 "arguments": json.dumps({
                                                     "path": "PortedBlock.java",
                                                     "content": "public class PortedBlock {}\n",
@@ -309,7 +309,7 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
                                             "id": "call_read_2",
                                             "type": "function",
                                             "function": {
-                                                "name": "read_run_artifact",
+                                                "name": "read",
                                                 "arguments": json.dumps({"path": ".modport/in/spec.txt"}),
                                             },
                                         },
@@ -409,8 +409,11 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
             self.assertEqual("public class PortedBlock {}\n", (ws / "PortedBlock.java").read_text(encoding="utf-8"))
             self.assertEqual(2, len(requests_seen))
             turn1_tool_names = [t["function"]["name"] for t in requests_seen[0].get("tools") or []]
-            self.assertIn("file_write", turn1_tool_names)
-            self.assertIn("modport_sandbox_read_run_artifact", turn1_tool_names)
+            self.assertIn("write", turn1_tool_names)
+            self.assertIn("edit", turn1_tool_names)
+            self.assertIn("grep", turn1_tool_names)
+            self.assertIn("glob", turn1_tool_names)
+            self.assertIn("build", turn1_tool_names)
             self.assertNotIn("read_run_artifact", turn1_tool_names)
             self.assertNotIn("agent_call", turn1_tool_names)
             turn2_tools = [m["content"] for m in requests_seen[1].get("messages") or [] if m.get("role") == "tool"]
@@ -571,7 +574,7 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
                                             "id": "call_pref_read",
                                             "type": "function",
                                             "function": {
-                                                "name": "modport_sandbox_read_run_artifact",
+                                                "name": "read",
                                                 "arguments": json.dumps({"path": ".modport/in/spec.txt"}),
                                             },
                                         },
@@ -650,11 +653,12 @@ class SDK09WorkflowIntegrationTests(unittest.TestCase):
             with patch("modport.opencode_provider.managed_provider_config", return_value=providers):
                 app = build_agent_app(root, model_policy=policy)
                 try:
-                    self.assertIn("modport_sandbox_read_run_artifact", app._custom_tools)
-                    self.assertIn("read_run_artifact", app._custom_tools)
+                    self.assertIn("archive", app._custom_tools)
+                    self.assertIn("graph", app._custom_tools)
+                    self.assertNotIn("read_run_artifact", app._custom_tools)
                     call = app.invoke(
                         "code_review",
-                        {"instruction": "Read .modport/in/spec.txt via modport_sandbox_read_run_artifact"},
+                        {"instruction": "Read .modport/in/spec.txt via read"},
                         request_id="req-prefixed-1",
                         session_key="cr-prefixed-1",
                         workspace=ws,
@@ -707,7 +711,7 @@ class SDKCompatibilityTests(unittest.TestCase):
 
     def test_real_source_release(self):
         self.assertEqual(sdk_release(), SDK_VERSION)
-        self.assertEqual(SDK_VERSION, "0.9.0.dev1")
+        self.assertEqual(SDK_VERSION, "0.9.0.dev2")
 
     def test_wrong_versions_are_rejected(self):
         for bad_ver in ("0.5.1", "0.8.2", None):

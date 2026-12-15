@@ -10,9 +10,15 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import errno
+try:
+    import fcntl as _stdlib_fcntl
+except ImportError:  # pragma: no cover - Windows
+    _stdlib_fcntl = None  # type: ignore[assignment]
 from pathlib import Path
 import select
 import stat
+import struct
+import sys
 import threading
 import time
 from types import TracebackType
@@ -25,6 +31,25 @@ from .platform_runtime import process_birth
 
 DRIVER_LOCK_NAME = ".modport-driver.lock"
 FORK_ACK_TIMEOUT = 5.0
+_F_OFD_GETLK = 36
+_F_OFD_SETLK = 37
+
+
+def _try_acquire_ofd_wrlck(descriptor: int) -> None:
+    if not sys.platform.startswith("linux") or _stdlib_fcntl is None:
+        return
+    payload = struct.pack("hhqqihh", _stdlib_fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0, 0, 0)
+    _stdlib_fcntl.fcntl(descriptor, _F_OFD_SETLK, payload)
+
+
+def _release_ofd_lock(descriptor: int) -> None:
+    if not sys.platform.startswith("linux") or _stdlib_fcntl is None:
+        return
+    try:
+        payload = struct.pack("hhqqihh", _stdlib_fcntl.F_UNLCK, os.SEEK_SET, 0, 0, 0, 0, 0)
+        _stdlib_fcntl.fcntl(descriptor, _F_OFD_SETLK, payload)
+    except OSError:
+        pass
 
 
 class DriverLeaseError(RuntimeError):
@@ -228,6 +253,14 @@ class DriverLease:
             with _lease_fds_guard:
                 try:
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        _try_acquire_ofd_wrlck(descriptor)
+                    except BaseException:
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        raise
                 except OSError as error:
                     if error.errno in {errno.EACCES, errno.EAGAIN}:
                         raise DriverLeaseBusyError(f"another driver already owns root {self.root}") from error
@@ -245,6 +278,7 @@ class DriverLease:
             return
         with _lease_fds_guard:
             try:
+                _release_ofd_lock(descriptor)
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 try:
@@ -293,6 +327,13 @@ def is_driver_lease_held(run_dir: str | Path) -> bool:
     try:
         if os.name == "nt":
             descriptor = safe_open(root, DRIVER_LOCK_NAME, os.O_RDWR)
+        elif sys.platform.startswith("linux"):
+            descriptor = os.open(
+                DRIVER_LOCK_NAME,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=root_descriptor,
+            )
         else:
             descriptor = os.open(
                 DRIVER_LOCK_NAME,
@@ -307,6 +348,11 @@ def is_driver_lease_held(run_dir: str | Path) -> bool:
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             return False
+        if sys.platform.startswith("linux") and _stdlib_fcntl is not None:
+            query = struct.pack("hhqqihh", _stdlib_fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0, 0, 0)
+            res = _stdlib_fcntl.fcntl(descriptor, _F_OFD_GETLK, query)
+            l_type = struct.unpack("hhqqihh", res)[0]
+            return l_type != _stdlib_fcntl.F_UNLCK
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
@@ -344,6 +390,14 @@ def hold_driver_lock_nonblocking(run_dir: str | Path) -> Iterator[None]:
         os.set_inheritable(descriptor, False)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                _try_acquire_ofd_wrlck(descriptor)
+            except BaseException:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                raise
             acquired = True
         except OSError as error:
             if error.errno in {errno.EACCES, errno.EAGAIN}:
@@ -353,6 +407,7 @@ def hold_driver_lock_nonblocking(run_dir: str | Path) -> Iterator[None]:
     finally:
         try:
             if acquired:
+                _release_ofd_lock(descriptor)
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)

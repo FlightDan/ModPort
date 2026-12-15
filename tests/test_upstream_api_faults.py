@@ -310,8 +310,8 @@ class UpstreamAPIFaultInjectionTests(unittest.TestCase):
             self.assertEqual(["bailian/deepseek-v4-flash-0731"], spec["agents"]["coder"]["runtime"]["fallbacks"])
             app = build_agent_app(root, model_policy=policy)
             try:
-                self.assertIn("run_project_command", app._custom_tools)
-                self.assertIn("update_working_goal", app._custom_tools)
+                self.assertIn("build", app._custom_tools)
+                self.assertIn("goal", app._custom_tools)
             finally:
                 app.close()
 

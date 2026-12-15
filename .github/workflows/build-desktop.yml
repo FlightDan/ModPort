@@ -1,0 +1,143 @@
+name: Build and Verify ModPort Desktop & UI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify-backend-and-frontend:
+    name: Verify Python Service, OpenAPI Drift & React Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Dispatcher SDK and ModPort
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip "setuptools>=77" wheel
+          git clone --depth 1 --branch v0.9.0.dev2 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
+          .venv/bin/python -m pip wheel --no-deps ./dispatcher-sdk -w /tmp/sdk-wheels
+          .venv/bin/python -m pip install /tmp/sdk-wheels/dispatcher_sdk-0.9.0.dev2-py3-none-any.whl PyYAML
+          .venv/bin/python -m pip install -e .
+
+      - name: Set up pnpm and Node.js 22
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Verify frontend OpenAPI schema, types, unit tests, and production bundle
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm check:api
+          pnpm typecheck
+          pnpm test
+          pnpm build
+
+      - name: Run Python UI, desktop, web, and invariant unit tests
+        run: |
+          .venv/bin/python scripts/lint_repo_invariants.py
+          .venv/bin/python -m unittest discover -s tests -p 'test_ui_server.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_desktop_and_platform.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_atomic_desktop_control.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_cli_and_web.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_repo_invariants.py' -v
+
+      - name: Build Python wheel and verify embedded UI assets
+        run: |
+          .venv/bin/python -m pip wheel --no-deps . -w dist
+          .venv/bin/python -c "import zipfile, glob; whl = glob.glob('dist/modport-*.whl')[0]; names = zipfile.ZipFile(whl).namelist(); assert 'modport/ui_static/index.html' in names, names"
+
+  build-desktop-tauri:
+    name: Build Tauri v2 Desktop (${{ matrix.os }})
+    needs: verify-backend-and-frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            tauri_args: "--bundles deb"
+          - os: windows-latest
+            platform: windows
+            tauri_args: ""
+          - os: macos-latest
+            platform: macos
+            tauri_args: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK 4.1 dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libayatana-appindicator3-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build single frontend bundle into src/modport/ui_static
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Run Rust unit tests in src-tauri
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build Tauri v2 desktop binary and bundle
+        shell: bash
+        run: |
+          ./frontend/node_modules/.bin/tauri build ${{ matrix.tauri_args }}
+
+      - name: Upload desktop build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: modport-desktop-${{ matrix.platform }}
+          path: |
+            src-tauri/target/release/modport-desktop
+            src-tauri/target/release/modport-desktop.exe
+            src-tauri/target/release/bundle/**
+          if-no-files-found: warn

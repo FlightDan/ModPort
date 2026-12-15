@@ -219,6 +219,14 @@ def smoke_backend(python: Path, runtime: Path):
         "import modport",
         "assert Path(modport.__file__).resolve().is_relative_to(root)",
     ]
+    if (runtime / "modport" / "ui_server" / "__init__.py").is_file():
+        checks.extend([
+            "import fastapi, uvicorn",
+            "from modport.ui_server import create_app",
+            "assert callable(create_app)",
+            'assert Path(fastapi.__file__).resolve().is_relative_to(root)',
+            'assert Path(uvicorn.__file__).resolve().is_relative_to(root)',
+        ])
     if (runtime / "modport" / "jvm_ast.py").is_file():
         checks.extend([
             "import click, httpx, packaging.version, psutil, pydantic, pydantic_core, tree_sitter, tree_sitter_java, tree_sitter_kotlin",
@@ -305,7 +313,49 @@ def archive_bundle(bundle: Path, platform: str):
     return str(destination)
 
 
-def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_wheel: Path | None = None, *, wheelhouse: Path | None = None):
+def _install_tauri_shell(platform: str, root: Path, downloads: Path, bundle: Path, tauri_binary: Path | None) -> None:
+    target_name = 'ModPort.exe' if platform == 'windows' else 'ModPort'
+    if tauri_binary is not None:
+        source = tauri_binary.expanduser().absolute()
+        require_local_path(source, source.parent)
+        copy_file(source, bundle / target_name, root=source.parent)
+        if platform != 'windows':
+            (bundle / target_name).chmod(0o755)
+        return
+    archive_path = downloads / f'tauri-{platform}.zip'
+    if archive_path.is_file():
+        with zipfile.ZipFile(archive_path) as archive:
+            archive.extractall(bundle)
+        raw_name = 'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
+        if (bundle / raw_name).is_file() and not (bundle / target_name).exists():
+            (bundle / raw_name).rename(bundle / target_name)
+        if platform != 'windows' and (bundle / target_name).is_file():
+            (bundle / target_name).chmod(0o755)
+        return
+    default_bin = root / 'src-tauri' / 'target' / 'release' / (
+        'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
+    )
+    if default_bin.is_file():
+        copy_file(default_bin, bundle / target_name, root=root)
+        if platform != 'windows':
+            (bundle / target_name).chmod(0o755)
+        return
+    raise FileNotFoundError(
+        f'Tauri v2 shell binary missing for {platform}; build src-tauri first, '
+        f'pass --tauri-binary PATH, or provide {archive_path}'
+    )
+
+
+def assemble(
+    platform: str,
+    root: Path,
+    destination: Path,
+    sdk_root: Path,
+    sdk_wheel: Path | None = None,
+    *,
+    wheelhouse: Path | None = None,
+    tauri_binary: Path | None = None,
+):
     sdk_root = sdk_root.expanduser().absolute()
     if not (sdk_root / 'src' / 'dispatcher_sdk').is_dir():
         raise ValueError('SDK source is missing; place the finalized checkout in '
@@ -319,16 +369,15 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
         raise ValueError('SDK source release must match the exact ModPort dispatcher-sdk dependency pin')
     sdk_wheel = (sdk_wheel or root / 'build' / 'sdk-release' / sdk_version /
                  f'dispatcher_sdk-{sdk_version}-py3-none-any.whl').expanduser().absolute()
-    package_path = root / 'desktop' / 'package.json'
-    require_local_path(package_path, root)
-    application_version = json.loads(package_path.read_text(encoding='utf-8'))['version']
+    tauri_conf_path = root / 'src-tauri' / 'tauri.conf.json'
+    require_local_path(tauri_conf_path, root)
+    application_version = json.loads(tauri_conf_path.read_text(encoding='utf-8'))['version']
     downloads = root / 'build' / 'desktop' / 'downloads'
     bundle = destination / ('ModPort-' + platform + '-x64')
     if bundle.exists():
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
-    with zipfile.ZipFile(downloads / ('electron-' + platform + '.zip')) as archive:
-        archive.extractall(bundle)
+    _install_tauri_shell(platform, root, downloads, bundle, tauri_binary)
     runtime = bundle / 'runtime'
     runtime.mkdir()
     copy_source_tree(root, 'src/modport', runtime / 'modport')
@@ -353,10 +402,6 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
         fields.append('Requires-Python: ' + modport_project['requires-python'])
     fields.extend('Requires-Dist: ' + requirement for requirement in modport_project.get('dependencies', []))
     (metadata / 'METADATA').write_text('\n'.join(fields) + '\n', encoding='utf-8')
-    native = bundle / 'resources' / 'app'
-    native.mkdir(parents=True, exist_ok=True)
-    for name in ('package.json', 'main.cjs', 'preload.cjs', 'i18n.cjs', 'updates.cjs'):
-        copy_file(root / 'desktop' / name, native / name, root=root)
     tools = bundle / 'tools'
     tools.mkdir()
     has_opencode = False
@@ -375,9 +420,6 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
             has_opencode = True
     licenses = bundle / 'licenses'
     licenses.mkdir()
-    # Electron extracts its own LICENSE at the bundle root. Preserve it before
-    # placing ModPort's LICENSE there; Chromium's separate notices stay in place.
-    shutil.copy2(bundle / 'LICENSE', licenses / 'Electron-LICENSE.txt')
     for name in ('LICENSE', 'NOTICE', 'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md'):
         copy_file(root / name, bundle / name, root=root)
     for name in ('LICENSE', 'NOTICE'):
@@ -392,13 +434,9 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
             archive.extractall(python)
         # Embedded Python enables only the bundled source root and stdlib.
         (python / 'python313._pth').write_text('python313.zip\n.\n../runtime\n', encoding='utf-8')
-        (bundle / 'electron.exe').rename(bundle / 'ModPort.exe')
     else:
         with tarfile.open(downloads / 'python-linux.tar.gz') as archive:
             archive.extractall(bundle, filter='data')
-        for name in ('electron', 'chrome-sandbox', 'chrome_crashpad_handler'):
-            (bundle / name).chmod(0o755)
-        (bundle / 'electron').rename(bundle / 'ModPort')
         # -I host MCP subprocesses need the bundled SDK without relying on env.
         site = next((bundle / 'python' / 'lib').glob('python*/site-packages'))
         (site / 'modport-runtime.pth').write_text('../../../../runtime\n', encoding='utf-8')
@@ -414,18 +452,19 @@ def assemble(platform: str, root: Path, destination: Path, sdk_root: Path, sdk_w
     copy_sdk_sources(sdk_root, sdk_source)
     (source / 'README.md').write_text(
         '# Corresponding source\n\n'
-        'ModPort source is in `modport/`; the exact supplied SDK source is in '
-        '`dispatcher-sdk/`. See `modport/docs/BUILDING.md` for build instructions.\n'
+        'ModPort source (including `frontend/` and `src-tauri/`) is in `modport/`; '
+        'the exact supplied SDK source is in `dispatcher-sdk/`. See `modport/docs/BUILDING.md` '
+        'for build instructions.\n'
         'Install the SDK first, then ModPort. Rebuilding the desktop bundle also '
-        'requires the official runtime archives documented there.\n'
+        'requires the Rust toolchain, Node/pnpm, and official Python runtime archives documented there.\n'
         'The runtime Python modules in `../runtime/` are also supplied as source.\n',
         encoding='utf-8',
     )
     (bundle / 'build-info.json').write_text(json.dumps({
         'application_version': application_version, 'workflow_version': workflow_version(root),
         'modport_version': modport_project['version'], 'sdk_version': sdk_version,
-        'electron_version': '44.5.1', 'opencode_version': '1.19.6' if has_opencode else None,
-        'agent_runtime': 'BashHarnessAdapter', 'platform': platform,
+        'desktop_shell': 'tauri-v2', 'opencode_version': '1.19.6' if has_opencode else None,
+        'agent_runtime': 'DurableAgentRuntime', 'platform': platform,
         'native_windows_acceptance': 'unverified' if platform == 'windows' else None,
     }, indent=2) + '\n', encoding='utf-8')
     archive = archive_bundle(bundle, platform)
@@ -439,6 +478,8 @@ def main():
                         help='official SDK release source (default: dispatcher-sdk/ in this checkout)')
     parser.add_argument('--sdk-wheel', type=Path,
                         help='official SDK wheel (default: build/sdk-release/VERSION/dispatcher_sdk-VERSION-py3-none-any.whl)')
+    parser.add_argument('--tauri-binary', type=Path,
+                        help='compiled Tauri v2 modport-desktop binary for the target platform')
     parser.add_argument('--wheelhouse', type=Path, help='offline runtime dependency wheels for the selected target(s)')
     parser.add_argument('--destination', type=Path)
     args = parser.parse_args()
@@ -446,7 +487,15 @@ def main():
     destination = args.destination or root / 'dist' / 'desktop'
     destination.mkdir(parents=True, exist_ok=True)
     for platform in ('linux', 'windows') if args.platform == 'both' else (args.platform,):
-        assemble(platform, root, destination, args.sdk_root or root / 'dispatcher-sdk', args.sdk_wheel, wheelhouse=args.wheelhouse)
+        assemble(
+            platform,
+            root,
+            destination,
+            args.sdk_root or root / 'dispatcher-sdk',
+            args.sdk_wheel,
+            wheelhouse=args.wheelhouse,
+            tauri_binary=args.tauri_binary,
+        )
 
 
 if __name__ == '__main__':

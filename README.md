@@ -23,8 +23,6 @@ ModPort 是一个由 AI Agent 驱动的 Minecraft Mod 迁移工具，帮助你�
 
 ## 如何使用
 
-### 桌面版：下载，配置，开始迁移
-
 Windows 和 Linux 用户可以直接从 **[GitHub Releases](https://github.com/FlightDan/ModPort/releases)** 下载对应的桌面包。
 
 | 平台 | 启动方式 |
@@ -32,7 +30,7 @@ Windows 和 Linux 用户可以直接从 **[GitHub Releases](https://github.com/F
 | Windows | 解压到本地目录，运行 `ModPort.exe` |
 | Linux | 解压到本地目录，运行 `./ModPort` |
 
-桌面包已包含 Python 和 Dispatcher SDK（默认使用内嵌 `BashHarnessAdapter`，无需另装 OpenCode），无需另行安装这些运行时。你还需要准备 **Git、适合项目版本的 JDK，以及可用的模型服务**。Linux 项目执行需要 bubblewrap，客户端测试还需要 Xvfb；环境检查会提示缺少的依赖。
+桌面包已包含 Python 和 Dispatcher SDK（默认使用内嵌 `DurableAgentRuntime`，无需另装 OpenCode），无需另行安装这些运行时。你还需要准备 **Git、适合项目版本的 JDK，以及可用的模型服务**。Linux 项目执行需要 bubblewrap，客户端测试还需要 Xvfb；环境检查会提示缺少的依赖。
 
 1. **配置模型。** 打开右上角的“配置模型”，填写 API 地址、密钥和模型。可以分别指定困难任务与常规编码使用的模型，也可以共用一个模型。
 2. **选择项目。** 填写源码仓库与分支、标签或提交，也可以选择本地源码目录。确认源版本与目标版本，选择开发工作区。
@@ -40,117 +38,7 @@ Windows 和 Linux 用户可以直接从 **[GitHub Releases](https://github.com/F
 
 界面支持简体中文和英文，右上角可以随时切换。桌面版通过 Linux 的 systemd 或 Windows 的任务计划程序托管迁移；后台任务成功启动后，关闭窗口也不会取消迁移，重新打开即可继续查看。相关环境要求见[桌面版说明](docs/DESKTOP.md)。
 
-平台依赖、后台运行及当前验证范围见[桌面版说明](docs/DESKTOP.md)。Windows 已提供下载包，原生启动、恢复与沙箱行为仍待完整验证；macOS 测试列在下方 Roadmap。
-
-### CLI：从终端开始
-
-CLI 适合习惯终端、远程开发或脚本调用的用户，同样支持中英文。先安装 **Python 3.10+、Git 和适合项目的 JDK**，然后按平台安装。
-
-单独安装 Dispatcher SDK `0.9.0.dev1`。构建输入见 [构建指南](docs/BUILDING.md)。
-
-<details>
-<summary><strong>Linux 安装命令</strong></summary>
-
-```bash
-git clone https://github.com/FlightDan/ModPort.git
-cd ModPort
-python3 -m venv .venv
-source .venv/bin/activate
-
-python -m pip install --upgrade pip "setuptools>=77" wheel
-git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
-python -m pip wheel --no-deps ./dispatcher-sdk -w .
-python -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-python -m pip install -e .
-python -m pip check
-
-modport --lang zh-CN --help
-```
-
-Linux 项目执行还需要安装 bubblewrap；需要客户端测试时安装 Xvfb。具体安装方式取决于你的发行版。
-
-</details>
-
-<details>
-<summary><strong>Windows 安装命令（PowerShell）</strong></summary>
-
-```powershell
-git clone https://github.com/FlightDan/ModPort.git
-cd ModPort
-py -3 -m venv .venv
-
-.\.venv\Scripts\python.exe -m pip install --upgrade pip "setuptools>=77" wheel
-git clone --depth 1 --branch v0.9.0.dev1 https://github.com/FlightDan/dispatcher-sdk.git dispatcher-sdk
-.\.venv\Scripts\python.exe -m pip wheel --no-deps ./dispatcher-sdk -w .
-.\.venv\Scripts\python.exe -m pip install ./dispatcher_sdk-0.9.0.dev1-py3-none-any.whl PyYAML
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m pip check
-
-.\.venv\Scripts\modport.exe --lang zh-CN --help
-```
-
-下文的 `modport` 命令在 Windows 上使用 `.\.venv\Scripts\modport.exe` 调用。多行 Bash 示例需改为单行，或使用 PowerShell 的反引号续行。
-
-</details>
-
-配置所选模型服务与凭据后（默认使用内嵌 `BashHarnessAdapter`，如显式选用 OpenCode 适配器可另行安装 `opencode-ai@1.19.6`），查看并调整 ModPort 的模型设置：
-
-```bash
-modport models show
-modport models set --role planner --model PROVIDER/MODEL --reasoning-effort EFFORT
-modport models set --role coder --model PROVIDER/MODEL --reasoning-effort EFFORT
-```
-
-将 `PROVIDER/MODEL` 和 `EFFORT` 替换成服务支持的模型标识与思考强度。模型配置在启动迁移时保存，之后修改设置会用于新迁移。
-
-**命令行界面预览**（当前中文帮助输出）：
-
-```text
-$ modport --lang zh-CN status --help
-用法： modport status [-h] [--lang {en,zh-CN}] --run-dir RUN_DIR --run-id
-                      RUN_ID [--detail | --task-id TASK_ID]
-
-选项：
-  -h, --help         显示此帮助信息并退出
-  --lang {en,zh-CN}  界面语言（en 或 zh-CN）；手动选择会被记住
-  --run-dir RUN_DIR
-  --run-id RUN_ID
-  --detail           读取完整 Run 快照；可能需要有界的数据库备份
-  --task-id TASK_ID  读取一个任务最近的 SDK 尝试，不展开整个 Run
-```
-
-<details>
-<summary><strong>启动一次迁移</strong></summary>
-
-下面是 Bash 参数模板。将仓库地址、修订和版本占位符替换成你的项目实际值：
-
-```bash
-modport run \
-  --mod-id examplemod \
-  --source-repository https://github.com/YOUR_NAME/YOUR_MOD.git \
-  --source-revision COMMIT_OR_TAG \
-  --source-minecraft SOURCE_MINECRAFT_VERSION \
-  --source-loader forge \
-  --source-loader-version SOURCE_FORGE_VERSION \
-  --source-java SOURCE_JAVA_VERSION \
-  --target-minecraft TARGET_MINECRAFT_VERSION \
-  --target-loader neoforge \
-  --target-loader-version TARGET_NEOFORGE_VERSION \
-  --target-java TARGET_JAVA_VERSION
-```
-
-使用 `--max-seconds` 设置总时限、`--max-tokens` 设置总 Token 上限、`--max-agent-assignments` 设置 Agent 分派上限、`--max-parallel-coders` 设置并行编码任务数；用于测试或本地 AI 时可使用 `--unlimited-budget`（或环境变量 `MODPORT_UNLIMITED_BUDGET=1`）取消总时长、总 Token 与 Agent 调用/轮数上限，同时保留返工轮数与磁盘安全保护。默认验证范围为 `full`；选择 `--validation-scope compile_package` 只做编译打包，游戏行为仍为未验证。
-
-使用启动时返回的运行目录和 ID 查看状态：
-
-```bash
-modport status --run-dir /path/to/run --run-id RUN_ID
-modport status --run-dir /path/to/run --run-id RUN_ID --detail
-```
-
-`resume`、`cancel`、`recover` 用于继续、取消和恢复运行，具体参数见 `modport <command> --help`。需要更换界面语言时，使用 `--lang en` 或 `--lang zh-CN`。
-
-</details>
+平台依赖、后台运行及当前验证范围见[桌面版说明](docs/DESKTOP.md)。Windows 已提供下载包，原生启动、恢复与沙箱行为仍待完整验证；macOS 测试列在下方 Roadmap。从源码构建请参考[构建指南](docs/BUILDING.md)。
 
 ## 实际迁移案例
 
@@ -166,7 +54,7 @@ modport status --run-dir /path/to/run --run-id RUN_ID --detail
 
 迁移涉及版本研究、依赖适配、代码修改和行为验证，任务之间既有独立工作，也有先后依赖。ModPort 将这些关系组织成可执行的工作流，让 Agent 在各自明确的任务范围内推进工作。
 
-底层由 **[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** 管理执行与调度，ModPort 负责迁移流程、任务上下文与产物交接，默认通过内嵌 `BashHarnessAdapter`（亦可选配 OpenCode 适配器）承载具体 Agent 任务。每个编码任务由自己的 Agent 承担，并可在权限和预算范围内使用子 Agent。
+底层由 **[Dispatcher SDK](https://github.com/FlightDan/dispatcher-sdk)** 管理执行与调度，ModPort 负责迁移流程、任务上下文与产物交接，默认通过内嵌 `DurableAgentRuntime`（亦可选配 OpenCode 适配器）承载具体 Agent 任务。每个编码任务由自己的 Agent 承担，并可在权限和预算范围内使用子 Agent。
 
 | 分工 | 做什么 |
 | --- | --- |
@@ -185,30 +73,16 @@ modport status --run-dir /path/to/run --run-id RUN_ID --detail
 - **迁移知识复用。** 使用迁移规则、skill 和社区 Wiki 研究包，为新任务提供版本资料；也可以审阅研究草稿，贡献回社区。详见[迁移知识库与贡献](docs/WIKI_KNOWLEDGE.md)。
 - **冲突修复与异常恢复。** 集成遇到实际冲突时，在隔离工作区交给 Agent 修复，再回到原集成阶段合并。驱动或主管意外退出后，恢复流程保留原时限与累计预算；执行页分别显示任务调度状态和实际进程状态。
 - **硬门禁与待验证清单。** 由宿主直接执行编译打包、静态清单对齐与通用 NeoForge 服务端/客户端探针硬门禁；通过后将 `hard_gates_status` 标记为 `passed`，同时以 `acceptance_status: unverified` 和 `pending_verification` 如实保留待人工验证的定制游戏语义。
-- **只读进度页面。** 使用 `modport web` 查看已保存的运行，方便远程了解进度。配置方式见下方说明。
+- **局域网 / 远程进度监控。** 在桌面版设置页开启内建远程监控服务，即可通过口令在手机或其他设备上查看已保存的运行进度并提交返工；安全边界见下方说明。
 
 <details>
-<summary><strong>数据位置与进度页面</strong></summary>
+<summary><strong>数据位置与远程监控说明</strong></summary>
 
-CLI 默认把数据存放在当前用户的应用数据目录：
+桌面版默认使用当前操作系统的应用数据目录（Tauri `app_data_dir`），可用环境变量 `MODPORT_DESKTOP_DATA_ROOT` 覆盖。如需覆盖默认数据目录、运行目录或迁移 skill 目录，也可分别设置 `MODPORT_DATA_ROOT`、`MODPORT_OUTPUT_ROOT` 与 `MODPORT_SKILL_STORE`；测试或使用本地 AI 时可通过桌面版设置页开关或环境变量 `MODPORT_UNLIMITED_BUDGET=1` 启用全局无限预算（保留返工轮数与磁盘安全保护）。
 
-| 平台 | 默认目录 |
-| --- | --- |
-| Linux | `$XDG_DATA_HOME/modport`（变量为绝对路径时），否则 `~/.local/share/modport` |
-| Windows | `%LOCALAPPDATA%\ModPort`，未设置时使用 `%USERPROFILE%\AppData\Local\ModPort` |
-| macOS | `~/Library/Application Support/ModPort`（平台测试待完成） |
+运行数据可能包含源码、日志、私有模型配置与迁移结果，请保存在私有目录，切勿同步至公开网盘。
 
-`MODPORT_DATA_ROOT` 可以覆盖应用数据目录；`MODPORT_OUTPUT_ROOT` 和 `MODPORT_SKILL_STORE` 分别覆盖运行与迁移 skill 目录；`MODPORT_UNLIMITED_BUDGET=1` 可作为全局无限预算开关（保留返工轮数与磁盘安全保护）。桌面版使用 Electron 用户数据目录，可用 `MODPORT_DESKTOP_DATA_ROOT` 覆盖。
-
-运行数据可能包含源码、日志与迁移结果，请保存在私有目录。
-
-只读页面绑定本机地址的示例：
-
-```bash
-modport web --host 127.0.0.1 --password-file /path/to/password-file
-```
-
-页面不会启动、取消或重试迁移，也不会调用模型。远程访问请使用可信的反向代理或 SSH 隧道，避免直接将未加密的 HTTP 服务暴露到不可信网络。
+桌面版内建的远程进度监控服务物理隔离了模型密钥修改与新建实例路由，仅用于查看进度与显式提交返工。如需在公网或跨网段访问，请使用可信的 HTTPS 反向代理或 SSH 隧道，避免将未加密的 HTTP 服务直接暴露到不可信网络。
 
 </details>
 

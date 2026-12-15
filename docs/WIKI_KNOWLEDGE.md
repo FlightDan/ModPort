@@ -20,10 +20,9 @@ build `wiki-graph.sqlite3`). Agents can query matched entries and optional
 local cache affects later Runs and does not replace an existing Run's saved material.
 Missing or unavailable research is reported as a diagnostic; ordinary research continues.
 
-CLI migration and standalone skill requests accept `--wiki-revision REVISION`
-and `--no-wiki`. Omit both to use supplementary research by default. Reading
-research does not use your GitHub contributor credentials. When retrieval is
-unavailable, ModPort can use the saved local research cache.
+Supplementary research is enabled by default. Reading research does not use your
+GitHub contributor credentials. When retrieval is unavailable, ModPort can use
+the saved local research cache.
 
 ## Review and submit a draft
 
@@ -40,15 +39,12 @@ GitHub CLI must be installed and available on the desktop host. The first versio
 
 Authentication, private finding origins and submission receipts remain outside Run inputs and exported drafts. No authentication or upload tool is given to a research agent. Exported files exclude credentials, private project paths, Run/task identifiers and project acceptance results. These filters are a practical guard, so users still review the draft before explicitly submitting it.
 
-## Local CLI tools
+## Updating the local Wiki cache
 
-```sh
-modport wiki drafts
-modport wiki export --run-dir /path/to/run
-modport wiki export-draft --id UUID --output /path/to/research-draft.json
-modport wiki update
-modport wiki update --revision research-v0.1.0
-modport wiki import-pack --file /path/to/research-v0.1.0.zip
-```
-
-The desktop's **更新本地 Wiki / Update local Wiki** button performs the same download as `wiki update`. A complete update saves the catalogue and research bodies; a failed update preserves the previous cache. Importing a research pack selects the latest local cache. New online Runs still try the selected remote revision first and use the cache when retrieval is unavailable or host network tools are disabled. There is no user-facing offline-only flag in this first version. GitHub login and assisted submission are desktop actions.
+Use the desktop's **更新本地 Wiki / Update local Wiki** button to download the
+latest research catalogue and pages into the local cache. A complete update
+saves the catalogue and research bodies; a failed update preserves the previous
+cache. New online Runs try the selected remote revision first and fall back to
+the local cache when retrieval is unavailable or host network tools are
+disabled. There is no user-facing offline-only flag in this first version.
+GitHub login and assisted submission are desktop actions.

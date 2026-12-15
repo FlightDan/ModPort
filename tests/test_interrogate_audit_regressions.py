@@ -316,7 +316,7 @@ class SandboxCredentialAndSkillBoundaryTests(unittest.TestCase):
 
             probe_ws = run_dir / "workspaces" / "probe_adapter"
             probe_ws.mkdir(parents=True)
-            self.assertNotIn("modport_sandbox_query_context_graph", ROLE_ALLOWED_CUSTOM_TOOLS["probe_adapter"])
+            self.assertNotIn("graph", ROLE_ALLOWED_CUSTOM_TOOLS["probe_adapter"])
             self.assertFalse(bool((MODPORT_AGENT_SPEC["agents"]["probe_adapter"].get("tools") or {}).get("shell", True)))
 
             rt_ctx = AgentRuntimeContext(run_dir=run_dir, deadline_epoch=time.time() + 120.0, storage_root=str(base / "storage"))
@@ -337,16 +337,16 @@ class SandboxCredentialAndSkillBoundaryTests(unittest.TestCase):
             )
             prepared = adapter._prepare_role_request(req)
             exposed = [s["name"] for s in prepared.metadata["custom_tool_specs"]]
-            self.assertNotIn("modport_sandbox_query_context_graph", exposed)
+            self.assertNotIn("graph", exposed)
             self.assertFalse(bool((prepared.config.get("tools") or {}).get("shell")))
 
             with self.assertRaises(RuntimeError):
-                custom_tools["modport_sandbox_read_source_archive"]["handler"](
+                custom_tools["archive"]["handler"](
                     {"path": "/modport-minecraft-artifacts", "context": "original", "source_kind": "mod"},
                     {"agent": "probe_adapter", "workspace": str(probe_ws)},
                 )
             with self.assertRaises(RuntimeError):
-                custom_tools["modport_sandbox_query_context_graph"]["handler"](
+                custom_tools["graph"]["handler"](
                     {"query": "SecretModMain", "domain": "run"},
                     {"agent": "probe_adapter", "workspace": str(probe_ws)},
                 )

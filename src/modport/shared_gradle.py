@@ -27,6 +27,9 @@ import org.gradle.api.tasks.testing.Test
 gradle.projectsEvaluated {
     gradle.rootProject.allprojects { project ->
         project.tasks.withType(JavaCompile).configureEach { compileTask ->
+            if (compileTask.options.encoding == null) {
+                compileTask.options.encoding = 'UTF-8'
+            }
             def args = compileTask.options.compilerArgs
             if (args != null && !args.any { it == '-Xmaxerrs' || it.toString().startsWith('-Xmaxerrs') }) {
                 args.addAll(['-Xmaxerrs', '10000'])
@@ -35,15 +38,16 @@ gradle.projectsEvaluated {
     }
 }
 
+gradle.beforeProject { project ->
+    def sessionBuild = project.findProperty('modport.sessionBuildDirectory')
+    if (sessionBuild) {
+        def relative = project.path == ':' ? '' : project.path.substring(1).replace(':', '/')
+        project.layout.buildDirectory.set(new File(sessionBuild.toString(), relative))
+    }
+}
+
 def sharedCache = System.getenv('MODPORT_GRADLE_BUILD_CACHE')
 if (sharedCache) {
-    gradle.beforeProject { project ->
-        def sessionBuild = project.findProperty('modport.sessionBuildDirectory')
-        if (sessionBuild) {
-            def relative = project.path == ':' ? '' : project.path.substring(1).replace(':', '/')
-            project.layout.buildDirectory.set(new File(sessionBuild.toString(), relative))
-        }
-    }
     settingsEvaluated { settings ->
         settings.buildCache { local { directory = new File(sharedCache); enabled = true; push = System.getenv('MODPORT_READONLY_DIAGNOSTIC') != 'true' } }
     }
@@ -68,7 +72,7 @@ if (sharedCache) {
                         task.interfaceInjectionData.empty && !task.parchmentEnabled.getOrElse(false) &&
                         task.additionalResults.getOrElse([:]).isEmpty()
                     def sessionBuild = project.findProperty('modport.sessionBuildDirectory')
-                    def sharedGeneric = generic && !sessionBuild
+                    def sharedGeneric = generic && (!sessionBuild || System.getenv('MODPORT_READONLY_WORKSPACE') == 'true')
                     def projectBuild = sessionBuild ?: System.getenv('MODPORT_BUILD_ROOT')
                     if (sharedGeneric || projectBuild) {
                         def encode = { value -> java.net.URLEncoder.encode(value.toString(), 'UTF-8') }

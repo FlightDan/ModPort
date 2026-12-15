@@ -350,7 +350,7 @@ def _clean_candidate_revision(root: Path) -> str | None:
         raise CodemodSecurityError("symbolic links are not accepted: .git")
     if not git_marker.exists():
         return None
-    environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+    environment = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
                    'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'}
     git_command = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
                    '-C', str(root)]
@@ -1029,6 +1029,7 @@ def _singular_datapack_rename_rules(
         ("tags/fluids/", "tags/fluid/"),
         ("tags/entity_types/", "tags/entity_type/"),
         ("tags/game_events/", "tags/game_event/"),
+        ("tags/functions/", "tags/function/"),
         ("recipes/", "recipe/"),
         ("loot_tables/", "loot_table/"),
         ("advancements/", "advancement/"),
@@ -1052,9 +1053,10 @@ def _singular_datapack_rename_rules(
             continue
         rel = path.relative_to(workspace).as_posix()
         parts = PurePosixPath(rel).parts
-        if any(p in excluded for p in parts):
-            continue
         if "data" not in parts or "resources" not in parts:
+            continue
+        res_idx = parts.index("resources")
+        if any(p in {".git", ".gradle", ".modport"} for p in parts) or any(p in excluded for p in parts[:res_idx]):
             continue
         try:
             data_idx = parts.index("data")

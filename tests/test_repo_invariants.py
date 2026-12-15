@@ -472,6 +472,10 @@ class ExecutableBehavioralInvariantTests(unittest.TestCase):
                 {
                     "src/modport/__init__.py": "# modport\n",
                     "tests/test_sample.py": "# test\n",
+                    "frontend/package.json": '{"name": "modport-ui"}\n',
+                    "frontend/node_modules/pkg/index.js": "// excluded\n",
+                    "src-tauri/Cargo.toml": '[package]\nname = "modport-desktop"\n',
+                    "src-tauri/target/debug/out.rs": "// excluded\n",
                     "devdoc/INTERNAL_PLAN.md": "internal\n",
                     "legacy/old/file.py": "legacy\n",
                     ".codex/config.toml": "secret\n",
@@ -600,7 +604,8 @@ class ReleasePackagingTests(unittest.TestCase):
                 or any(runtime.glob('greenlet*.so'))
                 or any(runtime.glob('greenlet*.pyd'))
             )
-            self.assertFalse((runtime / 'opentelemetry').exists())
+            self.assertFalse((runtime / 'opentelemetry' / 'sdk').exists())
+            self.assertFalse(any(runtime.glob('opentelemetry_sdk-*.dist-info')))
 
             if os.name == 'nt':
                 site = python_home / 'Lib' / 'site-packages'
@@ -722,6 +727,10 @@ class ReleasePackagingTests(unittest.TestCase):
                 'src/modport/private.key': 'private fixture',
                 'src/modport/.aws/credentials.json': '{}',
                 'tests/test_example.py': '# test\n',
+                'frontend/package.json': '{"name": "modport-ui"}\n',
+                'frontend/node_modules/ignored/index.js': '// ignored\n',
+                'src-tauri/Cargo.toml': '[package]\nname = "modport-desktop"\n',
+                'src-tauri/target/debug/bin.rs': '// ignored\n',
                 'legacy/runs/private.json': '{}',
                 'modport-models.json': '{}',
             }
@@ -734,6 +743,9 @@ class ReleasePackagingTests(unittest.TestCase):
             copied = {p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()}
             self.assertIn('src/modport/vendor_skills/example/LICENSE', copied)
             self.assertIn('tests/test_example.py', copied)
+            self.assertIn('frontend/package.json', copied)
+            self.assertIn('src-tauri/Cargo.toml', copied)
+            self.assertFalse(any('node_modules' in p or 'src-tauri/target' in p for p in copied))
             self.assertFalse(any('.env' in p or 'private' in p or '.aws' in p or 'legacy/' in p for p in copied))
             self.assertNotIn('modport-models.json', copied)
 
@@ -765,9 +777,11 @@ class ReleasePackagingTests(unittest.TestCase):
                 (root / 'pyproject.toml').write_text(
                     '[project]\nname = "modport"\nversion = "0.2.9"\n'
                     'requires-python = ">=3.10"\ndependencies = ["dispatcher-sdk==0.7.2"]\n')
-                (root / 'desktop/package.json').write_text('{"version": "0.1.9"}')
-                for name in ('src/modport', 'tests'):
+                for name in ('src/modport', 'tests', 'frontend', 'src-tauri/src'):
                     (root / name).mkdir(parents=True)
+                (root / 'src-tauri/tauri.conf.json').write_text('{"version": "0.1.9"}')
+                (root / 'src-tauri/src/lib.rs').write_text('pub fn run() {}\n')
+                (root / 'frontend/package.json').write_text('{"name": "modport-ui"}\n')
                 (root / 'src/modport/__init__.py').write_text('# ModPort source\n')
                 (root / 'src/modport/workflow_version.py').write_text('NEWEST_WORKFLOW_VERSION = 42\n')
                 (root / 'src/modport/.env.json').write_text('{"secret": "fixture"}')
@@ -810,11 +824,9 @@ class ReleasePackagingTests(unittest.TestCase):
                     wheel.rename(supplied_wheel)
                 downloads = root / 'build/desktop/downloads'
                 downloads.mkdir(parents=True)
-                electron = 'electron.exe' if platform == 'windows' else 'electron'
-                write_zip(downloads / f'electron-{platform}.zip', {
-                    electron: 'runtime fixture', 'LICENSE': 'Electron license fixture',
-                    'LICENSES.chromium.html': 'Chromium notices fixture',
-                    'chrome-sandbox': '', 'chrome_crashpad_handler': '',
+                tauri_bin = 'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
+                write_zip(downloads / f'tauri-{platform}.zip', {
+                    tauri_bin: 'tauri binary fixture',
                 })
                 (downloads / 'opencode-LICENSE.txt').write_text('OpenCode license fixture')
                 if platform == 'windows':
@@ -832,9 +844,10 @@ class ReleasePackagingTests(unittest.TestCase):
                     assemble(platform, root, destination, sdk, supplied_wheel)
                 bundle = destination / f'ModPort-{platform}-x64'
                 self.assertEqual((bundle / 'LICENSE').read_text(), 'ModPort AGPL fixture\n')
-                self.assertEqual((bundle / 'licenses/Electron-LICENSE.txt').read_text(), 'Electron license fixture')
-                self.assertTrue((bundle / 'LICENSES.chromium.html').is_file())
+                self.assertTrue((bundle / ('ModPort.exe' if platform == 'windows' else 'ModPort')).is_file())
                 self.assertTrue((bundle / 'source/modport/scripts/build_desktop.py').is_file())
+                self.assertTrue((bundle / 'source/modport/frontend/package.json').is_file())
+                self.assertTrue((bundle / 'source/modport/src-tauri/src/lib.rs').is_file())
                 self.assertTrue((bundle / 'source/dispatcher-sdk/pyproject.toml').is_file())
                 for name in ('setup.cfg', 'README.zh-CN.md', 'RELEASING.md', 'PROVENANCE.md',
                              'SOURCE_MANIFEST.json', 'PKG-INFO', 'docs/public.md', 'examples/use_sdk.py',
@@ -847,10 +860,8 @@ class ReleasePackagingTests(unittest.TestCase):
                 self.assertFalse((bundle / 'runtime/dispatcher_sdk-0.7.0.dev2.dist-info').exists())
                 self.assertIn('Version: 0.2.9', (bundle / 'runtime/modport-0.2.9.dist-info/METADATA').read_text())
                 info = json.loads((bundle / 'build-info.json').read_text())
-                self.assertEqual({key: info[key] for key in ('application_version', 'workflow_version', 'modport_version', 'sdk_version')},
-                                 {'application_version': '0.1.9', 'workflow_version': 42, 'modport_version': '0.2.9', 'sdk_version': '0.7.2'})
-                self.assertEqual((bundle / 'resources/app/i18n.cjs').read_text(), (root / 'desktop/i18n.cjs').read_text())
-                self.assertEqual((bundle / 'resources/app/updates.cjs').read_text(), (root / 'desktop/updates.cjs').read_text())
+                self.assertEqual({key: info[key] for key in ('application_version', 'workflow_version', 'modport_version', 'sdk_version', 'desktop_shell')},
+                                 {'application_version': '0.1.9', 'workflow_version': 42, 'modport_version': '0.2.9', 'sdk_version': '0.7.2', 'desktop_shell': 'tauri-v2'})
                 self.assertFalse(any(p.name in {'.env.json', 'private.key'} for p in bundle.rglob('*')))
                 archive = bundle.with_suffix('.zip' if platform == 'windows' else '.tar.gz')
                 self.assertTrue(archive.is_file())
@@ -881,6 +892,33 @@ class ReleasePackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'dependency pin'):
                 assemble('linux', root, root / 'dist', sdk, root / 'custom-sdk.whl')
             self.assertFalse((root / 'dist').exists())
+
+    def test_posix_import_safety_rule_catches_unguarded_fcntl_and_allows_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/modport/bad_runner.py": "import fcntl as _stdlib_fcntl\n",
+                    "src/modport/bad_func.py": "def lock():\n    import resource\n",
+                    "src/modport/good_try.py": (
+                        "try:\n"
+                        "    import fcntl as _stdlib_fcntl\n"
+                        "except ImportError:\n"
+                        "    _stdlib_fcntl = None\n"
+                    ),
+                    "src/modport/good_os.py": (
+                        "import os\n"
+                        "def lock():\n"
+                        "    if os.name != 'nt':\n"
+                        "        import fcntl\n"
+                    ),
+                },
+            )
+            violations = linter.check_cross_platform_posix_import_safety(root)
+            flagged = {v.path for v in violations}
+            self.assertEqual({"src/modport/bad_runner.py", "src/modport/bad_func.py"}, flagged)
+
 
 if __name__ == '__main__':
     unittest.main()

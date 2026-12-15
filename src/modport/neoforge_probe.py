@@ -17,7 +17,7 @@ from .client_harness import (
     parse_environment_report,
 )
 from .platform_files import atomic_write
-from .platform_matrix import is_mc_26_or_modern_identifier_era, normalize_loader
+from .platform_matrix import is_mc_26_or_modern_identifier_era, neoforge_uses_neoforge_mods_toml, normalize_loader
 from .probe_contract import PROBE_MARKER_PREFIX, PROBE_MOD_ID, expected_probe_files
 from .workspace import project_relative
 
@@ -94,7 +94,17 @@ import net.neoforged.neoforgespi.language.ModFileScanData;
 @Mod("modport_probe")
 public final class ModPortProbeMod {
     public static final String PROBE_MOD_ID = "modport_probe";
+    static final String CAPTURED_NONCE = consumeNonceProperty();
     private boolean handled;
+
+    private static String consumeNonceProperty() {
+        String value = System.getProperty("modport.probe.nonce", "");
+        try {
+            System.clearProperty("modport.probe.nonce");
+        } catch (Throwable ignored) {
+        }
+        return value;
+    }
 
     private static final class ProbeNetworkInspector extends NetworkRegistry {
         static Map<ConnectionProtocol, Map<Identifier, PayloadRegistration<?>>> registrations() {
@@ -120,7 +130,7 @@ public final class ModPortProbeMod {
         handled = true;
         MinecraftServer server = event.getServer();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = CAPTURED_NONCE;
         Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -752,8 +762,12 @@ public final class ModPortProbeMod {
         }
         sb.append(']');
         sb.append('}');
-        System.out.println(sb.toString());
-        System.out.flush();
+        byte[] reportBytes = (sb.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        synchronized (System.out) {
+            System.out.flush();
+            System.out.write(reportBytes, 0, reportBytes.length);
+            System.out.flush();
+        }
     }
 
     static String jsonStringList(List<String> values) {
@@ -826,6 +840,7 @@ import net.neoforged.neoforge.common.NeoForge;
 
 @Mod(value = "modport_probe", dist = Dist.CLIENT)
 public final class ModPortProbeClient {
+    static final String CAPTURED_NONCE = ModPortProbeMod.CAPTURED_NONCE;
     private ClientDiagnostics diagnostics;
     private boolean onboardingClosed;
     private int onboardingTicks;
@@ -934,7 +949,7 @@ public final class ModPortProbeClient {
     ) {
         finished = true;
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -1337,7 +1352,7 @@ public final class ModPortProbeClient {
     private void finishFailed(Minecraft mc, String code, String message) {
         finished = true;
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -1407,7 +1422,17 @@ import net.neoforged.neoforge.event.server.ServerStartedEvent;
 @Mod("modport_probe")
 public final class ModPortProbeMod {
     public static final String PROBE_MOD_ID = "modport_probe";
+    static final String CAPTURED_NONCE = consumeNonceProperty();
     private boolean handled;
+
+    private static String consumeNonceProperty() {
+        String value = System.getProperty("modport.probe.nonce", "");
+        try {
+            System.clearProperty("modport.probe.nonce");
+        } catch (Throwable ignored) {
+        }
+        return value;
+    }
 
     public ModPortProbeMod() {
         String side = System.getProperty("modport.probe.side", "");
@@ -1421,7 +1446,7 @@ public final class ModPortProbeMod {
         handled = true;
         MinecraftServer server = event.getServer();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = CAPTURED_NONCE;
         Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -1680,8 +1705,12 @@ public final class ModPortProbeMod {
             sb.append('}');
         }
         sb.append("]}");
-        System.out.println(sb.toString());
-        System.out.flush();
+        byte[] reportBytes = (sb.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        synchronized (System.out) {
+            System.out.flush();
+            System.out.write(reportBytes, 0, reportBytes.length);
+            System.out.flush();
+        }
     }
 
     static String jsonList(List<String> values) {
@@ -1729,6 +1758,7 @@ import net.neoforged.fml.common.Mod;
 
 @Mod(value = "modport_probe", dist = Dist.CLIENT)
 public final class ModPortProbeClient {
+    static final String CAPTURED_NONCE = ModPortProbeMod.CAPTURED_NONCE;
     private ClientDiagnostics diagnostics;
     private boolean onboardingClosed;
     private int onboardingTicks;
@@ -1820,7 +1850,7 @@ public final class ModPortProbeClient {
         finished = true;
         if (poller != null) poller.shutdownNow();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -1851,7 +1881,7 @@ public final class ModPortProbeClient {
         finished = true;
         if (poller != null) poller.shutdownNow();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -1901,8 +1931,18 @@ import net.fabricmc.loader.api.FabricLoader;
 
 public final class ModPortProbeMod implements ModInitializer {
     public static final String PROBE_MOD_ID = "modport_probe";
+    static final String CAPTURED_NONCE = consumeNonceProperty();
     private boolean handled;
     private ScheduledExecutorService serverWatcher;
+
+    private static String consumeNonceProperty() {
+        String value = System.getProperty("modport.probe.nonce", "");
+        try {
+            System.clearProperty("modport.probe.nonce");
+        } catch (Throwable ignored) {
+        }
+        return value;
+    }
 
     @Override
     public void onInitialize() {
@@ -1931,7 +1971,7 @@ public final class ModPortProbeMod implements ModInitializer {
 
     private void runServerReport() {
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = CAPTURED_NONCE;
         Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -2080,8 +2120,12 @@ public final class ModPortProbeMod implements ModInitializer {
             sb.append('}');
         }
         sb.append("]}");
-        System.out.println(sb.toString());
-        System.out.flush();
+        byte[] reportBytes = (sb.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        synchronized (System.out) {
+            System.out.flush();
+            System.out.write(reportBytes, 0, reportBytes.length);
+            System.out.flush();
+        }
     }
 
     static String jsonList(List<String> values) {
@@ -2130,6 +2174,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 
 public final class ModPortProbeClient implements ClientModInitializer {
+    static final String CAPTURED_NONCE = ModPortProbeMod.CAPTURED_NONCE;
     private ClientDiagnostics diagnostics;
     private boolean onboardingClosed;
     private int onboardingTicks;
@@ -2274,7 +2319,7 @@ public final class ModPortProbeClient implements ClientModInitializer {
         finished = true;
         if (poller != null) poller.shutdownNow();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -2305,7 +2350,7 @@ public final class ModPortProbeClient implements ClientModInitializer {
         finished = true;
         if (poller != null) poller.shutdownNow();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -2353,8 +2398,18 @@ import net.minecraftforge.fml.common.Mod;
 @Mod("modport_probe")
 public final class ModPortProbeMod {
     public static final String PROBE_MOD_ID = "modport_probe";
+    static final String CAPTURED_NONCE = consumeNonceProperty();
     private boolean handled;
     private ScheduledExecutorService watcher;
+
+    private static String consumeNonceProperty() {
+        String value = System.getProperty("modport.probe.nonce", "");
+        try {
+            System.clearProperty("modport.probe.nonce");
+        } catch (Throwable ignored) {
+        }
+        return value;
+    }
 
     public ModPortProbeMod() {
         String side = System.getProperty("modport.probe.side", "");
@@ -2386,7 +2441,7 @@ public final class ModPortProbeMod {
 
     private void runServerReport() {
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = CAPTURED_NONCE;
         Set<String> expectedMods = splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -2557,8 +2612,12 @@ public final class ModPortProbeMod {
             sb.append('}');
         }
         sb.append("]}");
-        System.out.println(sb.toString());
-        System.out.flush();
+        byte[] reportBytes = (sb.toString() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        synchronized (System.out) {
+            System.out.flush();
+            System.out.write(reportBytes, 0, reportBytes.length);
+            System.out.flush();
+        }
     }
 
     static String jsonList(List<String> values) {
@@ -2603,6 +2662,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.TitleScreen;
 
 public final class ModPortProbeClient {
+    static final String CAPTURED_NONCE = ModPortProbeMod.CAPTURED_NONCE;
     private static volatile ClientDiagnostics diagnostics;
     private static volatile int titleTicks;
     private static volatile boolean finished;
@@ -2692,7 +2752,7 @@ public final class ModPortProbeClient {
         finished = true;
         if (poller != null) poller.shutdownNow();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -2725,7 +2785,7 @@ public final class ModPortProbeClient {
         finished = true;
         if (poller != null) poller.shutdownNow();
         String executionId = System.getProperty("modport.probe.executionId", "");
-        String nonce = System.getProperty("modport.probe.nonce", "");
+        String nonce = ModPortProbeMod.CAPTURED_NONCE;
         Set<String> expectedMods = ModPortProbeMod.splitExpectedMods(System.getProperty("modport.probe.expectedMods", ""));
         List<String> loadedMods = new ArrayList<>();
         List<String> missingMods = new ArrayList<>();
@@ -2769,16 +2829,21 @@ def _select_probe_templates(
             "src/modport/probe/ModPortProbeClient.java": PROBE_FORGE_CLIENT_JAVA,
             "resources/META-INF/mods.toml": PROBE_FORGE_MODS_TOML,
         }
+    nf_desc = (
+        "resources/META-INF/neoforge.mods.toml"
+        if neoforge_uses_neoforge_mods_toml(target_minecraft)
+        else "resources/META-INF/mods.toml"
+    )
     if is_mc_26_or_modern_identifier_era(target_minecraft):
         return {
             "src/modport/probe/ModPortProbeMod.java": PROBE_SERVER_JAVA,
             "src/modport/probe/ModPortProbeClient.java": PROBE_CLIENT_JAVA,
-            "resources/META-INF/neoforge.mods.toml": PROBE_MODS_TOML,
+            nf_desc: PROBE_MODS_TOML,
         }
     return {
         "src/modport/probe/ModPortProbeMod.java": PROBE_SERVER_JAVA_LEGACY_NEOFORGE,
         "src/modport/probe/ModPortProbeClient.java": PROBE_CLIENT_JAVA_LEGACY_NEOFORGE,
-        "resources/META-INF/neoforge.mods.toml": PROBE_MODS_TOML,
+        nf_desc: PROBE_MODS_TOML,
     }
 
 
@@ -2786,13 +2851,14 @@ def _load_locked_probe_files_if_present(
     root: Path,
     *,
     target_loader: str = "neoforge",
+    target_minecraft: str | None = None,
 ) -> dict[str, str] | None:
     locked_dir = root / "artifacts" / "harness-wiring" / "locked-probe"
     if not locked_dir.is_dir() or locked_dir.is_symlink():
         return None
     resolved_locked = locked_dir.resolve()
     files: dict[str, str] = {}
-    for rel in expected_probe_files(target_loader):
+    for rel in expected_probe_files(target_loader, target_minecraft):
         fp = locked_dir / rel
         if not fp.is_file() or fp.is_symlink() or not fp.resolve().is_relative_to(resolved_locked):
             return None
@@ -2823,7 +2889,11 @@ def stage_probe_support(
     if probe_files is not None:
         templates = {str(k): str(v) for k, v in probe_files.items()}
         probe_source = "explicit"
-    elif use_locked_probe and (locked := _load_locked_probe_files_if_present(root, target_loader=target_loader)) is not None:
+    elif use_locked_probe and (
+        locked := _load_locked_probe_files_if_present(
+            root, target_loader=target_loader, target_minecraft=target_minecraft
+        )
+    ) is not None:
         templates = locked
         probe_source = "locked"
     else:
@@ -3073,6 +3143,8 @@ def parse_probe_report(
         idx = line.find(PROBE_MARKER_PREFIX)
         if idx < 0:
             continue
+        if matched is not None:
+            raise ValueError("multiple NeoForge probe report markers in process output")
         raw = line[idx + len(PROBE_MARKER_PREFIX) :].strip()
         try:
             payload = json.loads(raw)
@@ -3161,6 +3233,7 @@ def _run_probe_side(
     log_path_override: Path | None = None,
     write_workspace_summary: bool = True,
     fatal_only_log_scan: bool = False,
+    discard_runtime_tx: bool = False,
 ) -> dict[str, Any]:
     from .build_environment import _exec, _locked_java_executable, _locked_java_home, _sandboxed_build_command
 
@@ -3198,22 +3271,14 @@ def _run_probe_side(
     )
     launch_script = _stage_client_launch_support(root, execution_id) if side == "client" else None
     binary_sandbox = (str(binary_classes_dir.resolve()) if os.name == "nt" else "/modport-artifact/classes") if binary_classes_dir is not None else None
-    init_text = build_probe_init_script(
-        side=side,
-        execution_id=execution_id,
-        nonce=nonce,
-        expected_mods=expected,
-        sandbox_src_dir=staged["sandbox_src_dir"],
-        sandbox_resources_dir=staged["sandbox_resources_dir"],
-        binary_classes_sandbox_path=binary_sandbox,
-        target_loader=target_loader,
-        target_minecraft=target_mc,
+    eff_root = Path(root).resolve()
+    manifest_doc = (
+        manifest.to_dict()
+        if hasattr(manifest, "to_dict") and callable(manifest.to_dict)
+        else (dict(manifest) if isinstance(manifest, Mapping) else None)
     )
-    if extra_init_gradle:
-        init_text = init_text + "\n" + extra_init_gradle
     init_name = f"{_safe_execution_token(execution_id)}-{side}-probe.init.gradle"
     init_path = root / "artifacts" / "harness-wiring" / init_name
-    atomic_write(init_path, init_text.encode("utf-8"))
     init_arg = str(init_path.resolve()) if os.name == "nt" else f"/modport-wiring/{init_name}"
 
     if side == "server":
@@ -3222,83 +3287,131 @@ def _run_probe_side(
         tasks = [":runClient"]
     gradle = ["bash", "/workspace/gradlew", "--no-daemon", "--no-configuration-cache", "--init-script", init_arg, *tasks]
     workload = ["python3", "-I", str(launch_script), "--timeout", str(min(900.0, float(timeout_seconds))), "--", *gradle] if side == "client" else gradle
-
-    eff_root = Path(root).resolve()
-    manifest_doc = (
-        manifest.to_dict()
-        if hasattr(manifest, "to_dict") and callable(manifest.to_dict)
-        else (dict(manifest) if isinstance(manifest, Mapping) else None)
-    )
-    probe_opts: dict[str, Any] = {}
-    if runtime_selection is not None:
-        probe_opts["target_runtime_selection"] = dict(runtime_selection)
-    probe_operation = {
-        "stage_id": "target_verify",
-        "run_dir": str(eff_root),
-        "command_id": execution_id,
-        "payload": {"locked_manifest": manifest_doc} if manifest_doc is not None else {},
-        "options": probe_opts,
-    }
     log_path = log_path_override if log_path_override is not None else (eff_root / "logs" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.log")
-    timed_out = False
-    try:
-        java_home = _locked_java_executable(eff_root, manifest).parent.parent if getattr(manifest, "java_toolchain", None) else _locked_java_home(eff_root)
-        args = _sandboxed_build_command(
-            eff_root,
-            workspace,
-            workload,
-            cache_name=cache_name,
-            java_home=java_home,
-            readonly_workspace=True,
-            operation=probe_operation,
-            timeout_seconds=float(timeout_seconds),
-            environment={"MODPORT_EXECUTION_ID": execution_id},
-            artifact_runtime_directory=(binary_classes_dir.parent if binary_classes_dir is not None else None),
-            artifact_init_script=(init_path if binary_classes_dir is not None else None),
-            runtime_selection=runtime_selection,
-        )
-        completed = _exec(args, cwd=eff_root, log=log_path, timeout=float(timeout_seconds), cancel_check=cancel_check)
-    except TimeoutError:
-        return {
-            "status": "failed",
-            "error_code": "budget_exhausted",
-            "detail": f"run wall-clock budget exhausted during NeoForge {side} probe",
-            "process_executed": False,
-            "runtime_registries": {},
-            "errors": ["budget_exhausted"],
-        }
-    except RuntimeError as exc:
-        return {
-            "status": "failed",
-            "error_code": "build_sandbox_unavailable",
-            "detail": str(exc),
-            "process_executed": False,
-            "runtime_registries": {},
-            "errors": [str(exc)],
-        }
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        captured = "".join(
-            v.decode("utf-8", errors="replace") if isinstance(v, bytes) else (v or "")
-            for v in (exc.stdout, exc.stderr)
-        )
-        completed = subprocess.CompletedProcess(args, 124, captured)
 
-    return _summarize_probe_result(
-        root=root,
-        workspace=workspace,
-        execution_id=execution_id,
-        side=side,
-        nonce=nonce,
-        expected_mods=expected,
-        completed=completed,
-        timed_out=timed_out,
-        log_path=log_path,
-        include_client_diagnostics=(side == "client"),
-        package_index=package_index,
-        write_workspace_summary=write_workspace_summary,
-        fatal_only_log_scan=fatal_only_log_scan,
-    )
+    max_transport_attempts = 2
+    summary: dict[str, Any] = {}
+    for transport_attempt in range(max_transport_attempts):
+        if transport_attempt > 0:
+            nonce = secrets.token_hex(24)
+        init_text = build_probe_init_script(
+            side=side,
+            execution_id=execution_id,
+            nonce=nonce,
+            expected_mods=expected,
+            sandbox_src_dir=staged["sandbox_src_dir"],
+            sandbox_resources_dir=staged["sandbox_resources_dir"],
+            binary_classes_sandbox_path=binary_sandbox,
+            target_loader=target_loader,
+            target_minecraft=target_mc,
+        )
+        if extra_init_gradle:
+            init_text = init_text + "\n" + extra_init_gradle
+        atomic_write(init_path, init_text.encode("utf-8"))
+
+        probe_opts: dict[str, Any] = {}
+        if runtime_selection is not None:
+            probe_opts["target_runtime_selection"] = dict(runtime_selection)
+        if discard_runtime_tx:
+            probe_opts["discard_runtime_tx"] = True
+        else:
+            probe_opts["probe_verification"] = {
+                "side": side,
+                "execution_id": execution_id,
+                "nonce": nonce,
+                "expected_mods": list(expected),
+                "target_loader": target_loader,
+                "target_minecraft": str(target_mc) if target_mc else None,
+                "fatal_only_log_scan": bool(fatal_only_log_scan),
+            }
+        probe_operation = {
+            "stage_id": "target_verify",
+            "run_dir": str(eff_root),
+            "command_id": execution_id,
+            "payload": {"locked_manifest": manifest_doc} if manifest_doc is not None else {},
+            "options": probe_opts,
+        }
+        timed_out = False
+        try:
+            java_home = _locked_java_executable(eff_root, manifest).parent.parent if getattr(manifest, "java_toolchain", None) else _locked_java_home(eff_root)
+            args = _sandboxed_build_command(
+                eff_root,
+                workspace,
+                workload,
+                cache_name=cache_name,
+                java_home=java_home,
+                readonly_workspace=True,
+                operation=probe_operation,
+                timeout_seconds=float(timeout_seconds),
+                environment={"MODPORT_EXECUTION_ID": execution_id},
+                artifact_runtime_directory=(binary_classes_dir.parent if binary_classes_dir is not None else None),
+                artifact_init_script=(init_path if binary_classes_dir is not None else None),
+                runtime_selection=runtime_selection,
+            )
+            completed = _exec(
+                args,
+                cwd=eff_root,
+                log=log_path,
+                timeout=float(timeout_seconds),
+                combine_output=False,
+                cancel_check=cancel_check,
+            )
+        except TimeoutError:
+            return {
+                "status": "failed",
+                "error_code": "budget_exhausted",
+                "detail": f"run wall-clock budget exhausted during NeoForge {side} probe",
+                "process_executed": False,
+                "runtime_registries": {},
+                "errors": ["budget_exhausted"],
+            }
+        except RuntimeError as exc:
+            return {
+                "status": "failed",
+                "error_code": "build_sandbox_unavailable",
+                "detail": str(exc),
+                "process_executed": False,
+                "runtime_registries": {},
+                "errors": [str(exc)],
+            }
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            out_str = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_str = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            completed = subprocess.CompletedProcess(args, 124, out_str, err_str)
+
+        is_final_attempt = transport_attempt + 1 >= max_transport_attempts
+        summary = _summarize_probe_result(
+            root=root,
+            workspace=workspace,
+            execution_id=execution_id,
+            side=side,
+            nonce=nonce,
+            expected_mods=expected,
+            completed=completed,
+            timed_out=timed_out,
+            log_path=log_path,
+            include_client_diagnostics=(side == "client"),
+            package_index=package_index,
+            write_workspace_summary=write_workspace_summary and is_final_attempt,
+            fatal_only_log_scan=fatal_only_log_scan,
+        )
+        should_retry_transport = (
+            not is_final_attempt
+            and not timed_out
+            and completed.returncode == 0
+            and not (callable(cancel_check) and cancel_check())
+            and not summary.get("resource_errors")
+            and PROBE_MARKER_PREFIX in (completed.stdout or "")
+            and any(str(err).startswith("malformed NeoForge probe report:") for err in (summary.get("errors") or ()))
+        )
+        if not should_retry_transport:
+            if write_workspace_summary and not is_final_attempt:
+                out_file = workspace / ".modport" / "probes" / f"neoforge-{side}-probe{_package_probe_suffix(package_index)}.json"
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write(out_file, (json.dumps(summary, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+            return summary
+    return summary
 
 
 def run_server_probe(
@@ -3321,6 +3434,7 @@ def run_server_probe(
     log_path_override: Path | None = None,
     write_workspace_summary: bool = True,
     fatal_only_log_scan: bool = False,
+    discard_runtime_tx: bool = False,
 ) -> dict[str, Any]:
     """Run headless `runServer` with the generic NeoForge probe (+ optional runGameTestServer)."""
     return _run_probe_side(
@@ -3343,6 +3457,7 @@ def run_server_probe(
         log_path_override=log_path_override,
         write_workspace_summary=write_workspace_summary,
         fatal_only_log_scan=fatal_only_log_scan,
+        discard_runtime_tx=discard_runtime_tx,
     )
 
 
@@ -3365,6 +3480,7 @@ def run_client_probe(
     log_path_override: Path | None = None,
     write_workspace_summary: bool = True,
     fatal_only_log_scan: bool = False,
+    discard_runtime_tx: bool = False,
 ) -> dict[str, Any]:
     """Launch `runClient` under virtual Xvfb display hosting with the generic client probe."""
     return _run_probe_side(
@@ -3386,6 +3502,7 @@ def run_client_probe(
         log_path_override=log_path_override,
         write_workspace_summary=write_workspace_summary,
         fatal_only_log_scan=fatal_only_log_scan,
+        discard_runtime_tx=discard_runtime_tx,
     )
 
 
@@ -3405,17 +3522,19 @@ def _summarize_probe_result(
     write_workspace_summary: bool = True,
     fatal_only_log_scan: bool = False,
 ) -> dict[str, Any]:
-    log_text = completed.stdout or ""
+    stdout_text = completed.stdout or ""
+    stderr_text = getattr(completed, "stderr", None) or ""
+    combined_log_text = f"{stdout_text}\n{stderr_text}" if stderr_text else stdout_text
     report_errors: list[str] = []
     parsed: dict[str, Any] | None = None
     try:
-        parsed = parse_probe_report(log_text, side=side, execution_id=execution_id, nonce=nonce)
+        parsed = parse_probe_report(stdout_text, side=side, execution_id=execution_id, nonce=nonce)
     except ValueError as exc:
         report_errors.append(str(exc))
 
-    resource_errors = scan_log_resource_errors(log_text, expected_mods, fatal_only=fatal_only_log_scan)
-    env_diag = parse_environment_report(log_text, execution_id=execution_id) if include_client_diagnostics else None
-    client_diag = collect_client_diagnostics(log_text, execution_id=execution_id) if include_client_diagnostics else None
+    resource_errors = scan_log_resource_errors(combined_log_text, expected_mods, fatal_only=fatal_only_log_scan)
+    env_diag = parse_environment_report(stdout_text, execution_id=execution_id) if include_client_diagnostics else None
+    client_diag = collect_client_diagnostics(stdout_text, execution_id=execution_id) if include_client_diagnostics else None
 
     effective_missing_mods: list[str] = []
     if parsed is not None:
@@ -3438,9 +3557,33 @@ def _summarize_probe_result(
         if side == "client" and not parsed.get("reached_title"):
             report_errors.append("NeoForge client probe did not reach TitleScreen")
 
-    if include_client_diagnostics and client_diag is not None and client_diag.get("status") == "error":
-        last_err = client_diag.get("last_error") or {}
-        report_errors.append(f"client diagnostic error: {last_err.get('error_code')} {last_err.get('detail')}")
+    seen_stages: list[str] = []
+    if side == "client" and isinstance(client_diag, Mapping):
+        for rec in client_diag.get("records") or ():
+            if isinstance(rec, Mapping):
+                st = rec.get("stage")
+                if isinstance(st, str) and st in CLIENT_STAGES and st not in seen_stages:
+                    seen_stages.append(st)
+        last_rec = client_diag.get("last_record")
+        if isinstance(last_rec, Mapping):
+            st = last_rec.get("stage")
+            if isinstance(st, str) and st in CLIENT_STAGES and st not in seen_stages:
+                seen_stages.append(st)
+
+    if include_client_diagnostics:
+        diag_status = client_diag.get("status") if isinstance(client_diag, Mapping) else "absent"
+        diag_err_cnt = int(client_diag.get("error_count") or 0) if isinstance(client_diag, Mapping) else 0
+        if diag_status == "error":
+            last_err = (client_diag.get("last_error") if isinstance(client_diag, Mapping) else None) or {}
+            report_errors.append(f"client diagnostic error: {last_err.get('error_code')} {last_err.get('detail')}")
+        elif diag_status != "finished" or diag_err_cnt > 0:
+            report_errors.append(
+                f"client lifecycle diagnostics incomplete or invalid (status={diag_status!r}, error_count={diag_err_cnt})"
+            )
+        elif "title" not in seen_stages or "finished" not in seen_stages:
+            report_errors.append(
+                f"client lifecycle diagnostics missing title/finished stages (seen={seen_stages!r})"
+            )
 
     all_errors = [*report_errors, *resource_errors]
     failed = bool(timed_out or completed.returncode or all_errors or parsed is None)
@@ -3467,18 +3610,6 @@ def _summarize_probe_result(
         "acceptance_evidence": False,
     }
     if side == "client":
-        seen_stages: list[str] = []
-        if isinstance(client_diag, Mapping):
-            for rec in client_diag.get("records") or ():
-                if isinstance(rec, Mapping):
-                    st = rec.get("stage")
-                    if isinstance(st, str) and st in CLIENT_STAGES and st not in seen_stages:
-                        seen_stages.append(st)
-            last_rec = client_diag.get("last_record")
-            if isinstance(last_rec, Mapping):
-                st = last_rec.get("stage")
-                if isinstance(st, str) and st in CLIENT_STAGES and st not in seen_stages:
-                    seen_stages.append(st)
         summary["reached_title"] = bool(parsed.get("reached_title")) if parsed else False
         summary["client_stages_seen"] = seen_stages
         summary["client_environment"] = env_diag

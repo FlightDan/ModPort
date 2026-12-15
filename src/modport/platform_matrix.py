@@ -74,6 +74,23 @@ def is_mc_26_or_modern_identifier_era(mc: str | None) -> bool:
     return False
 
 
+def neoforge_uses_neoforge_mods_toml(mc: str | None) -> bool:
+    """Return True when NeoForge for target MC uses META-INF/neoforge.mods.toml (NeoForge 20.5+ / MC 1.20.5+)."""
+    if not isinstance(mc, str) or not mc.strip():
+        return True
+    nums = parse_mc_version_tuple(mc)
+    if not nums:
+        return True
+    if nums[0] >= 25 or nums[0] > 1:
+        return True
+    if nums[0] == 1 and len(nums) >= 2:
+        if nums[1] >= 21:
+            return True
+        if nums[1] == 20 and len(nums) >= 3 and nums[2] >= 5:
+            return True
+    return False
+
+
 def infer_java_for_minecraft(mc: str | None) -> str:
     """Return the standard target Java major version for a Minecraft release."""
     nums = parse_mc_version_tuple(mc)
@@ -360,6 +377,19 @@ def synthesize_target_mdk_skeleton(
             "}\n\n"
             "tasks.withType(JavaCompile).configureEach {\n"
             "    options.encoding = 'UTF-8'\n"
+            "}\n\n"
+            "processResources {\n"
+            "    def replaceProperties = [\n"
+            "        minecraft_version: project.findProperty('minecraft_version') ?: '',\n"
+            "        forge_version: project.findProperty('forge_version') ?: '',\n"
+            "        mod_id: (project.findProperty('mod_id') ?: 'examplemod').toString(),\n"
+            "        mod_version: (project.findProperty('mod_version') ?: project.version).toString(),\n"
+            "        mod_license: (project.findProperty('mod_license') ?: 'MIT').toString(),\n"
+            "    ]\n"
+            "    inputs.properties replaceProperties\n"
+            "    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {\n"
+            "        expand replaceProperties\n"
+            "    }\n"
             "}\n"
         )
         mods_toml = (
@@ -405,6 +435,11 @@ def synthesize_target_mdk_skeleton(
         "mod_authors=Example\n"
         "mod_description=Migrated mod\n"
     )
+    nf_desc_rel = (
+        "META-INF/neoforge.mods.toml"
+        if neoforge_uses_neoforge_mods_toml(minecraft_version)
+        else "META-INF/mods.toml"
+    )
     build = (
         "plugins {\n"
         "    id 'java-library'\n"
@@ -422,6 +457,24 @@ def synthesize_target_mdk_skeleton(
         "    }\n"
         "    mods { \"${mod_id}\" { sourceSet(sourceSets.main) } }\n"
         "}\n\n"
+        "var generateModMetadata = tasks.register('generateModMetadata', ProcessResources) {\n"
+        "    var replaceProperties = [\n"
+        "        minecraft_version: minecraft_version,\n"
+        "        neo_version: neo_version,\n"
+        "        mod_id: mod_id,\n"
+        "        mod_name: mod_name,\n"
+        "        mod_license: mod_license,\n"
+        "        mod_version: mod_version,\n"
+        "        mod_authors: mod_authors,\n"
+        "        mod_description: mod_description,\n"
+        "    ]\n"
+        "    inputs.properties replaceProperties\n"
+        "    expand replaceProperties\n"
+        "    from 'src/main/templates'\n"
+        "    into 'build/generated/sources/modMetadata'\n"
+        "}\n"
+        "sourceSets.main.resources.srcDir generateModMetadata\n"
+        "neoForge.ideSyncTask generateModMetadata\n\n"
         "tasks.withType(JavaCompile).configureEach {\n"
         "    options.encoding = 'UTF-8'\n"
         "}\n"
@@ -440,5 +493,5 @@ def synthesize_target_mdk_skeleton(
         "settings.gradle": settings,
         "gradle.properties": props,
         "gradle/wrapper/gradle-wrapper.properties": wrapper_props,
-        "src/main/templates/META-INF/neoforge.mods.toml": neoforge_toml,
+        f"src/main/templates/{nf_desc_rel}": neoforge_toml,
     }

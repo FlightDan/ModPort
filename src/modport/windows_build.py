@@ -12,6 +12,48 @@ from uuid import uuid4
 
 from .platform_files import atomic_write, assert_no_reparse
 
+_POWERSHELL_UTF8_PREAMBLE = (
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+    "$OutputEncoding = [Console]::OutputEncoding; "
+)
+
+
+def _windows_shell_needs_utf8_preamble() -> bool:
+    from dispatcher_sdk.core._shell_env import windows_needs_utf8_override
+
+    return bool(windows_needs_utf8_override())
+
+
+def _resolve_windows_shell(root: Path, *, which_fn=None) -> tuple[str, Path | None]:
+    eff_which = shutil.which if which_fn is None else which_fn
+    system = Path(os.environ.get('SystemRoot', r'C:\Windows'))
+    pwsh_hit = eff_which('pwsh.exe') or (eff_which('pwsh') if os.name == 'nt' else None)
+    if not pwsh_hit and os.name == 'nt':
+        for env_key in ('ProgramFiles', 'ProgramW6432'):
+            base = os.environ.get(env_key)
+            if base:
+                cand = Path(base) / 'PowerShell' / '7' / 'pwsh.exe'
+                if cand.is_file():
+                    pwsh_hit = str(cand)
+                    break
+    if pwsh_hit:
+        pwsh_path = Path(pwsh_hit).absolute()
+        if pwsh_path.is_file() and not pwsh_path.is_symlink():
+            try:
+                is_system = pwsh_path.is_relative_to(system.absolute())
+            except ValueError:
+                is_system = False
+            if is_system:
+                return str(pwsh_path), None
+            try:
+                materialized = _materialize_runtime(root, pwsh_path.parent, 'pwsh')
+                exe_cand = materialized / pwsh_path.name
+                if exe_cand.is_file():
+                    return str(exe_cand), materialized
+            except OSError:
+                pass
+    return str(system / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'), None
+
 
 def _materialize_runtime(root: Path, source: Path, kind: str) -> Path:
     """Give the sandbox a private user-owned copy of an installed runtime.
@@ -95,6 +137,12 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
         java = shutil.which('java')
         configured = os.environ.get('JAVA_HOME')
         java_home = Path(configured) if configured else Path(java).resolve().parents[1] if java else None
+        if java_home is None or not (Path(java_home) / 'bin' / 'java.exe').is_file():
+            from .java_installer import discover_java_runtime
+
+            discovered = discover_java_runtime(root, which_fn=shutil.which)
+            if discovered is not None:
+                java_home = discovered.java_home
     if java_home is None or not (Path(java_home) / 'bin' / 'java.exe').is_file():
         raise RuntimeError('a native Windows JDK is required for isolated project execution')
     java_home = Path(java_home).absolute()
@@ -108,6 +156,7 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
         return list(values)
     argv = native_workload(list(args))
     python_home = None
+    pwsh_home = None
     if argv[0] in ('python3', 'python'):
         python_home = _materialize_runtime(root, Path(sys.base_prefix).absolute(), 'python')
         python = python_home / 'python.exe'
@@ -118,9 +167,11 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
             split = argv.index('--') + 1
             argv[split:] = native_workload(argv[split:])
     elif len(argv) == 3 and argv[:2] in (['/bin/sh', '-lc'], ['bash', '-lc']):
-        system = Path(os.environ.get('SystemRoot', r'C:\Windows'))
-        argv = [str(system / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'),
-                '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', argv[2]]
+        ps_exe, pwsh_home = _resolve_windows_shell(root)
+        cmd_body = argv[2]
+        if _windows_shell_needs_utf8_preamble():
+            cmd_body = _POWERSHELL_UTF8_PREAMBLE + cmd_body
+        argv = [ps_exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', cmd_body]
     elif argv and argv[0] in ('java', '/java-home/bin/java'):
         argv[0] = str(java_home / 'bin' / 'java.exe')
     elif argv and not Path(argv[0]).is_absolute() and not argv[0].startswith(('/gradle-cache/', '/java-home/')):
@@ -131,6 +182,8 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
               SandboxMount(java_home, '/java-home', True)]
     if python_home is not None:
         mounts.append(SandboxMount(python_home, '/python-home', True))
+    if pwsh_home is not None:
+        mounts.append(SandboxMount(pwsh_home, '/pwsh-home', True))
     for index, relative in enumerate(writable_workspace_paths):
         relative = Path(relative)
         if relative.is_absolute() or '..' in relative.parts or not relative.parts:

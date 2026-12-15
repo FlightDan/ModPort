@@ -964,6 +964,86 @@ class NeoForgeProbeTests(unittest.TestCase):
             self.assertIn(":runClient", client_cmd)
             self.assertNotIn("runClient", client_cmd)
 
+    def test_probe_isolates_stdout_from_stderr_and_retries_malformed_transport_once(self) -> None:
+        from unittest.mock import patch
+        from modport.neoforge_probe import run_client_probe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run"
+            worktree = root / "worktree"
+            worktree.mkdir(parents=True)
+            (worktree / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            exec_id = "run-1:target_verify:1"
+            observed_nonces: list[str] = []
+            combine_flags: list[bool] = []
+
+            def _fake_sandbox(_root, _worktree, cmd, *, operation=None, **_kwargs):
+                probe_ver = ((operation or {}).get("options") or {}).get("probe_verification") or {}
+                observed_nonces.append(str(probe_ver.get("nonce") or ""))
+                return list(cmd)
+
+            def _client_state_lines() -> str:
+                return "\n".join([
+                    'MODPORT_CLIENT_STATE {"schema_version":1,"kind":"client_diagnostic","execution_id":'
+                    + json.dumps(exec_id)
+                    + ',"sequence":0,"elapsed_ms":10,"stage_elapsed_ms":0,"stage":"startup","screen":"","overlay":"","world_present":false,"player_present":false,"last_test":"","error_code":"","detail":""}',
+                    'MODPORT_CLIENT_STATE {"schema_version":1,"kind":"client_diagnostic","execution_id":'
+                    + json.dumps(exec_id)
+                    + ',"sequence":1,"elapsed_ms":50,"stage_elapsed_ms":0,"stage":"title","screen":"net.minecraft.client.gui.screens.TitleScreen","overlay":"","world_present":false,"player_present":false,"last_test":"","error_code":"","detail":""}',
+                    'MODPORT_CLIENT_STATE {"schema_version":1,"kind":"client_diagnostic","execution_id":'
+                    + json.dumps(exec_id)
+                    + ',"sequence":2,"elapsed_ms":90,"stage_elapsed_ms":0,"stage":"finished","screen":"net.minecraft.client.gui.screens.TitleScreen","overlay":"","world_present":false,"player_present":false,"last_test":"neoforge_client_probe","error_code":"","detail":""}',
+                ])
+
+            def _fake_exec(args, *, combine_output=True, **_kwargs):
+                combine_flags.append(bool(combine_output))
+                cur_nonce = observed_nonces[-1]
+                if len(combine_flags) == 1:
+                    # Simulate a truncated stdout marker on attempt 1 -> triggers 1 transport retry.
+                    bad_out = (
+                        _client_state_lines()
+                        + '\nMODPORT_NEOFORGE_PROBE {"schema_version":1,"kind":"neoforge_probe_report","side":"client","execution_id":'
+                        + json.dumps(exec_id)
+                        + ',"nonce":'
+                        + json.dumps(cur_nonce)
+                        + ',"item":["demo:trunc\n'
+                    )
+                    return subprocess.CompletedProcess(args, 0, bad_out, "[ALSOFT] (EE) available update failed: Broken pipe\n")
+                good_report = {
+                    "schema_version": 1,
+                    "kind": "neoforge_probe_report",
+                    "side": "client",
+                    "execution_id": exec_id,
+                    "nonce": cur_nonce,
+                    "status": "passed",
+                    "reached_title": True,
+                    "acceptance_evidence": False,
+                    "loaded_mods": ["demo"],
+                    "missing_mods": [],
+                    "runtime_registries": {"item": [f"demo:item_{i:03d}" for i in range(220)]},
+                    "exercised_counts": {"items": 220, "creative_tabs": 1},
+                    "errors": [],
+                }
+                good_out = _client_state_lines() + "\nMODPORT_NEOFORGE_PROBE " + json.dumps(good_report) + "\n"
+                return subprocess.CompletedProcess(args, 0, good_out, "[ALSOFT] (EE) available update failed: Broken pipe\n")
+
+            with (
+                patch("modport.build_environment._sandboxed_build_command", side_effect=_fake_sandbox),
+                patch("modport.build_environment._exec", side_effect=_fake_exec),
+                patch("modport.build_environment._locked_java_home", return_value=Path("/java")),
+            ):
+                summary = run_client_probe(root, worktree, execution_id=exec_id, mod_ids=["demo"])
+
+            self.assertEqual("passed", summary["status"], summary)
+            self.assertEqual([False, False], combine_flags)
+            self.assertEqual(2, len(observed_nonces))
+            self.assertNotEqual(observed_nonces[0], observed_nonces[1])
+            self.assertTrue(summary["reached_title"])
+            self.assertEqual(["demo"], summary["loaded_mods"])
+            saved = json.loads((worktree / ".modport/probes/neoforge-client-probe.json").read_text(encoding="utf-8"))
+            self.assertEqual("passed", saved["status"])
+
 class CachedNeoForgeToolchainProbeTests(unittest.TestCase):
     def _assert_probe_templates_compile(self, mc_prefix: str) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -1552,6 +1632,59 @@ while True: time.sleep(1)
         for value in ({'schema_version': 1, 'kind': 'client_environment_diagnostic', 'execution_id': 'old', 'acceptance_evidence': False}, {'schema_version': 1, 'kind': 'client_environment_diagnostic', 'execution_id': 'launch-1', 'acceptance_evidence': True}):
             with self.assertRaises(ValueError):
                 parse_environment_report('MODPORT_CLIENT_PREFLIGHT ' + json.dumps(value), 'launch-1')
+
+    def test_owned_display_isolates_large_stdout_marker_from_concurrent_native_stderr_and_reaps_stderr_crash(self):
+        import time
+        from modport.neoforge_probe import parse_probe_report
+        from modport.telemetry import run_process
+
+        self.fake_display()
+        nonce = 'cd' * 24
+        workload_code = (
+            'import json, os, time\n'
+            'doc = {\n'
+            '    "schema_version": 1, "kind": "neoforge_probe_report", "side": "client",\n'
+            '    "execution_id": "launch-1", "nonce": ' + repr(nonce) + ', "status": "passed",\n'
+            '    "reached_title": True, "acceptance_evidence": False,\n'
+            '    "loaded_mods": ["demo"], "missing_mods": [],\n'
+            '    "runtime_registries": {"item": [f"demo:sanguine_item_{i:03d}" for i in range(500)]},\n'
+            '    "exercised_counts": {"items": 500, "creative_tabs": 1}, "errors": [],\n'
+            '}\n'
+            'line = ("MODPORT_NEOFORGE_PROBE " + json.dumps(doc) + "\\n").encode("utf-8")\n'
+            'assert len(line) > 10000\n'
+            'os.write(1, line[:8192])\n'
+            'time.sleep(0.03)\n'
+            'os.write(2, b"[ALSOFT] (EE) available update failed: Broken pipe\\n")\n'
+            'time.sleep(0.03)\n'
+            'os.write(1, line[8192:])\n'
+        )
+        for idx, combine in enumerate((False, True)):
+            completed = run_process(
+                self.argv(workload_code, '--timeout', '10'),
+                cwd=self.root,
+                log=self.root / f'probe-{idx}.log',
+                timeout=10,
+                env=self.environment,
+                combine_output=combine,
+            )
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            parsed = parse_probe_report(completed.stdout, side='client', execution_id='launch-1', nonce=nonce)
+            self.assertEqual('passed', parsed['status'])
+            self.assertEqual(500, len(parsed['runtime_registries']['item']))
+            self.assertIn('[ALSOFT] (EE) available update failed: Broken pipe', completed.stderr)
+            self.assert_display_gone()
+            (self.root / 'display.pid').unlink()
+
+        # Crash markers emitted on stderr must also reap hung post-crash clients promptly.
+        started = time.monotonic()
+        crash_res = self.run_wrapper(
+            'import sys, time; sys.stderr.write("#@!@# Game crashed! Crash report saved to: #@!@# /workspace/run/crash.txt\\n"); sys.stderr.flush(); time.sleep(60)',
+            '--timeout', '10', '--crash-grace', '0.25',
+        )
+        self.assertEqual(1, crash_res.returncode)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn('#@!@# Game crashed!', crash_res.stderr)
+        self.assert_display_gone()
 
 
 # --- Source: test_shared_game_session_policy.py ---

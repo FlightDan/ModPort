@@ -58,10 +58,16 @@ MIN_CLIENT_LAUNCH_SECONDS = 120.0
 MDK_REPOSITORY_TEMPLATE = "https://github.com/NeoForgeMDKs/MDK-{minecraft}-ModDevGradle.git"
 FORGE_BASELINE_INIT = (
     "// ModPort cold-cache compatibility overlay for legacy ForgeGradle.\n"
+    "import org.gradle.api.tasks.compile.JavaCompile\n"
     "allprojects {\n    repositories {\n"
     "        maven { url = uri('https://maven.minecraftforge.net/') }\n"
     "        maven { url = uri('https://libraries.minecraft.net/') }\n"
-    "        mavenCentral()\n    }\n}\n"
+    "        mavenCentral()\n    }\n"
+    "    tasks.withType(JavaCompile).configureEach {\n"
+    "        if (options.encoding == null) {\n"
+    "            options.encoding = 'UTF-8'\n"
+    "        }\n"
+    "    }\n}\n"
 )
 _PARTIAL_TARGET_TASK_GUARD = """import org.gradle.api.tasks.testing.Test
 def runtimeTasks = ['check', 'test', 'runData', 'runClient', 'runServer', 'runGameTestServer'] as Set
@@ -210,7 +216,7 @@ def preflight_opencode_host(
         {
             "preflight": {
                 "prompt_text": prompt,
-                "runtime": {"name": "bash", "model": resolve_model_id(model), "reasoning": reasoning_effort},
+                "runtime": {"name": "durable", "model": resolve_model_id(model), "reasoning": reasoning_effort},
                 "workspace": {"mode": "persistent", "path": str(preflight_ws)},
                 "files": {"mode": "tools", "read": [], "write": []},
                 "tools": {"shell": False},
@@ -479,7 +485,7 @@ def _sandboxed_build_command(
             launcher = support / "gradle-launch.py"
             if shared is None and launcher.is_file() and not launcher.is_symlink():
                 inits = ["/modport-dependency.init.gradle"] if "/modport-dependency.init.gradle" in seed_mounts else []
-                for k, v in nested_gradle_environment("/gradle-cache", "/modport-support/gradle-launch.py", inits).items():
+                for k, v in nested_gradle_environment("/gradle-cache", "/modport-support/gradle-launch.py", inits, readonly_workspace=readonly_workspace).items():
                     command.extend(["--setenv", k, v])
         if shared is not None:
             scripts = ["/modport-storage-support/shared.init.gradle"]
@@ -490,6 +496,7 @@ def _sandboxed_build_command(
                 build_root="/modport-build" if shared.project_build_root else None,
                 project_cache_root="/modport-project-cache" if shared.project_cache_root else None,
                 build_cache="/modport-build-cache", world_reset=shared.reset_world,
+                readonly_workspace=readonly_workspace,
             ).items():
                 command.extend(["--setenv", k, v])
             if tuple(args[:2]) == ("bash", "/workspace/gradlew"):
@@ -761,30 +768,28 @@ def _discover_bootstrap_java_home(root: Path, gradle_version: str) -> Path | Non
         home_cand = resolved.parent.parent
         default_major = _read_java_release_major(home_cand)
         if default_major is not None and gradle_supports_bootstrap_java(gradle_version, default_major):
-            return None
+            if os.name == "nt" or str(resolved).startswith(("/usr/", "/bin/", "/lib/", "/lib64/")):
+                return None
+            return home_cand
+
+    from .java_installer import discover_compatible_bootstrap_java_home
+
+    found = discover_compatible_bootstrap_java_home(root, gradle_version, which_fn=shutil.which)
+    if found is not None:
+        return found
 
     from .shared_environment import shared_environment_layout
 
-    candidates: list[Path] = []
-    if env_jh := os.environ.get("JAVA_HOME"):
-        candidates.append(Path(env_jh))
-    jvm_dir = Path("/usr/lib/jvm")
-    if jvm_dir.is_dir():
-        candidates.extend(sorted(p for p in jvm_dir.iterdir() if p.is_dir() and not p.is_symlink()))
     try:
         cache_gradle = shared_environment_layout(root).cache_root / "gradle"
         if cache_gradle.is_dir():
             for exe in sorted(cache_gradle.glob("*/jdks/**/bin/java")):
-                candidates.append(exe.parent.parent)
+                cand = exe.parent.parent
+                major = _read_java_release_major(cand)
+                if major is not None and gradle_supports_bootstrap_java(gradle_version, major):
+                    return cand.resolve()
     except Exception:
         pass
-    for cand in candidates:
-        exe = cand / "bin" / ("java.exe" if os.name == "nt" else "java")
-        if not exe.is_file():
-            continue
-        major = _read_java_release_major(cand)
-        if major is not None and gradle_supports_bootstrap_java(gradle_version, major):
-            return cand.resolve()
     return None
 
 
@@ -806,6 +811,30 @@ def _collect_mdk_files_and_templates(mdk: Path) -> tuple[list[str], dict[str, st
     return files, templates
 
 
+def _is_valid_materialized_mdk(mdk: Path, *, require_git: bool = False) -> bool:
+    if not mdk.is_dir() or mdk.is_symlink():
+        return False
+    has_marker = any((mdk / name).is_file() for name in ("build.gradle", "build.gradle.kts", "gradlew", "settings.gradle", "settings.gradle.kts"))
+    if not has_marker:
+        return False
+    has_git = (mdk / ".git").exists()
+    if require_git and not has_git:
+        return False
+    if has_git:
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(mdk), "rev-parse", "--verify", "HEAD^{commit}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=15,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return True
+
+
 def ensure_locked_mdk_materialized(
     root: Path,
     manifest: LockedManifest | Mapping[str, Any],
@@ -816,7 +845,7 @@ def ensure_locked_mdk_materialized(
 ) -> Path:
     """Ensure ``root/toolchains/mdk`` exists for a locked manifest (including handoff runs)."""
     mdk = root / "toolchains" / "mdk"
-    if mdk.is_dir() and not mdk.is_symlink():
+    if _is_valid_materialized_mdk(mdk):
         return mdk
     if mdk.is_symlink():
         raise FileNotFoundError("locked MDK directory is missing")
@@ -884,8 +913,10 @@ def ensure_locked_mdk_materialized(
     mdk.parent.mkdir(parents=True, exist_ok=True)
     lock_path = mdk.parent / ".mdk-materialize.lock"
     with hold_flock(lock_path, timeout=300.0):
-        if mdk.is_dir() and not mdk.is_symlink():
+        if _is_valid_materialized_mdk(mdk):
             return mdk
+        if mdk.exists():
+            shutil.rmtree(mdk, ignore_errors=True)
 
         build_cache = _host_environment_build_cache(eff_req)
         if (
@@ -903,10 +934,10 @@ def ensure_locked_mdk_materialized(
         git_env = {
             "HOME": str(git_home),
             "XDG_CONFIG_HOME": str(git_home),
-            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": "/bin/false",
+            "GIT_ASKPASS": "" if os.name == "nt" else "/bin/false",
         }
         logs_dir = root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1177,13 +1208,13 @@ def run_environment_deterministic_preflight(
 
 
 def _provision_gradle_wrapper_files(mdk: Path) -> None:
-    """Ensure synthesized Fabric/Forge/fallback MDK trees have a real Gradle wrapper script and jar."""
+    """Ensure synthesized Fabric/Forge/fallback MDK trees have a trusted host Gradle wrapper script and jar."""
     from .shared_environment import storage_root
 
     search_roots: list[Path] = []
     env_storage = storage_root()
-    for base in (env_storage, mdk.parent.parent.parent):
-        if base.is_dir():
+    for base in (env_storage / "toolchains", env_storage / "cache"):
+        if base.is_dir() and not base.is_symlink():
             for cand in sorted(base.glob("**/gradle/wrapper/gradle-wrapper.jar")):
                 if cand.is_file() and not cand.is_symlink():
                     search_roots.append(cand.parents[2])
@@ -1281,6 +1312,10 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
     handoff_locked = root / "artifacts" / "handoff" / "files" / "artifacts" / "locked-manifest.json"
     if handoff_locked.is_file() and not existing_locked.is_file():
         atomic_publish_file(existing_locked, handoff_locked.read_bytes())
+    existing_metadata = root / "toolchains" / "neoforge-maven-metadata.xml"
+    handoff_metadata = root / "artifacts" / "handoff" / "files" / "toolchains" / "neoforge-maven-metadata.xml"
+    if handoff_metadata.is_file() and not existing_metadata.is_file():
+        atomic_publish_file(existing_metadata, handoff_metadata.read_bytes())
 
     if existing_locked.is_file():
         locked_doc = json.loads(existing_locked.read_text(encoding="utf-8"))
@@ -1326,7 +1361,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
     mdk = root / "toolchains" / "mdk"
     git_home = root / "toolchains" / "git-home"
     git_home.mkdir(parents=True, exist_ok=True)
-    git_env = {"HOME": str(git_home), "XDG_CONFIG_HOME": str(git_home), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false"}
+    git_env = {"HOME": str(git_home), "XDG_CONFIG_HOME": str(git_home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "" if os.name == "nt" else "/bin/false"}
 
     if target_loader == "neoforge":
         metadata, _ = _resolve_neoforge_metadata(root, None, request)
@@ -1340,45 +1375,67 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
 
         mdk_repository = MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft)
         build_cache = _host_environment_build_cache(request)
-        mdk_seed = build_cache.try_materialize_mdk(mdk_repository, request["mdk_revision"], mdk) if (build_cache is not None and request.get("mdk_revision")) else None
+        if mdk.exists() and not _is_valid_materialized_mdk(mdk):
+            shutil.rmtree(mdk, ignore_errors=True)
+        mdk_seed = (
+            build_cache.try_materialize_mdk(mdk_repository, request["mdk_revision"], mdk)
+            if (not mdk.exists() and build_cache is not None and request.get("mdk_revision"))
+            else None
+        )
         if not mdk.exists():
             mdk.parent.mkdir(parents=True, exist_ok=True)
-            clone_candidates = [mdk_repository]
-            if not request.get("mdk_revision") and minecraft.count(".") == 2:
-                clone_candidates.append(MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft.rsplit(".", 1)[0]))
-            cloned = False
-            for repo_url in clone_candidates:
-                if _exec(["git", "clone", "--depth", "1", repo_url, str(mdk)], cwd=root, log=root / "logs" / "mdk-clone.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode == 0:
-                    mdk_repository = repo_url
-                    cloned = True
-                    break
-                if mdk.exists():
-                    shutil.rmtree(mdk, ignore_errors=True)
-            if not cloned:
+            staging_root = Path(tempfile.mkdtemp(prefix=".mdk-stage-", dir=mdk.parent))
+            stage_mdk = staging_root / "mdk"
+            try:
+                clone_candidates = [mdk_repository]
+                if not request.get("mdk_revision") and minecraft.count(".") == 2:
+                    clone_candidates.append(MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft.rsplit(".", 1)[0]))
+                cloned = False
+                for repo_url in clone_candidates:
+                    if _exec(
+                        ["git", "clone", "--depth", "1", repo_url, str(stage_mdk)],
+                        cwd=root,
+                        log=root / "logs" / "mdk-clone.log",
+                        timeout=600,
+                        env=git_env,
+                        cancel_check=ctx._cancel_check,
+                    ).returncode == 0 and stage_mdk.is_dir():
+                        mdk_repository = repo_url
+                        cloned = True
+                        break
+                    if stage_mdk.exists():
+                        shutil.rmtree(stage_mdk, ignore_errors=True)
+                if not cloned:
+                    if request.get("mdk_revision"):
+                        raise RuntimeError("mdk_clone_failed: official ModDevGradle MDK clone failed")
+                    java_hint = normalize_java_major(request.get("target_java")) or infer_java_for_minecraft(minecraft)
+                    gradle_hint = infer_gradle_for_target(java_hint, "neoforge")
+                    skeleton = synthesize_target_mdk_skeleton(
+                        target_loader="neoforge", minecraft_version=minecraft,
+                        loader_version=selected.version, java_version=java_hint, gradle_version=gradle_hint,
+                    )
+                    stage_mdk.mkdir(parents=True, exist_ok=True)
+                    for rel, text in skeleton.items():
+                        dest = stage_mdk / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(text, encoding="utf-8")
+                    _provision_gradle_wrapper_files(stage_mdk)
+                    _exec(["git", "init"], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                    _exec(["git", "add", "."], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                    _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", "synthesized MDK"], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                    mdk_repository = "synthesized://neoforge-mdk"
                 if request.get("mdk_revision"):
-                    raise RuntimeError("mdk_clone_failed: official ModDevGradle MDK clone failed")
-                java_hint = normalize_java_major(request.get("target_java")) or infer_java_for_minecraft(minecraft)
-                gradle_hint = infer_gradle_for_target(java_hint, "neoforge")
-                skeleton = synthesize_target_mdk_skeleton(
-                    target_loader="neoforge", minecraft_version=minecraft,
-                    loader_version=selected.version, java_version=java_hint, gradle_version=gradle_hint,
-                )
-                mdk.mkdir(parents=True, exist_ok=True)
-                for rel, text in skeleton.items():
-                    dest = mdk / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(text, encoding="utf-8")
-                _provision_gradle_wrapper_files(mdk)
-                _exec(["git", "init"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
-                _exec(["git", "add", "."], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
-                _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", "synthesized MDK"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
-                mdk_repository = "synthesized://neoforge-mdk"
-        if request.get("mdk_revision") and mdk_seed is None:
-            rev = str(request["mdk_revision"])
-            if _exec(["git", "fetch", "--depth", "1", "origin", rev], cwd=mdk, log=root / "logs" / "mdk-fetch.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode:
-                raise RuntimeError("mdk_ref_invalid: fixed MDK commit fetch failed")
-            if _exec(["git", "checkout", "--detach", rev], cwd=mdk, log=root / "logs" / "mdk-checkout.log", timeout=60, env=git_env, cancel_check=ctx._cancel_check).returncode:
-                raise RuntimeError("mdk_ref_invalid: fixed MDK commit checkout failed")
+                    rev = str(request["mdk_revision"])
+                    if _exec(["git", "fetch", "--depth", "1", "origin", rev], cwd=stage_mdk, log=root / "logs" / "mdk-fetch.log", timeout=600, env=git_env, cancel_check=ctx._cancel_check).returncode:
+                        raise RuntimeError("mdk_ref_invalid: fixed MDK commit fetch failed")
+                    if _exec(["git", "checkout", "--detach", rev], cwd=stage_mdk, log=root / "logs" / "mdk-checkout.log", timeout=60, env=git_env, cancel_check=ctx._cancel_check).returncode:
+                        raise RuntimeError("mdk_ref_invalid: fixed MDK commit checkout failed")
+                resolved_stage = _exec(["git", "rev-parse", "HEAD"], cwd=stage_mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
+                if resolved_stage.returncode:
+                    raise RuntimeError("mdk_ref_invalid: official MDK commit resolution failed")
+                os.replace(stage_mdk, mdk)
+            finally:
+                shutil.rmtree(staging_root, ignore_errors=True)
         resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
         if resolved_mdk.returncode:
             raise RuntimeError("mdk_ref_invalid: official MDK commit resolution failed")
@@ -1413,20 +1470,29 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
         required_java = normalize_java_major(request.get("target_java")) or infer_java_for_minecraft(minecraft)
         gradle_version = infer_gradle_for_target(required_java, target_loader)
         mdk_repository = f"synthesized://{target_loader}-{minecraft}"
+        if mdk.exists() and not _is_valid_materialized_mdk(mdk):
+            shutil.rmtree(mdk, ignore_errors=True)
         if not mdk.exists():
-            mdk.mkdir(parents=True, exist_ok=True)
-            skeleton = synthesize_target_mdk_skeleton(
-                target_loader=target_loader, minecraft_version=minecraft,
-                loader_version=selected_version, java_version=required_java, gradle_version=gradle_version,
-            )
-            for rel, text in skeleton.items():
-                dest = mdk / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(text, encoding="utf-8")
-            _provision_gradle_wrapper_files(mdk)
-            _exec(["git", "init"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
-            _exec(["git", "add", "."], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
-            _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", f"synthesized {target_loader} MDK"], cwd=mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+            mdk.parent.mkdir(parents=True, exist_ok=True)
+            staging_root = Path(tempfile.mkdtemp(prefix=".mdk-stage-", dir=mdk.parent))
+            stage_mdk = staging_root / "mdk"
+            try:
+                stage_mdk.mkdir(parents=True, exist_ok=True)
+                skeleton = synthesize_target_mdk_skeleton(
+                    target_loader=target_loader, minecraft_version=minecraft,
+                    loader_version=selected_version, java_version=required_java, gradle_version=gradle_version,
+                )
+                for rel, text in skeleton.items():
+                    dest = stage_mdk / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(text, encoding="utf-8")
+                _provision_gradle_wrapper_files(stage_mdk)
+                _exec(["git", "init"], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                _exec(["git", "add", "."], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", f"synthesized {target_loader} MDK"], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
+                os.replace(stage_mdk, mdk)
+            finally:
+                shutil.rmtree(staging_root, ignore_errors=True)
         resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
         mdk_commit = resolved_mdk.stdout.strip().splitlines()[-1] if resolved_mdk.returncode == 0 else ("0" * 40)
         boot_props = [f"-P{'loader_version' if target_loader == 'fabric' else 'forge_version'}={selected_version}"]

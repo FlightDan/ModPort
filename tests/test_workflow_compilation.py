@@ -73,11 +73,11 @@ class WorkflowTests(unittest.TestCase):
             root.mkdir()
             be_prompt = role_prompt_text('code_review')
             self.assertNotIn('MODPORT_TARGET_RUNTIME_DIR', be_prompt)
-            self.assertIn('submit_decision', be_prompt)
+            self.assertIn('decide', be_prompt)
             self.assertFalse((root / 'artifacts/executions').exists())
 
             wd_prompt = role_prompt_text('supervisor')
-            self.assertIn('submit_decision', wd_prompt)
+            self.assertIn('decide', wd_prompt)
             self.assertIn('code_review', READONLY_ROLES)
             self.assertIn('supervisor', READONLY_ROLES)
             self.assertIn('coder', STAGE_PROMPTS)

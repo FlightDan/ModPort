@@ -556,7 +556,28 @@ class ArtifactInputTests(unittest.TestCase):
             }
             install_artifact_input(root, manifest, refs)
             ctx = make_step_context(root, ticket_id='target_verify', role='target_verify', base_sha=sha)
-            ok_probe = {'status': 'passed', 'process_executed': True, 'errors': [], 'runtime_registries': {}}
+            ok_probe = {
+                'status': 'passed',
+                'process_executed': True,
+                'reached_title': True,
+                'loaded_mods': ['wrongmod', 'example'],
+                'errors': [],
+                'runtime_registries': {
+                    k: []
+                    for k in (
+                        'block', 'item', 'block_entity_type', 'entity_type', 'menu',
+                        'creative_mode_tab', 'recipe_type', 'recipe_serializer', 'sound_event', 'fluid',
+                        'data_component_type',
+                    )
+                },
+                'exercised_counts': {
+                    'blocks': 0, 'block_entities': 0, 'block_entity_roundtrips': 0,
+                    'items': 0, 'creative_tabs': 0, 'network_payloads': 0, 'network_codec_roundtrips': 0,
+                    'menus': 0, 'screens_laid_out': 0,
+                },
+                'client_diagnostics': {'status': 'finished', 'error_count': 0},
+                'client_stages_seen': ['title', 'finished'],
+            }
             with patch('modport.neoforge_probe.run_server_probe', return_value=ok_probe), \
                     patch('modport.neoforge_probe.run_client_probe', return_value=ok_probe):
                 with self.assertRaisesRegex(RuntimeError, 'hard gates failed'):
@@ -772,7 +793,22 @@ class SourceImportTests(unittest.TestCase):
                                 'handoff_jar': ((outputs / 'handoff.jar').read_bytes(), '.modport/in/handoff.jar'),
                             },
                         )
-                        probe = {'status': 'passed', 'process_executed': True, 'reached_title': True}
+                        probe = {
+                            'status': 'passed',
+                            'process_executed': True,
+                            'reached_title': True,
+                            'loaded_mods': ['demo'],
+                            'runtime_registries': {
+                                k: []
+                                for k in (
+                                    'block', 'item', 'block_entity_type', 'entity_type', 'menu',
+                                    'creative_mode_tab', 'recipe_type', 'recipe_serializer', 'sound_event', 'fluid',
+                                )
+                            },
+                            'exercised_counts': {'blocks': 0, 'items': 0, 'creative_tabs': 0},
+                            'client_diagnostics': {'status': 'finished', 'error_count': 0},
+                            'client_stages_seen': ['title', 'finished'],
+                        }
                         with (
                             patch('modport.neoforge_probe.run_server_probe', return_value=probe),
                             patch('modport.neoforge_probe.run_client_probe', return_value=probe),
@@ -859,6 +895,18 @@ class HandoffRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'scheduler parent|parent'):
             self.ops.submit(self.request, run_dir=self.root, parent=object(), artifact_handoff=self.package)
         self.assertFalse(self.root.exists())
+
+    def test_second_generation_handoff_exports_carried_initial_ref_files(self):
+        run = self.submit()
+        ctx = make_step_context(self.root, ticket_id='source', role='source')
+        step_source.fn(ctx, {'request': self.request.to_dict(), 'workflow_mode': 'migration'})
+        # Commit imported workspace into a child worktree or let prepare_handoff resolve carried reports/latest.json
+        worktree = self.root / 'worktree'
+        subprocess.run(['git', 'clone', str(self.root / 'artifacts/handoff/repository.bundle'), str(worktree)], check=True, capture_output=True)
+        second_pkg = self.fixture.base / 'handoff-gen2'
+        manifest = prepare_handoff(self.root, second_pkg, ['reports/latest.json'])
+        self.assertEqual(['reports/latest.json'], [item['source_path'] for item in manifest['artifacts']])
+        del run
 
 
 from tempfile import TemporaryDirectory

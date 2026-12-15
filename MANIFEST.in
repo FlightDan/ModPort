@@ -4,10 +4,14 @@ global-exclude *
 include pyproject.toml setup.py MANIFEST.in
 include README.md README.en.md LICENSE NOTICE ATTRIBUTION.md THIRD_PARTY_NOTICES.md
 include CONTRIBUTING.md SECURITY.md
-recursive-include src/modport *.py *.md *.json *.js *.css *.html *.ts *.sh LICENSE NOTICE
-recursive-include tests *.py *.cjs *.js *.json *.java
-include desktop/package.json desktop/main.cjs desktop/preload.cjs desktop/i18n.cjs desktop/updates.cjs
-include scripts/build_source.py scripts/build_desktop.py
+recursive-include src/modport *.py *.md *.json *.js *.css *.html *.ts *.sh *.woff *.woff2 *.svg *.png *.ico LICENSE NOTICE
+recursive-include tests *.py *.cjs *.mjs *.js *.json *.java
+recursive-include frontend *.json *.yaml *.ts *.tsx *.css *.html *.md *.png *.ico *.svg
+prune frontend/node_modules
+recursive-include src-tauri *.rs *.toml *.json *.png *.ico *.icns *.md *.lock
+prune src-tauri/target
+prune src-tauri/gen
+include scripts/build_source.py scripts/build_desktop.py scripts/export_openapi.py
 include scripts/lint_repo_invariants.py scripts/run_robustness.py
 include docs/README.md docs/WORKFLOW.md docs/EVIDENCE_PROTOCOL.md
 include docs/DESKTOP.md docs/BUILDING.md docs/WIKI_KNOWLEDGE.md

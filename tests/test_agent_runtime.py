@@ -17,7 +17,7 @@ from modport.triad_contracts import AGENT_ROLES
 
 
 class _ScriptedRoleModelClient:
-    """Thread-safe scripted ModelClient driving real AgentApp + BashHarnessAdapter turns."""
+    """Thread-safe scripted ModelClient driving real AgentApp + DurableAgentRuntime turns."""
 
     def __init__(self, violate_owned_paths_once: bool = False) -> None:
         self._lock = threading.Lock()
@@ -35,7 +35,7 @@ class _ScriptedRoleModelClient:
         with self._lock:
             self.calls.append({"model": model, "msg_count": len(messages)})
 
-        if "allowed_rework_targets" in first_user or any(m.get("name") == "submit_decision" for m in tool_msgs):
+        if "allowed_rework_targets" in first_user or any(m.get("name") == "decide" for m in tool_msgs):
             if last_role == "user":
                 with self._lock:
                     self._review_rounds += 1
@@ -46,7 +46,7 @@ class _ScriptedRoleModelClient:
                         tool_calls=[
                             ToolCallRequest(
                                 id="tc-dec-rework",
-                                name="submit_decision",
+                                name="decide",
                                 arguments={"action": "rework", "target": "coder[u1]", "instructions": "refine u1"},
                             ),
                         ],
@@ -56,7 +56,7 @@ class _ScriptedRoleModelClient:
                 return ModelTurnResponse(
                     text="",
                     tool_calls=[
-                        ToolCallRequest(id="tc-dec-ok", name="submit_decision", arguments={"action": "ok", "reason": "verified"}),
+                        ToolCallRequest(id="tc-dec-ok", name="decide", arguments={"action": "ok", "reason": "verified"}),
                     ],
                     input_tokens=40,
                     output_tokens=15,
@@ -75,12 +75,12 @@ class _ScriptedRoleModelClient:
                     tool_calls=[
                         ToolCallRequest(
                             id=f"tc-write-code-{uid}-{attempt}",
-                            name="file_write",
+                            name="write",
                             arguments={"path": f"src/{uid}/ModPart.java", "content": f"class ModPart_{uid}_{attempt} {{}}\n"},
                         ),
                         ToolCallRequest(
                             id=f"tc-write-rep-{uid}-{attempt}",
-                            name="file_write",
+                            name="write",
                             arguments={
                                 "path": ".modport/goal-reports/report.json",
                                 "content": f'{{"unit": "{uid}", "touched_files": ["{bad_touch}"]}}\n',
@@ -250,12 +250,15 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             (ws / ".modport/in").mkdir(parents=True)
             (ws / ".modport/in/allowed.json").write_text('{"declared":true}\n', encoding="utf-8")
 
-            tools = build_custom_tools(AgentRuntimeContext(run_dir=root))
+            from modport.opencode_shell_mcp import execute_workspace_tool
+
+            rt_ctx = AgentRuntimeContext(run_dir=root)
+            tools = build_custom_tools(rt_ctx)
             with self.assertRaises(PermissionError):
-                tools["retrieve_producer_evidence"]["handler"]({}, {"workspace": str(ws), "agent": "coder"})
+                tools["proof"]["handler"]({}, {"workspace": str(ws), "agent": "coder"})
             with self.assertRaisesRegex(RuntimeError, "confined to declared .modport/in/"):
-                tools["read_run_artifact"]["handler"]({"path": "artifacts/secret-rubric.json"}, {"workspace": str(ws), "agent": "coder"})
-            ok_in = tools["read_run_artifact"]["handler"]({"path": ".modport/in/allowed.json"}, {"workspace": str(ws), "agent": "coder"})
+                execute_workspace_tool(rt_ctx, ws, "read_run_artifact", {"path": "artifacts/secret-rubric.json"}, agent="coder")
+            ok_in = execute_workspace_tool(rt_ctx, ws, "read_run_artifact", {"path": ".modport/in/allowed.json"}, agent="coder")
             self.assertIn('"declared":true', ok_in["content_utf8"])
 
             # StructuredRoleAdapter must inspect actual workspace changes against base_sha, not just LLM self-reported touched_files
@@ -297,7 +300,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                         tool_calls=[
                             ToolCallRequest(
                                 id="tc-sup-retry",
-                                name="submit_decision",
+                                name="decide",
                                 arguments={"action": "retry", "reason": "recover faulted step"},
                             )
                         ],
@@ -333,7 +336,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual("succeeded", wf_run.status, wf_run.error)
                 self.assertEqual(2, attempts[0])
                 self.assertTrue(client.seen_tools)
-                self.assertIn("submit_decision", client.seen_tools[0])
+                self.assertIn("decide", client.seen_tools[0])
                 self.assertIn("target_build_failed: synthetic failure", client.faults[0])
             finally:
                 engine.close()
@@ -531,19 +534,18 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             cat = managed_provider_config()
             self.assertEqual("@ai-sdk/anthropic", cat["anthropic"]["npm"])
 
-        # D4: Legacy in-process keys remain intact while exposed custom_tool_specs are deduplicated per role
+        # D4: 1-Token canonical custom tools exposed cleanly per role without dead legacy prefixes
         with TemporaryDirectory() as tmp:
             root = (Path(tmp) / "run-d4").resolve()
             root.mkdir(parents=True)
             tools_dict = build_custom_tools(AgentRuntimeContext(run_dir=root))
-            for compat_key in ("retrieve_producer_evidence", "read_run_artifact", "update_working_goal"):
-                self.assertIn(compat_key, tools_dict)
-            self.assertEqual(working_goal_schema(), tools_dict["update_working_goal"]["parameters"])
-            self.assertIn("context", tools_dict["read_source_archive"]["parameters"]["properties"])
-            self.assertIn("source_kind", tools_dict["read_source_archive"]["parameters"]["properties"])
-            self.assertIn("/modport-minecraft-artifacts", tools_dict["read_source_archive"]["description"])
-            self.assertIn("seed_ids", tools_dict["query_context_graph"]["parameters"]["properties"])
-            self.assertIn("output", tools_dict["retrieve_producer_evidence"]["parameters"]["properties"])
+            self.assertEqual({"goal", "build", "graph", "archive", "proof"}, set(tools_dict))
+            self.assertEqual(working_goal_schema(), tools_dict["goal"]["parameters"])
+            self.assertIn("context", tools_dict["archive"]["parameters"]["properties"])
+            self.assertIn("source_kind", tools_dict["archive"]["parameters"]["properties"])
+            self.assertIn("/modport-minecraft-artifacts", tools_dict["archive"]["description"])
+            self.assertIn("seed_ids", tools_dict["graph"]["parameters"]["properties"])
+            self.assertIn("output", tools_dict["proof"]["parameters"]["properties"])
 
             seen_tools: dict[str, list[str]] = {}
 
@@ -557,7 +559,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                             return ModelTurnResponse(
                                 text="",
                                 tool_calls=[
-                                    ToolCallRequest(id="d1", name="submit_decision", arguments={"action": "ok"})
+                                    ToolCallRequest(id="d1", name="decide", arguments={"action": "ok"})
                                 ],
                             )
                         return ModelTurnResponse(text="", tool_calls=[])
@@ -567,7 +569,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                             return ModelTurnResponse(
                                 text="",
                                 tool_calls=[
-                                    ToolCallRequest(id="d2", name="submit_decision", arguments={"action": "ok"})
+                                    ToolCallRequest(id="d2", name="decide", arguments={"action": "ok"})
                                 ],
                             )
                         return ModelTurnResponse(text="", tool_calls=[])
@@ -606,17 +608,26 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             finally:
                 app.close()
 
-            self.assertIn("retrieve_producer_evidence", seen_tools["supervisor"])
-            self.assertIn("submit_decision", seen_tools["supervisor"])
-            self.assertNotIn("modport_sandbox_run_project_command", seen_tools["supervisor"])
+            self.assertIn("proof", seen_tools["supervisor"])
+            self.assertIn("decide", seen_tools["supervisor"])
+            self.assertNotIn("build", seen_tools["supervisor"])
+            self.assertNotIn("publish", seen_tools["supervisor"])
+            self.assertNotIn("shell", seen_tools["code_review"])
+            self.assertNotIn("cmd", seen_tools["code_review"])
             self.assertNotIn("bash", seen_tools["code_review"])
-            self.assertNotIn("modport_sandbox_run_project_command", seen_tools["code_review"])
-            self.assertNotIn("retrieve_producer_evidence", seen_tools["code_review"])
+            self.assertNotIn("build", seen_tools["code_review"])
+            self.assertNotIn("proof", seen_tools["code_review"])
+            self.assertNotIn("publish", seen_tools["code_review"])
+            for native_ro in ("read", "ls", "glob", "grep"):
+                self.assertIn(native_ro, seen_tools["code_review"])
             for expected_ro in ROLE_ALLOWED_CUSTOM_TOOLS["code_review"]:
                 self.assertIn(expected_ro, seen_tools["code_review"])
-            self.assertNotIn("retrieve_producer_evidence", seen_tools["coder"])
-            self.assertNotIn("modport_goal_update_working_goal", seen_tools["coder"])
-            self.assertNotIn("update_working_goal", seen_tools["coder"])
+            self.assertNotIn("proof", seen_tools["coder"])
+            self.assertNotIn("goal", seen_tools["coder"])
+            self.assertNotIn("publish", seen_tools["coder"])
+            self.assertNotIn("bash", seen_tools["coder"])
+            for native_rw in ("shell", "read", "edit", "write", "rm", "ls", "glob", "grep"):
+                self.assertIn(native_rw, seen_tools["coder"])
             for coord_tool in ("agent_send", "agent_call", "agent_wait", "agent_cancel"):
                 self.assertNotIn(coord_tool, seen_tools["coder"])
                 self.assertNotIn(coord_tool, seen_tools["code_review"])
@@ -767,7 +778,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                                 tool_calls=[
                                     ToolCallRequest(
                                         id="p-w1",
-                                        name="file_write",
+                                        name="write",
                                         arguments={
                                             "path": ".modport/development-plan.json",
                                             "content": json.dumps({"tasks": [{"id": "bad-meta", "dependencies": [], "owned_paths": []}]}),
@@ -783,7 +794,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                                 tool_calls=[
                                     ToolCallRequest(
                                         id="p-w2",
-                                        name="file_write",
+                                        name="write",
                                         arguments={
                                             "path": ".modport/development-plan.json",
                                             "content": json.dumps({"tasks": [{"id": "core", "dependencies": [], "owned_paths": ["src/main/**"]}]}),
@@ -801,7 +812,7 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                             tool_calls=[
                                 ToolCallRequest(
                                     id="c-rep",
-                                    name="file_write",
+                                    name="write",
                                     arguments={
                                         "path": ".modport/goal-reports/report.json",
                                         "content": json.dumps({"unit": "core", "validation": "compileJava passed"}),
@@ -863,8 +874,8 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                         return ModelTurnResponse(
                             text="ENV_ADAPT_MEMORY_ANCHOR",
                             tool_calls=[
-                                ToolCallRequest(id="ea-bg", name="file_write", arguments={"path": ".modport/background.md", "content": "# BG\n"}),
-                                ToolCallRequest(id="ea-ep", name="file_write", arguments={"path": ".modport/env-prepare.md", "content": "# EP\n"}),
+                                ToolCallRequest(id="ea-bg", name="write", arguments={"path": ".modport/background.md", "content": "# BG\n"}),
+                                ToolCallRequest(id="ea-ep", name="write", arguments={"path": ".modport/env-prepare.md", "content": "# EP\n"}),
                             ],
                         )
                     return ModelTurnResponse(text='{"product_state": "empty_valid", "preparation_status": "verified_existing", "changed_paths": []}')
@@ -882,9 +893,9 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
                     return ModelTurnResponse(
                         text="",
                         tool_calls=[
-                            ToolCallRequest(id="pa-dep", name="file_write", arguments={"path": ".modport/dependency-plan.md", "content": "# Dep\n"}),
-                            ToolCallRequest(id="pa-mp", name="file_write", arguments={"path": ".modport/migration-plan.md", "content": "# Plan\n"}),
-                            ToolCallRequest(id="pa-dp", name="file_write", arguments={"path": ".modport/development-plan.json", "content": plan_json}),
+                            ToolCallRequest(id="pa-dep", name="write", arguments={"path": ".modport/dependency-plan.md", "content": "# Dep\n"}),
+                            ToolCallRequest(id="pa-mp", name="write", arguments={"path": ".modport/migration-plan.md", "content": "# Plan\n"}),
+                            ToolCallRequest(id="pa-dp", name="write", arguments={"path": ".modport/development-plan.json", "content": plan_json}),
                         ],
                     )
                 return ModelTurnResponse(text='{"task_count": 2, "task_ids": ["u_a", "u_b"]}')
@@ -1254,6 +1265,295 @@ class AgentRuntimeIntegrationTests(unittest.TestCase):
             with closing(open_sdk_state_readonly(db_path)) as conn:
                 self.assertEqual(1, conn.execute("SELECT COUNT(*) FROM wf_decisions").fetchone()[0])
             self.assertEqual(before_bytes, db_path.read_bytes())
+
+    def test_summary_role_model_wired_into_durable_runtime_compaction(self) -> None:
+        import json
+        from modport.agent_runtime import build_spec_with_model_policy
+
+        policy = {
+            "default": {"model": "bailian/coder-main", "reasoning_effort": "high"},
+            "roles": {
+                "coder": {"model": "bailian/coder-main", "reasoning_effort": "xhigh"},
+                "summary": {"model": "bailian/summary-fast", "reasoning_effort": "low"},
+            },
+            "stages": {},
+        }
+        spec = build_spec_with_model_policy(policy)
+        for role_cfg in spec["agents"].values():
+            self.assertEqual("durable", role_cfg["runtime"]["name"])
+            self.assertEqual("bailian/summary-fast", role_cfg["runtime"]["compaction_model"])
+            self.assertEqual("low", role_cfg["runtime"]["compaction_reasoning"])
+
+        summary_invocations: list[tuple[str, int]] = []
+        turn_n = {"i": 0}
+
+        class _CompactionRoutingClient:
+            def complete_turn(self, messages, tools, *, model: str, **_kw) -> ModelTurnResponse:
+                if model == "bailian/summary-fast":
+                    summary_invocations.append((model, len(tools)))
+                    return ModelTurnResponse(
+                        text=(
+                            "<working_memory_checkpoint>\n"
+                            "1. Goal & Scope: Migrate ItemFoo.java.\n"
+                            "2. Verified Technical Facts & APIs: Item.Properties#setId required in 26.4.\n"
+                            "3. Completed File Changes: Edited ItemFoo.java.\n"
+                            "4. Errors, Diagnostics & Ruled-Out Approaches: None.\n"
+                            "5. Pending Tasks & Next Immediate Step: Write report.json and finish.\n"
+                            "</working_memory_checkpoint>"
+                        ),
+                        input_tokens=150,
+                        output_tokens=60,
+                    )
+                idx = turn_n["i"]
+                turn_n["i"] += 1
+                if idx == 0:
+                    return ModelTurnResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="ed-1",
+                                name="edit",
+                                arguments={
+                                    "path": "src/ItemFoo.java",
+                                    "old_text": "new Item.Properties()",
+                                    "new_text": "new Item.Properties().setId(ID)",
+                                },
+                            )
+                        ],
+                        input_tokens=400,
+                        output_tokens=40,
+                    )
+                if idx < 4:
+                    return ModelTurnResponse(
+                        text="Exploring " + ("Z" * 3000),
+                        tool_calls=[
+                            ToolCallRequest(id=f"g-{idx}", name="grep", arguments={"pattern": "setId", "path": "src"})
+                        ],
+                        input_tokens=900,
+                        output_tokens=80,
+                    )
+                return ModelTurnResponse(
+                    text=json.dumps({"unit": "core", "status": "completed", "touched_files": ["src/ItemFoo.java"]}),
+                    input_tokens=300,
+                    output_tokens=30,
+                )
+
+        with TemporaryDirectory() as tmp:
+            root = (Path(tmp) / "run-sum").resolve()
+            ws = root / "workspaces" / "c-sum"
+            (ws / "src").mkdir(parents=True)
+            (ws / "src/ItemFoo.java").write_text("class ItemFoo { Object p = new Item.Properties(); }\n", encoding="utf-8")
+            (ws / ".modport/goal-reports").mkdir(parents=True)
+            (ws / ".modport/goal-reports/report.json").write_text(
+                json.dumps({"unit": "core", "status": "completed", "touched_files": ["src/ItemFoo.java"]}),
+                encoding="utf-8",
+            )
+            app = build_agent_app(root, model_client=_CompactionRoutingClient(), model_policy=policy)
+            try:
+                out = app.invoke(
+                    "coder",
+                    {"unit": "core"},
+                    workspace=ws,
+                    metadata={"max_input_tokens": 3200, "compaction_reserved_tokens": 500},
+                ).wait(timeout=15.0)
+            finally:
+                app.close()
+            self.assertEqual("completed", out["status"])
+            self.assertIn("setId(ID)", (ws / "src/ItemFoo.java").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(summary_invocations), 1)
+            self.assertEqual(("bailian/summary-fast", 0), summary_invocations[0])
+
+    def test_controlled_shell_env_injects_locked_jdk_and_python_into_shell_and_env_header(self) -> None:
+        import json
+        import os
+        import stat
+        from unittest.mock import patch
+
+        from dispatcher_sdk.agents.model_client import ModelTurnResponse, ToolCallRequest
+        from modport.agent_runtime import AgentRuntimeContext, _build_controlled_shell_env, build_agent_app
+        from modport.prompts import role_prompt_text
+
+        self.assertIn("Run Gradle builds via build.", role_prompt_text("architect"))
+        self.assertIn("Run Gradle builds via build.", role_prompt_text("coder"))
+        self.assertNotIn("Run Gradle builds via build.", role_prompt_text("skill_diff"))
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "run-shell-env"
+            storage = base / "storage"
+            jdk_bin = storage / "cache" / "gradle" / "9.1" / "jdks" / "locked-jdk21" / "bin"
+            jdk_bin.mkdir(parents=True)
+            for tool_name, body in (
+                ("java", "#!/bin/sh\necho java-locked\n"),
+                ("javap", "#!/bin/sh\necho javap-locked-21\n"),
+                ("jar", "#!/bin/sh\necho jar-locked-21\n"),
+            ):
+                p = jdk_bin / tool_name
+                p.write_text(body, encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+            (root / "artifacts").mkdir(parents=True)
+            (root / "run.json").write_text(
+                json.dumps({"definition": {"workflow_version": 1}, "request": {"gradle_version": "9.1"}}),
+                encoding="utf-8",
+            )
+            (root / "artifacts" / "locked-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "sdk_version": "0.9.0.dev2",
+                        "request": {
+                            "mod_id": "demo",
+                            "source_repository": "https://example.invalid/demo.git",
+                            "source_minecraft": "1.20.1",
+                            "target_minecraft": "1.21.1",
+                            "source_loader": "forge",
+                            "target_loader": "neoforge",
+                        },
+                        "minecraft_version": "1.21.1",
+                        "neoforge_version": "21.1.1",
+                        "gradle_version": "9.1",
+                        "java_version": "21",
+                        "mdk_repository": "https://example.invalid/mdk.git",
+                        "mdk_commit": "a" * 40,
+                        "java_toolchain": {"executable": "jdks/locked-jdk21/bin/java"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rt_ctx = AgentRuntimeContext(run_dir=root, storage_root=storage)
+            controlled = _build_controlled_shell_env(rt_ctx)
+            self.assertEqual(str(jdk_bin.parent), controlled.get("JAVA_HOME"))
+            path_entries = (controlled.get("PATH") or "").split(os.pathsep)
+            self.assertEqual(str(jdk_bin), path_entries[0])
+
+            captured: dict[str, Any] = {}
+
+            class _ProbeShellClient:
+                def __init__(self) -> None:
+                    self._turn = 0
+
+                def complete_turn(self, messages, tools, *, model=None, reasoning=None, **kwargs):
+                    self._turn += 1
+                    if self._turn == 1:
+                        captured["system"] = str(messages[0]["content"])
+                        captured["tools"] = {str(t["name"]): str(t["description"]) for t in (tools or ())}
+                        return ModelTurnResponse(
+                            text="",
+                            tool_calls=[
+                                ToolCallRequest(
+                                    id="sh-1",
+                                    name="shell",
+                                    arguments={"command": "javap && jar && echo JAVA_HOME=$JAVA_HOME"},
+                                )
+                            ],
+                            input_tokens=100,
+                            output_tokens=20,
+                        )
+                    captured["tool_output"] = str(messages[-1]["content"])
+                    return ModelTurnResponse(
+                        text=json.dumps({"kind": "java", "skill_id": "java-21", "rule_count": 0}),
+                        input_tokens=100,
+                        output_tokens=20,
+                    )
+
+            ws = root / "workspaces" / "sdiff"
+            (ws / ".modport/out/skill").mkdir(parents=True)
+            (ws / ".modport/out/skill/rules.json").write_text('{"rules": []}\n', encoding="utf-8")
+            (ws / ".modport/out/skill-manifest.json").write_text(
+                '{"skill_id": "java-21", "rules": []}\n',
+                encoding="utf-8",
+            )
+            app = build_agent_app(root, storage_root=storage, model_client=_ProbeShellClient())
+            try:
+                out = app.invoke(
+                    "skill_diff",
+                    {"lookup": {"requested_kinds": ["java"], "reusable_kinds": [], "identities": {}}, "env": {
+                        "minecraft_version": "1.21.1", "neoforge_version": "21.1.1", "java_version": 21, "gradle_version": "9.1",
+                    }, "kind": "java"},
+                    workspace=ws,
+                ).wait(timeout=15.0)
+            finally:
+                app.close()
+
+            self.assertEqual("java-21", out["skill_id"])
+            sys_lines = captured["system"].splitlines()
+            env_lines = [ln for ln in sys_lines if ln.startswith("Env: ")]
+            self.assertEqual(1, len(env_lines))
+            self.assertNotIn("Available:", env_lines[0])
+            self.assertIn("shell", captured["tools"])
+            self.assertNotIn("bash", captured["tools"])
+            self.assertIn("javap", captured["tools"]["shell"])
+            self.assertIn("jar", captured["tools"]["shell"])
+            self.assertIn("javap-locked-21", captured["tool_output"])
+            self.assertIn("jar-locked-21", captured["tool_output"])
+            self.assertIn(str(jdk_bin.parent), captured["tool_output"])
+
+    def test_windows_build_prefers_pwsh_with_locale_checked_utf8_and_legacy_javac_encoding(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        from modport.build_environment import FORGE_BASELINE_INIT
+        from modport.shared_gradle import _SHARED_INIT
+        from modport.source_compile_probe import compile_source_probe
+        from modport.windows_build import _POWERSHELL_UTF8_PREAMBLE, build_command
+
+        self.assertIn("compileTask.options.encoding == null", _SHARED_INIT)
+        self.assertIn("compileTask.options.encoding = 'UTF-8'", _SHARED_INIT)
+        self.assertIn("options.encoding == null", FORGE_BASELINE_INIT)
+        self.assertIn("options.encoding = 'UTF-8'", FORGE_BASELINE_INIT)
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "run-win"
+            worktree = root / "workspaces" / "wt"
+            worktree.mkdir(parents=True)
+            java = root / "toolchains" / "jdk"
+            (java / "bin").mkdir(parents=True)
+            (java / "bin" / "java.exe").write_text("stub", encoding="utf-8")
+            pwsh_src = base / "pwsh7"
+            pwsh_src.mkdir()
+            (pwsh_src / "pwsh.exe").write_text("stub-pwsh", encoding="utf-8")
+
+            # 1. pwsh available + non-UTF-8 Windows codepage -> materialized pwsh.exe + UTF-8 preamble + /pwsh-home mount
+            with patch("modport.windows_build.shutil.which", side_effect=lambda name: str(pwsh_src / "pwsh.exe") if name == "pwsh.exe" else None), \
+                 patch("modport.windows_build._windows_shell_needs_utf8_preamble", return_value=True):
+                cmd_args = build_command(
+                    root, worktree, ["bash", "-lc", "echo hi"],
+                    cache_name="gradle-cache", java_home=java, timeout_seconds=15,
+                )
+            spec_doc = json.loads(Path(cmd_args[cmd_args.index("--spec") + 1]).read_text(encoding="utf-8"))
+            self.assertTrue(spec_doc["argv"][0].endswith("pwsh.exe"))
+            self.assertTrue(spec_doc["argv"][-1].startswith(_POWERSHELL_UTF8_PREAMBLE))
+            mount_targets = {m["target"] for m in spec_doc["mounts"]}
+            self.assertIn("/pwsh-home", mount_targets)
+
+            # 2. pwsh absent + UTF-8 Windows codepage -> WindowsPowerShell 5.1 without redundant preamble
+            with patch("modport.windows_build.shutil.which", return_value=None), \
+                 patch("modport.windows_build._windows_shell_needs_utf8_preamble", return_value=False):
+                cmd_args_ps5 = build_command(
+                    root, worktree, ["/bin/sh", "-lc", "echo clean"],
+                    cache_name="gradle-cache", java_home=java, timeout_seconds=15,
+                )
+            spec_ps5 = json.loads(Path(cmd_args_ps5[cmd_args_ps5.index("--spec") + 1]).read_text(encoding="utf-8"))
+            self.assertIn("WindowsPowerShell", spec_ps5["argv"][0])
+            self.assertEqual("echo clean", spec_ps5["argv"][-1])
+
+            # 3. compile_source_probe injects -Dfile.encoding=UTF-8 only when windows_needs_utf8_override() is True
+            probe_dir = root / "workspaces" / "source-probes" / "candidate-test"
+            probe_dir.mkdir(parents=True)
+            prep_ret = (probe_dir, (), {"scope": "provisional_mdk_source_compile", "source_files": ["src/main/java/A.java"]})
+            import subprocess as sp
+
+            with patch("modport.source_compile_probe.prepare_source_probe", return_value=prep_ret), \
+                 patch("modport.source_compile_probe.probe_java_home", return_value=java), \
+                 patch("dispatcher_sdk.core._shell_env.windows_needs_utf8_override", return_value=True), \
+                 patch("modport.handlers._sandboxed_build_command", return_value=["sandbox"]) as sb_mock, \
+                 patch("modport.handlers._exec", return_value=sp.CompletedProcess([], 0, "ok")):
+                compile_source_probe(root, worktree, {})
+            gradle_argv = sb_mock.call_args.args[2]
+            self.assertIn("-Dfile.encoding=UTF-8", gradle_argv)
+            self.assertTrue(any("-Dorg.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8" == a for a in gradle_argv))
 
 
 if __name__ == "__main__":

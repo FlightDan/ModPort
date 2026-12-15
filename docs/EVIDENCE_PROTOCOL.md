@@ -18,7 +18,7 @@ ModPort 不再由模型自行抽取源模组行为契约或编写定制玩法测
 
 ## 查看证据
 
-在桌面实例中展开失败或需要关注的任务，查看任务 ID、原始错误和诊断。命令行可按 README 中的 `modport status` 用法读取实例或单个任务详情。具体报告引用位于：
+在桌面实例中展开失败或需要关注的任务，查看任务 ID、原始错误和诊断。具体报告引用位于：
 - `artifacts/manifest-alignment-report.json`（静态清单对齐详情）
 - `artifacts/neoforge-server-probe-report.json`（通用服务端探针与实时注册表比对）
 - `artifacts/neoforge-client-probe-report.json`（通用客户端探针与主界面诊断）

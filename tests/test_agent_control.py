@@ -62,7 +62,7 @@ class _FakeSessionAdapter:
 
     def capabilities(self) -> RuntimeCapabilities:
         return RuntimeCapabilities(
-            runtime_name="bash",
+            runtime_name="durable",
             supports_sessions=True,
             needs_process_guard=False,
             supports_shell=False,
@@ -224,7 +224,7 @@ class MountedAgentControlTests(unittest.TestCase):
                 self.assertTrue(MODPORT_AGENT_SPEC["defaults"]["tools"]["shell"])
 
                 custom_tools = set(app._custom_tools)
-                self.assertTrue({"update_working_goal", "run_project_command", "read_run_artifact"}.issubset(custom_tools))
+                self.assertEqual({"goal", "build", "graph", "archive", "proof"}, custom_tools)
             finally:
                 app.close()
 
@@ -423,12 +423,12 @@ class MountedAgentControlTests(unittest.TestCase):
                 "role": "assistant",
                 "content": "",
                 "reasoning_content": "T" * 4000,
-                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "file_read", "arguments": '{"path":"big.log"}'}}],
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "read", "arguments": '{"path":"big.log"}'}}],
             })
             messages.append({
                 "role": "tool",
                 "tool_call_id": cid,
-                "name": "file_read",
+                "name": "read",
                 "content": f"LOG_{idx}_HEAD " + ("A" * 40_000) + f" LOG_{idx}_TAIL",
             })
 
@@ -789,7 +789,7 @@ class ModelConfigCliTests(unittest.TestCase):
             root.mkdir()
             app = build_agent_app(root, unlimited_budget=True, start_triggers=False)
             self.addCleanup(app.close)
-            adapter = app._adapters["bash"]
+            adapter = app._adapters["durable"]
             self.assertEqual(adapter._max_turns, UNLIMITED_ADAPTER_MAX_TURNS)
             self.assertEqual(adapter._client._default_timeout, UNLIMITED_MODEL_HTTP_TIMEOUT)
 

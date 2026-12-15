@@ -23,7 +23,7 @@ STAGE_PROMPTS: dict[str, str] = {
         "and .modport/in/locked-manifest.json; summarize architecture, loader hooks, registrations, mixins, and migration "
         "uncertainties in .modport/background.md (never generate or execute source test harnesses); adapt Gradle "
         "scripts/properties/catalogs, descriptors, access rules, and mixin configs without editing .java/.kt gameplay "
-        "sources; verify './gradlew --no-daemon help' via modport_sandbox_run_project_command, write .modport/env-prepare.md "
+        "sources (use glob/grep/read/edit for surgical exploration and edits); verify './gradlew --no-daemon help' via build, write .modport/env-prepare.md "
         "and .modport/out/build-preparation-result.json, and return JSON {product_state, preparation_status, changed_paths}.\n"
         "- Phase 'plan_author' (when .modport/in/migration-inventory.json is present): reuse your repository context plus "
         ".modport/in/migration-inventory.json and .modport/in/resolved-skills.json to write .modport/dependency-plan.md, "
@@ -42,7 +42,7 @@ STAGE_PROMPTS: dict[str, str] = {
         "Inspect initial_compile_errors, deterministic_hints / _modport_deterministic_hints (rule-scan recommendations, "
         "missing rule coverage notices, and target-JAR @Mixin class/member/descriptor mismatches), topology_warnings, "
         "_sdk_rework_feedback, _modport_unit_compile_diagnostics, and _modport_gate_diagnostics, run "
-        "'./gradlew --no-daemon compileJava' via modport_sandbox_run_project_command to fix "
+        "'./gradlew --no-daemon compileJava' via build (use glob/grep/read/edit rather than shell python/sed scripts for code edits) to fix "
         "all owned compile errors and broken @Mixin targets in one turn (host target_verify runs the automated self-halting runtime probes after you "
         "settle), write .modport/goal-reports/report.json (recording external_blockers with file_path, symbol, and "
         "owning_unit from .modport/in/development-plan.json ONLY if active sibling coder units exist outside owned_paths), "
@@ -53,7 +53,7 @@ STAGE_PROMPTS: dict[str, str] = {
         ".modport/in/target-build.log, .modport/in/neoforge-server-probe-report.json, and "
         ".modport/in/neoforge-client-probe-report.json for descriptor/mixin alignment, API migration completeness, "
         "and unstubbed semantics. Compare any suspect logic against the locked upstream mod commit via "
-        "modport_sandbox_read_source_archive(path='/modport-minecraft-artifacts', context='original', source_kind='mod', "
+        "archive(path='/modport-minecraft-artifacts', context='original', source_kind='mod', "
         "query=...|member=...) and locked target platform/loader archives (context='target'), and check "
         "_modport_prior_review_decisions when present so you never contradict settled review instructions or "
         "re-audit only candidate.touched_files in an endless loop. The original upstream mod is assumed functional: "
@@ -61,8 +61,8 @@ STAGE_PROMPTS: dict[str, str] = {
         "broken descriptors/mixins/access-rules/assets/datapacks, or target-API incompatibilities — do NOT block on "
         "preserved upstream mod design/edge-cases that match the original source, and do NOT demand new test harnesses. "
         "Consolidate all remaining genuine migration blockers across the repository into one rework decision, or call "
-        "submit_decision(action='ok') when hard gates pass and no migration regressions remain (otherwise call "
-        "submit_decision(action='rework', target=..., targets=[...], instructions=...) passing targets=[...] for "
+        "decide(action='ok') when hard gates pass and no migration regressions remain (otherwise call "
+        "decide(action='rework', target=..., targets=[...], instructions=...) passing targets=[...] for "
         "disjoint failing coder[<unit>] tickets, or targeting coder[__integrate__] for an integrated/handoff candidate)."
     ),
     "skill_diff": (
@@ -72,8 +72,8 @@ STAGE_PROMPTS: dict[str, str] = {
     ),
     "skill_review": (
         "Audit .modport/in/skill.zip and .modport/in/skill-manifest.json against .modport/in/skill-lookup.json for "
-        "version accuracy, regex safety, and evidence quality. Call submit_decision(action='ok') or "
-        "submit_decision(action='rework', target=..., instructions=...)."
+        "version accuracy, regex safety, and evidence quality. Call decide(action='ok') or "
+        "decide(action='rework', target=..., instructions=...)."
     ),
     "probe_adapter": (
         "Author or adapt ONLY the target-version runtime probe sources under probe/ so they compile and pass "
@@ -81,7 +81,7 @@ STAGE_PROMPTS: dict[str, str] = {
         "target platform in .modport/in/locked-manifest.json and the fixed host check contract in "
         ".modport/in/probe-contract.json. Inspect .modport/in/probe-reference.json (read-only template reference) "
         "and .modport/in/probe-validation.json (exact compiler/runtime/negative-control failure diagnostics), and "
-        "query target Minecraft/loader APIs via modport_sandbox_read_source_archive(path='/modport-minecraft-artifacts', "
+        "query target Minecraft/loader APIs via archive(path='/modport-minecraft-artifacts', "
         "context='target', source_kind='platform'|'loader', query=...|member=...). Write the complete probe files "
         "listed in probe-contract.json under probe/ (for example probe/src/modport/probe/ModPortProbeMod.java, "
         "probe/src/modport/probe/ModPortProbeClient.java, and the loader descriptor under probe/resources/...) "
@@ -92,10 +92,10 @@ STAGE_PROMPTS: dict[str, str] = {
     ),
     "supervisor": (
         "Inspect branch fault diagnostics, pre-park escalation/stagnation audits, periodic progress summaries, or "
-        "operator questions. For workflow incidents and audits, call submit_decision; for desktop_chat questions, "
+        "operator questions. For workflow incidents and audits, call decide; for desktop_chat questions, "
         "reply directly in plain text. When kind=='periodic', call action='ok' (never action='wait' on internal tickets). "
         "Use unit_ownership, failing_file_owners, settled_handoffs, last_decisions, and proposed_decision (plus "
-        "retrieve_producer_evidence, which can also read host artifacts/diagnostics/* and logs/neoforge-*-probe*.log): "
+        "proof, which can also read host artifacts/diagnostics/* and logs/neoforge-*-probe*.log): "
         "route owned errors to matching coder[<unit>] with targets=[...] for parallel repair, route shared/descriptor/access-rule "
         "glue (or ALL project source/mixin/resource fixes when coder[__integrate__] owns ['**']) to coder[__integrate__], "
         "never repeat an unchanged ineffective target, and call action='escalate' only for proved external blockers."
@@ -146,9 +146,9 @@ def role_prompt_text(stage: str) -> str:
         excerpt = _load_bundled_rule_excerpt(rk)
         if excerpt:
             sections.append(excerpt)
-    if stage not in READONLY_ROLES and stage != "probe_adapter":
+    if stage in AUTHORING_STAGES:
         sections.append(
-            "Run Gradle builds via modport_sandbox_run_project_command. "
+            "Run Gradle builds via build. "
             "Host runs deterministic manifest alignment and generic target-loader runtime probes; sandbox execution only."
         )
     sections.append("Address every `_sdk_rework_feedback` instruction and diagnostic when present.")

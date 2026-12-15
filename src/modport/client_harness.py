@@ -524,9 +524,11 @@ def report(error, environment=None):
     print(PREFIX + json.dumps(value, sort_keys=True), flush=True)
 
 
-def stream_workload_output(stream, crash_seen_at):
+def stream_workload_output(stream, crash_seen_at, target=None):
+    if target is None:
+        target = sys.stdout
     fd = stream.fileno()
-    out_buf = getattr(sys.stdout, "buffer", None)
+    out_buf = getattr(target, "buffer", None)
     carry = b""
     while True:
         try:
@@ -539,8 +541,8 @@ def stream_workload_output(stream, crash_seen_at):
             out_buf.write(chunk)
             out_buf.flush()
         else:
-            sys.stdout.write(chunk.decode("utf-8", errors="replace"))
-            sys.stdout.flush()
+            target.write(chunk.decode("utf-8", errors="replace"))
+            target.flush()
         if crash_seen_at[0] is None:
             buf = carry + chunk
             if any(marker in buf for marker in CRASH_MARKERS):
@@ -673,10 +675,21 @@ def main():
             display_owned = bool(observed.get("display_owned"))
             if display_owned:
                 sys.stdout.flush()
-                workload = spawn(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                sys.stderr.flush()
+                workload = spawn(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 crash_seen_at = [None]
-                reader_thread = threading.Thread(target=stream_workload_output, args=(workload.stdout, crash_seen_at), daemon=True)
-                reader_thread.start()
+                stdout_thread = threading.Thread(
+                    target=stream_workload_output,
+                    args=(workload.stdout, crash_seen_at, sys.stdout),
+                    daemon=True,
+                )
+                stderr_thread = threading.Thread(
+                    target=stream_workload_output,
+                    args=(workload.stderr, crash_seen_at, sys.stderr),
+                    daemon=True,
+                )
+                stdout_thread.start()
+                stderr_thread.start()
                 result, crash_reaped = wait_for(
                     workload,
                     deadline,
@@ -686,15 +699,18 @@ def main():
                 )
                 if result is None or crash_reaped:
                     stop_process(workload)
-                reader_thread.join(timeout=1.0)
-                if reader_thread.is_alive():
-                    stop_process(workload)
+                for reader_thread in (stdout_thread, stderr_thread):
                     reader_thread.join(timeout=1.0)
-                if not reader_thread.is_alive():
-                    try:
-                        workload.stdout.close()
-                    except OSError:
-                        pass
+                if stdout_thread.is_alive() or stderr_thread.is_alive():
+                    stop_process(workload)
+                    for reader_thread in (stdout_thread, stderr_thread):
+                        reader_thread.join(timeout=1.0)
+                for reader_thread, pipe in ((stdout_thread, workload.stdout), (stderr_thread, workload.stderr)):
+                    if not reader_thread.is_alive() and pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
             else:
                 workload = spawn(command, env=environment)
                 result, _ = wait_for(workload, deadline)

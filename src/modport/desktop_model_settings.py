@@ -9,7 +9,7 @@ import threading
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, ValidationError, field_validator, model_validator
 
 from .execution_budget import unlimited_budget_from_env
 from .model_policy import (
@@ -28,11 +28,110 @@ from .platform_files import (
 
 PROVIDER_CONFIG_ENV = "MODPORT_DESKTOP_PROVIDER_CONFIG"
 PROVIDER_KEY_PREFIX = "MODPORT_PROVIDER_KEY_"
-MAX_SETTINGS_BYTES = 49152
+MAX_SETTINGS_BYTES = 131072
 _PROVIDER_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
+_PRICE_KEY = re.compile(r"[a-z][a-z0-9_-]{0,47}/[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
+_HOST_RE = re.compile(r"[A-Za-z0-9.:_-]{1,128}\Z")
 REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_REASONING_EFFORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}\Z")
 _KEY_ENV = re.compile(PROVIDER_KEY_PREFIX + r"(?:[0-9A-F]{2}){1,48}\Z")
+
+
+class _ModelPriceTierSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_context_tokens: StrictInt = Field(ge=1, le=100_000_000)
+    input: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    cache_read: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    cache_write: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    output: float = Field(default=0.0, ge=0.0, le=100_000.0)
+
+
+class _ModelPriceSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    cache_read: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    cache_write: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    output: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    tiers: list[_ModelPriceTierSpec] = Field(default_factory=list, max_length=16)
+
+    @field_validator("tiers")
+    @classmethod
+    def _normalize_tiers(cls, v: list[_ModelPriceTierSpec]) -> list[_ModelPriceTierSpec]:
+        seen: set[int] = set()
+        for item in v:
+            if item.min_context_tokens in seen:
+                raise ValueError("Duplicate context pricing tier threshold")
+            seen.add(item.min_context_tokens)
+        return sorted(v, key=lambda item: item.min_context_tokens)
+
+
+class _BillingSettingsSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    currency: Literal["USD", "CNY"] = "USD"
+    soft_alert_usd: float | None = Field(default=15.0, ge=0.0, le=1_000_000.0)
+    default_max_hours: float = Field(default=4.0, gt=0.0, le=720.0)
+    default_max_tokens: StrictInt = Field(default=5_000_000, ge=1, le=2**53 - 1)
+    prices: dict[StrictStr, _ModelPriceSpec] = Field(default_factory=dict, max_length=256)
+
+    @field_validator("prices")
+    @classmethod
+    def _check_price_keys(cls, v: dict[str, _ModelPriceSpec]) -> dict[str, _ModelPriceSpec]:
+        for key in v:
+            if not _PRICE_KEY.fullmatch(key):
+                raise ValueError("Invalid pricing model identifier")
+        return v
+
+
+class _PreferencesSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    max_parallel_coders: StrictInt = Field(default=3, ge=1, le=16)
+    default_workspace_mode: Literal["git_worktree", "copy", "direct"] = "git_worktree"
+    watchdog_enabled: StrictBool = True
+    remote_monitor_host: StrictStr = "127.0.0.1"
+    remote_monitor_port: StrictInt = Field(default=8740, ge=1024, le=65535)
+
+    @field_validator("remote_monitor_host")
+    @classmethod
+    def _check_host(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _HOST_RE.fullmatch(cleaned):
+            raise ValueError("Invalid remote monitor host")
+        return cleaned
+
+
+def default_billing() -> dict[str, Any]:
+    return _BillingSettingsSpec().model_dump()
+
+
+def default_preferences() -> dict[str, Any]:
+    return _PreferencesSpec().model_dump()
+
+
+def validate_billing(value: Any) -> dict[str, Any]:
+    if value is None:
+        return default_billing()
+    if not isinstance(value, dict):
+        raise ValueError("Invalid billing settings fields")
+    try:
+        return _BillingSettingsSpec.model_validate(value).model_dump()
+    except ValidationError as exc:
+        raise ValueError(exc.errors()[0].get("msg", "Invalid billing settings fields")) from exc
+
+
+def validate_preferences(value: Any) -> dict[str, Any]:
+    if value is None:
+        return default_preferences()
+    if not isinstance(value, dict):
+        raise ValueError("Invalid preferences fields")
+    try:
+        return _PreferencesSpec.model_validate(value).model_dump()
+    except ValidationError as exc:
+        raise ValueError(exc.errors()[0].get("msg", "Invalid preferences fields")) from exc
 
 
 def provider_key_environment(provider_id: str) -> str:
@@ -83,9 +182,15 @@ class _ProviderModelSpec(BaseModel):
     @field_validator("reasoning_efforts")
     @classmethod
     def _check_efforts(cls, v: list[str]) -> list[str]:
-        if any(e not in REASONING_EFFORTS for e in v) or len(set(v)) != len(v):
+        cleaned: list[str] = []
+        for effort in v:
+            token = effort.strip()
+            if not _REASONING_EFFORT.fullmatch(token):
+                raise ValueError("Invalid model reasoning efforts")
+            cleaned.append(token)
+        if len(set(cleaned)) != len(cleaned):
             raise ValueError("Invalid model reasoning efforts")
-        return list(v)
+        return cleaned
 
     @model_validator(mode="after")
     def _check_limits(self) -> "_ProviderModelSpec":
@@ -193,7 +298,7 @@ def _validate_policy(value: Any) -> dict[str, Any]:
                 and _MODEL_ID.fullmatch(model.split("/", 1)[1])
             ):
                 raise ValueError("Invalid selected model")
-            if item["reasoning_effort"] not in REASONING_EFFORTS:
+            if not _REASONING_EFFORT.fullmatch(item["reasoning_effort"]):
                 raise ValueError("Invalid selected reasoning effort")
     if len(policy["stages"]) > 128:
         raise ValueError("Too many stage model overrides")
@@ -212,17 +317,25 @@ def _validate_selections(policy: dict[str, Any], providers: list[dict[str, Any]]
         }
         for provider in providers
     }
-    for selection in [policy["default"], *policy["roles"].values(), *policy["stages"].values()]:
-        for item in (selection, selection.get("fallback")):
+    entries: list[tuple[str, dict[str, Any]]] = [("default", policy["default"])]
+    entries.extend((f"roles.{role}", selection) for role, selection in policy["roles"].items())
+    entries.extend((f"stages.{stage}", selection) for stage, selection in policy["stages"].items())
+    for label, selection in entries:
+        for suffix, item in (("", selection), (".fallback", selection.get("fallback"))):
             if item is None:
                 continue
+            target = f"{label}{suffix}"
             provider, _, model = resolve_model_id(item["model"]).partition("/")
             efforts = catalog.get(provider, {}).get(model)
             if efforts is None:
-                raise ValueError(f"选择的模型 {provider}/{model} 不在已配置的模型列表中，请添加该模型或修改角色选择。")
+                raise ValueError(
+                    f"「{target}」选择的模型 {provider}/{model} 不在已配置的模型列表中，请添加该模型或修改角色选择。"
+                )
             if item["reasoning_effort"] not in efforts:
                 supported = "、".join(sorted(efforts))
-                raise ValueError(f"模型 {provider}/{model} 不支持推理强度 {item['reasoning_effort']}，可选值为：{supported}。")
+                raise ValueError(
+                    f"「{target}」选择的模型 {provider}/{model} 不支持推理强度 {item['reasoning_effort']}，可选值为：{supported}。"
+                )
 
 
 def _defaults() -> dict[str, Any]:
@@ -260,6 +373,8 @@ def _defaults() -> dict[str, Any]:
         "providers": validate_providers(providers, allow_keys=True),
         "model_config": _validate_policy(load_model_config()),
         "unlimited_budget": unlimited_budget_from_env(),
+        "billing": default_billing(),
+        "preferences": default_preferences(),
     }
 
 
@@ -286,7 +401,8 @@ class ModelSettingsStore:
             value = json.loads(raw)
         except ValueError as error:
             raise ValueError("Invalid saved model settings") from error
-        if not isinstance(value, dict) or not {"providers", "model_config"} <= set(value) <= {"providers", "model_config", "unlimited_budget"}:
+        allowed_keys = {"providers", "model_config", "unlimited_budget", "billing", "preferences"}
+        if not isinstance(value, dict) or not {"providers", "model_config"} <= set(value) <= allowed_keys:
             raise ValueError("Invalid saved model settings fields")
         if "unlimited_budget" in value and type(value["unlimited_budget"]) is not bool:
             raise ValueError("Invalid saved model settings fields")
@@ -294,6 +410,8 @@ class ModelSettingsStore:
             "providers": validate_providers(value["providers"], allow_keys=True),
             "model_config": _validate_policy(value["model_config"]),
             "unlimited_budget": value.get("unlimited_budget", unlimited_budget_from_env()),
+            "billing": validate_billing(value.get("billing")),
+            "preferences": validate_preferences(value.get("preferences")),
         }
 
     @staticmethod
@@ -307,11 +425,26 @@ class ModelSettingsStore:
             "providers": providers,
             "model_config": value["model_config"],
             "unlimited_budget": bool(value.get("unlimited_budget", False)),
+            "billing": validate_billing(value.get("billing")),
+            "preferences": validate_preferences(value.get("preferences")),
         }
 
     def read(self) -> dict[str, Any]:
         with self._lock:
             return self._public(self._load())
+
+    def resolve_provider_key(self, provider_id: str) -> str | None:
+        """Internal host-only credential lookup for explicit user connectivity probes."""
+        with self._lock:
+            settings = self._load()
+            for item in settings["providers"]:
+                if item["id"] == provider_id and item.get("api_key"):
+                    return str(item["api_key"])
+            if _PROVIDER_ID.fullmatch(provider_id):
+                env_val = os.environ.get(provider_key_environment(provider_id))
+                if env_val:
+                    return env_val
+            return None
 
     def _write_settings(self, value: dict[str, Any]) -> None:
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -321,7 +454,8 @@ class ModelSettingsStore:
         assert_host_owned(self.path)
 
     def save(self, body: Any) -> dict[str, Any]:
-        if not isinstance(body, dict) or not {"providers", "model_config"} <= set(body) <= {"providers", "model_config", "unlimited_budget"}:
+        allowed_keys = {"providers", "model_config", "unlimited_budget", "billing", "preferences"}
+        if not isinstance(body, dict) or not {"providers", "model_config"} <= set(body) <= allowed_keys:
             raise ValueError("Invalid model settings fields")
         if "unlimited_budget" in body and type(body["unlimited_budget"]) is not bool:
             raise ValueError("Invalid budget settings fields")
@@ -335,7 +469,15 @@ class ModelSettingsStore:
                 if "api_key" not in item and previous.get(item["id"], {}).get("api_key"):
                     item["api_key"] = previous[item["id"]]["api_key"]
             unlimited = body["unlimited_budget"] if "unlimited_budget" in body else current["unlimited_budget"]
-            value = {"providers": providers, "model_config": policy, "unlimited_budget": unlimited}
+            billing = validate_billing(body["billing"]) if "billing" in body else current["billing"]
+            preferences = validate_preferences(body["preferences"]) if "preferences" in body else current["preferences"]
+            value = {
+                "providers": providers,
+                "model_config": policy,
+                "unlimited_budget": unlimited,
+                "billing": billing,
+                "preferences": preferences,
+            }
             self._write_settings(value)
             return self._public(value)
 
@@ -347,6 +489,29 @@ class ModelSettingsStore:
             value = {**current, "unlimited_budget": body["unlimited_budget"]}
             self._write_settings(value)
             return {"unlimited_budget": value["unlimited_budget"]}
+
+    def save_billing_settings(self, body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict) or not set(body) <= {"unlimited_budget", "billing"}:
+            raise ValueError("Invalid billing settings fields")
+        if "unlimited_budget" in body and type(body["unlimited_budget"]) is not bool:
+            raise ValueError("Invalid budget settings fields")
+        with self._lock, FileLock(self.directory / "settings.lock"):
+            current = self._load()
+            unlimited = body["unlimited_budget"] if "unlimited_budget" in body else current["unlimited_budget"]
+            billing = validate_billing(body["billing"]) if "billing" in body else current["billing"]
+            value = {**current, "unlimited_budget": unlimited, "billing": billing}
+            self._write_settings(value)
+            return {"unlimited_budget": value["unlimited_budget"], "billing": value["billing"]}
+
+    def save_preferences(self, body: Any) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("Invalid preferences fields")
+        preferences = validate_preferences(body)
+        with self._lock, FileLock(self.directory / "settings.lock"):
+            current = self._load()
+            value = {**current, "preferences": preferences}
+            self._write_settings(value)
+            return {"preferences": value["preferences"]}
 
     def runtime_environment(self) -> dict[str, str]:
         """An isolated overlay; never mutate global or active-Run environments."""

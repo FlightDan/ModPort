@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+from tempfile import TemporaryDirectory
 from typing import Any
 from zipfile import ZipFile
 
@@ -127,11 +128,12 @@ def _protected_tree(workspace: Path) -> dict[str, tuple[int, int]]:
     return result
 
 
-def execute_artifact_verification(ctx: StepContext, *, source: Any, env: Any) -> dict[str, Any]:
+def execute_artifact_verification(ctx: StepContext, *, source: Any, env: Any, probe_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
     from .lifecycle import read_run_config_readonly
     from .manifest_alignment import align_manifests, extract_jar_manifest, extract_tree_manifest
     from .models import LockedManifest
     from .neoforge_probe import run_client_probe, run_server_probe
+    from .probe_contract import validate_probe_report_against_contract
 
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
@@ -151,8 +153,6 @@ def execute_artifact_verification(ctx: StepContext, *, source: Any, env: Any) ->
             jar_path = verified_path(root, desc["jar_ref"])
 
     before = _protected_tree(ws)
-    classes_dir = ws / ".modport" / "artifact-classes"
-    extract_binary(jar_path, classes_dir)
 
     mod_id = str(src_map.get("mod_id") or "").strip() or None
     target_mc = str(env_map.get("minecraft_version") or src_map.get("target_minecraft") or "").strip() or None
@@ -170,30 +170,84 @@ def execute_artifact_verification(ctx: StepContext, *, source: Any, env: Any) ->
         else extract_tree_manifest(ws, fallback_mod_id=mod_id)
     )
     target_manifest = extract_tree_manifest(ws, fallback_mod_id=mod_id)
-    jar_manifest = extract_jar_manifest(jar_path, fallback_mod_id=mod_id, target_loader=target_loader)
+    jar_manifest = extract_jar_manifest(
+        jar_path,
+        fallback_mod_id=mod_id,
+        target_loader=target_loader,
+        target_minecraft=target_mc,
+    )
     expected_mods = list(jar_manifest.get("declared_mod_ids") or target_manifest.get("declared_mod_ids") or ([mod_id] if mod_id else []))
     rt_sel = read_run_config_readonly(root).get("target_runtime_selection")
 
-    server_probe = run_server_probe(
-        root,
-        ws,
-        manifest=manifest_obj,
-        mod_ids=expected_mods,
-        cache_name="artifact-server-probe-cache",
-        binary_classes_dir=classes_dir,
-        runtime_selection=rt_sel,
-        cancel_check=ctx._cancel_check,
+    rt_parent = root / "artifacts" / "artifact-runtime"
+    rt_parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=rt_parent) as tmp:
+        classes_dir = Path(tmp) / "classes"
+        extract_binary(jar_path, classes_dir)
+        server_probe = dict(run_server_probe(
+            root,
+            ws,
+            manifest=manifest_obj,
+            mod_ids=expected_mods,
+            cache_name="artifact-server-probe-cache",
+            binary_classes_dir=classes_dir,
+            runtime_selection=rt_sel,
+            cancel_check=ctx._cancel_check,
+        ))
+        client_probe = dict(run_client_probe(
+            root,
+            ws,
+            manifest=manifest_obj,
+            mod_ids=expected_mods,
+            cache_name="artifact-client-probe-cache",
+            binary_classes_dir=classes_dir,
+            runtime_selection=rt_sel,
+            cancel_check=ctx._cancel_check,
+        ))
+
+    srv_contract_errs = (
+        validate_probe_report_against_contract(
+            server_probe,
+            side="server",
+            expected_mods=expected_mods,
+            target_loader=target_loader,
+            target_minecraft=target_mc,
+            expect_pass=True,
+        )
+        if server_probe.get("process_executed") is True
+        else []
     )
-    client_probe = run_client_probe(
-        root,
-        ws,
-        manifest=manifest_obj,
-        mod_ids=expected_mods,
-        cache_name="artifact-client-probe-cache",
-        binary_classes_dir=classes_dir,
-        runtime_selection=rt_sel,
-        cancel_check=ctx._cancel_check,
+    if srv_contract_errs:
+        server_probe["status"] = "failed"
+        server_probe["contract_errors"] = srv_contract_errs
+        server_probe["errors"] = [*list(server_probe.get("errors") or ()), *srv_contract_errs]
+
+    cli_contract_errs = (
+        validate_probe_report_against_contract(
+            client_probe,
+            side="client",
+            expected_mods=expected_mods,
+            target_loader=target_loader,
+            target_minecraft=target_mc,
+            expect_pass=True,
+        )
+        if client_probe.get("process_executed") is True
+        else []
     )
+    if cli_contract_errs:
+        client_probe["status"] = "failed"
+        client_probe["contract_errors"] = cli_contract_errs
+        client_probe["errors"] = [*list(client_probe.get("errors") or ()), *cli_contract_errs]
+
+    if isinstance(probe_meta, Mapping) and probe_meta:
+        if probe_meta.get("probe_source"):
+            server_probe.setdefault("probe_source", probe_meta["probe_source"])
+            client_probe.setdefault("probe_source", probe_meta["probe_source"])
+        if probe_meta.get("probe_unverified_checks"):
+            unver = list(probe_meta["probe_unverified_checks"])
+            server_probe.setdefault("probe_unverified_checks", unver)
+            client_probe.setdefault("probe_unverified_checks", unver)
+
     runtime_regs = dict(server_probe["runtime_registries"]) if isinstance(server_probe.get("runtime_registries"), Mapping) else {}
     alignment = align_manifests(
         source_manifest,
@@ -215,20 +269,30 @@ def execute_artifact_verification(ctx: StepContext, *, source: Any, env: Any) ->
         atomic_publish_file(ws / rel, json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
 
     a_st = str(alignment.get("status") or "failed")
-    s_st = str(server_probe.get("status") or "failed") if server_probe.get("process_executed") is True else "failed"
+    s_st = (
+        str(server_probe.get("status") or "failed")
+        if (server_probe.get("process_executed") is True and not srv_contract_errs)
+        else "failed"
+    )
     c_st = (
         str(client_probe.get("status") or "failed")
-        if (client_probe.get("process_executed") is True and client_probe.get("reached_title", True))
+        if (client_probe.get("process_executed") is True and client_probe.get("reached_title", True) and not cli_contract_errs)
         else "failed"
     )
     if a_st != "passed" or s_st != "passed" or c_st != "passed":
         raise RuntimeError(f"delivered JAR hard gates failed (alignment={a_st}, server={s_st}, client={c_st})")
-    return {
+    out_res: dict[str, Any] = {
         "preflight_status": "skipped",
         "alignment_status": a_st,
         "server_probe_status": s_st,
         "client_probe_status": c_st,
     }
+    if isinstance(probe_meta, Mapping):
+        if probe_meta.get("probe_source"):
+            out_res["probe_source"] = str(probe_meta["probe_source"])
+        if "probe_unverified_checks" in probe_meta:
+            out_res["probe_unverified_checks"] = [str(x) for x in (probe_meta.get("probe_unverified_checks") or ())]
+    return out_res
 
 
 @triad_step("artifact_test_report")
@@ -245,12 +309,19 @@ def step_artifact_test_report(ctx: StepContext, *, executed: Any, source: Any, e
     hard_ok = all(x == "passed" for x in (exec_map.get("alignment_status"), exec_map.get("server_probe_status"), exec_map.get("client_probe_status")))
     hard_status = "passed" if hard_ok else "failed"
     status = "passed" if hard_ok else "failed"
+    pending_scopes = list(PENDING_VERIFICATION_SCOPES)
+    for extra in (exec_map.get("probe_unverified_checks") or ()):
+        tag = f"probe:{extra}"
+        if tag not in pending_scopes:
+            pending_scopes.append(tag)
     report = {
         "schema_version": 1,
         "status": status,
         "hard_gates_status": hard_status,
         "acceptance_status": "unverified",
-        "pending_verification": list(PENDING_VERIFICATION_SCOPES),
+        "pending_verification": pending_scopes,
+        "probe_source": exec_map.get("probe_source"),
+        "probe_unverified_checks": list(exec_map.get("probe_unverified_checks") or ()),
         "manifest_alignment": alignment,
         "server_probe": srv,
         "client_probe": cli,

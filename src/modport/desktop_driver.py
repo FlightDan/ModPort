@@ -169,7 +169,12 @@ class PersistentSupervisor:
         return ["systemctl", *(["--user"] if self.user else []), *args]
 
     def _run(self, argv: list[str]) -> str:
-        result = self.execute(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+        extra = (
+            {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+            if os.name == "nt" and self.execute is subprocess.run
+            else {}
+        )
+        result = self.execute(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False, **extra)
         if result.returncode:
             raise RuntimeError((result.stderr or result.stdout or f"{argv[0]} failed")[-3000:].strip())
         return result.stdout
@@ -388,6 +393,7 @@ class PersistentSupervisor:
             node(settings, "StopIfGoingOnBatteries", "false")
             node(settings, "ExecutionTimeLimit", "PT0S")
             node(settings, "StartWhenAvailable", "true")
+            node(settings, "Hidden", "true")
             restart = node(settings, "RestartOnFailure")
             node(restart, "Interval", "PT1M")
             node(restart, "Count", "999")
@@ -755,12 +761,26 @@ class DesktopWatchdog:
         ctrl = read_json(ctrl_path, limit=65536)
         return bool(ctrl.get("instance") == self.instance_id and ctrl.get("suppressed") is True)
 
-    def _driver_identity(self, obs: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    def _driver_identity(self, obs: Mapping[str, Any], *, now: float | None = None) -> tuple[str, dict[str, Any] | None]:
         hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
         marker = _driver_marker_from_history(self.instance_id, self.run_id, hist) if hist else None
         if obs.get("lease_held") or is_driver_lease_held(self.root):
             return "alive", marker
         if not hist or marker is None:
+            started_at = self.header.get("started_at")
+            if (
+                now is not None
+                and not obs.get("driver_epoch")
+                and isinstance(started_at, (int, float))
+                and not isinstance(started_at, bool)
+                and (now - float(started_at)) >= 30.0
+            ):
+                try:
+                    desired_state = self.store.get(self.instance_id).get("desired_state")
+                except KeyError:
+                    desired_state = "running"
+                if desired_state != "stopped":
+                    return "dead", {"pid": 0, "birth": "unstarted:0"}
             return "unknown", None
         ns = hist.get("pid_namespace")
         if isinstance(ns, str) and ns and driver_namespace_match(hist) is False:
@@ -858,7 +878,18 @@ class DesktopWatchdog:
                 self.observed_reopen_epoch = obs_reopen_epoch
 
         if self._is_suppressed():
-            return self._publish(state="terminal", reason="user_suppressed", now=now, business_state=run_state)
+            out = self._publish(state="terminal", reason="user_suppressed", now=now, business_state=run_state)
+            from .lifecycle import is_hard_stop_error
+
+            if run_state in {"succeeded", "cancelled"} or (run_state == "failed" and is_hard_stop_error(obs.get("error"))):
+                self.store.release_workspace_if_quiescent(
+                    self.instance_id,
+                    self.root,
+                    state=run_state,
+                    watchdog_terminal=True,
+                    expected_epoch=obs.get("reopen_epoch"),
+                )
+            return out
 
         if run_state in {"succeeded", "cancelled"}:
             out = self._publish(state="terminal", reason=f"sdk_{run_state}", now=now, business_state=run_state)
@@ -880,11 +911,24 @@ class DesktopWatchdog:
             }
 
         if breaker_open(self.crash_tracker, prog_key):
+            if run_state not in TERMINAL and not obs.get("lease_held") and not is_driver_lease_held(self.root):
+                from .lifecycle import settle_watchdog_terminal_run
+
+                settled = settle_watchdog_terminal_run(
+                    self.root,
+                    self.run_id,
+                    error={
+                        "type": "ZeroProgressCrashCircuitBreaker",
+                        "message": "watchdog zero-progress crash circuit breaker tripped",
+                    },
+                )
+                if settled.get("settled"):
+                    run_state = str(settled.get("status") or "failed")
             out = self._publish(state="terminal", reason="zero_progress_crash_circuit_breaker", now=now,
                                 business_state=run_state, driver_identity="dead")
             self.store.release_workspace_if_quiescent(self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch"))
             return out
-        driver_state, driver_marker = self._driver_identity(obs)
+        driver_state, driver_marker = self._driver_identity(obs, now=now)
         if driver_state in {"alive", "unknown"} or driver_marker is None:
             return self._publish(
                 state="running",
@@ -899,7 +943,38 @@ class DesktopWatchdog:
         deadline_exhausted = isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and now >= float(deadline)
         token_exhausted = bool(read_sdk_token_budget_readonly(self.root, self.run_id).get("exhausted"))
         if deadline_exhausted or token_exhausted:
-            if run_state == "failed" or (self.budget_settlement_driver is not None and self.budget_settlement_driver != dead_id):
+            settlement_timed_out = (
+                self.budget_settlement_driver == dead_id
+                and isinstance(self.last_restart, dict)
+                and (now - float(self.last_restart.get("at", 0.0) or 0.0)) >= 15.0
+            )
+            if (
+                run_state == "failed"
+                or (self.budget_settlement_driver is not None and self.budget_settlement_driver != dead_id)
+                or settlement_timed_out
+            ):
+                if run_state not in TERMINAL:
+                    from .lifecycle import settle_watchdog_terminal_run
+
+                    budget_code = "budget_seconds_exhausted" if deadline_exhausted else "budget_tokens_exhausted"
+                    settled = settle_watchdog_terminal_run(
+                        self.root,
+                        self.run_id,
+                        error={
+                            "type": "BudgetError",
+                            "code": budget_code,
+                            "message": "original execution budget exhausted",
+                        },
+                    )
+                    if not settled.get("settled"):
+                        return self._publish(
+                            state="running",
+                            reason="budget_settlement_lock_busy",
+                            now=now,
+                            business_state=run_state,
+                            driver_identity="dead",
+                        )
+                    run_state = str(settled.get("status") or "failed")
                 out = self._publish(
                     state="terminal",
                     reason="original_budget_exhausted",
@@ -956,30 +1031,101 @@ class DesktopWatchdog:
                 driver_identity="dead",
             )
 
-        if (
+        same_last_restart = (
             not same_retry
             and isinstance(self.last_restart, dict)
             and self.last_restart.get("pid") == driver_marker["pid"]
             and self.last_restart.get("birth") == driver_marker["birth"]
-        ):
-            return self._publish(
-                state="running",
-                reason="driver_restart_already_requested",
-                now=now,
-                business_state=run_state,
-                driver_identity="dead",
-            )
+        )
+        if same_last_restart:
+            last_at = float(self.last_restart.get("at", 0.0) or 0.0)  # type: ignore[union-attr]
+            elapsed_since_restart = now - last_at
+            if elapsed_since_restart < 15.0:
+                return self._publish(
+                    state="running",
+                    reason="driver_restart_already_requested",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                )
+            prelease_retries = int(self.crash_tracker.get("prelease_retries", 0) or 0)
+            required_wait = 15.0 if prelease_retries == 0 else min(1800.0, 30.0 * (2 ** (prelease_retries - 1)))
+            if elapsed_since_restart < required_wait:
+                return self._publish(
+                    state="running",
+                    reason="driver_restart_deferred",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                    extra={"backoff_until": last_at + required_wait},
+                )
+            prelease_retries += 1
+            self.crash_tracker["prelease_retries"] = prelease_retries
+            if prelease_retries >= 6:
+                self.crash_tracker["crashes"] = max(4, int(self.crash_tracker.get("crashes", 0) or 0))
+                if run_state not in TERMINAL:
+                    from .lifecycle import settle_watchdog_terminal_run
+
+                    settled = settle_watchdog_terminal_run(
+                        self.root,
+                        self.run_id,
+                        error={
+                            "type": "ZeroProgressCrashCircuitBreaker",
+                            "message": "watchdog pre-lease respawn retries exhausted",
+                        },
+                    )
+                    if not settled.get("settled"):
+                        return self._publish(
+                            state="running",
+                            reason="terminal_settlement_lock_busy",
+                            now=now,
+                            business_state=run_state,
+                            driver_identity="dead",
+                        )
+                    run_state = str(settled.get("status") or "failed")
+                out = self._publish(
+                    state="terminal",
+                    reason="zero_progress_crash_circuit_breaker",
+                    now=now,
+                    business_state=run_state,
+                    driver_identity="dead",
+                )
+                self.store.release_workspace_if_quiescent(
+                    self.instance_id, self.root, state=run_state, watchdog_terminal=True, expected_epoch=obs.get("reopen_epoch")
+                )
+                return out
 
         seen_dead = list(self.crash_tracker.get("seen_dead") or [])
         restarts = int(self.crash_tracker.get("restarts", 0))
         crashes = int(self.crash_tracker.get("crashes", 0))
         if dead_id not in seen_dead:
+            self.crash_tracker["prelease_retries"] = 0
             seen_dead.append(dead_id)
             self.crash_tracker["seen_dead"] = seen_dead[-16:]
             if restarts > 0:
                 crashes += 1
                 self.crash_tracker["crashes"] = crashes
                 if crashes >= 4:
+                    if run_state not in TERMINAL:
+                        from .lifecycle import settle_watchdog_terminal_run
+
+                        settled = settle_watchdog_terminal_run(
+                            self.root,
+                            self.run_id,
+                            error={
+                                "type": "ZeroProgressCrashCircuitBreaker",
+                                "message": "watchdog zero-progress crash circuit breaker tripped",
+                            },
+                        )
+                        if not settled.get("settled"):
+                            return self._publish(
+                                state="running",
+                                reason="terminal_settlement_lock_busy",
+                                now=now,
+                                business_state=run_state,
+                                driver_identity="dead",
+                            )
+                        run_state = str(settled.get("status") or "failed")
                     out = self._publish(
                         state="terminal",
                         reason="zero_progress_crash_circuit_breaker",
@@ -1048,7 +1194,10 @@ class DesktopWatchdog:
                     driver_identity="dead",
                     recovery=self.last_recovery_block,
                 )
-            rec = dict(self._get_operations().watchdog_recover(self.root, self.run_id))
+            try:
+                rec = dict(self._get_operations().watchdog_recover(self.root, self.run_id))
+            except (BlockingIOError, DriverLeaseBusyError):
+                rec = {"status": "blocked", "reason": "recovery_lock_busy", "run_id": self.run_id}
             recovery_info = rec
             if self._is_suppressed():
                 return self._publish(state="terminal", reason="user_suppressed", now=now, business_state=run_state)
@@ -1171,7 +1320,12 @@ def supervise_instance(data_root: str | Path, instance_id: str, *, poll_seconds:
         def _spawn_worker(_iid: str) -> dict[str, Any]:
             nonlocal worker_proc
             if worker_proc is None or worker_proc.poll() is not None:
-                worker_proc = subprocess.Popen(supervisor.worker_command(instance_id), stdin=subprocess.DEVNULL)
+                popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+                worker_proc = subprocess.Popen(
+                    supervisor.worker_command(instance_id),
+                    stdin=subprocess.DEVNULL,
+                    **popen_extra,
+                )
             return {"kind": "worker_subprocess", "pid": worker_proc.pid}
 
         watchdog = DesktopWatchdog(store, instance_id, supervisor=supervisor, respawn_driver=_spawn_worker)

@@ -1168,7 +1168,7 @@ class ManagedContinuationTests(unittest.TestCase):
                         tool_calls=[
                             ToolCallRequest(
                                 id="tc-1",
-                                name="file_write",
+                                name="write",
                                 arguments={
                                     "path": ".modport/out/skill-manifest.json",
                                     "content": '{"skill_id": "platform-skill", "rules": []}\n',
@@ -1176,7 +1176,7 @@ class ManagedContinuationTests(unittest.TestCase):
                             ),
                             ToolCallRequest(
                                 id="tc-2",
-                                name="file_write",
+                                name="write",
                                 arguments={
                                     "path": ".modport/out/skill/SKILL.md",
                                     "content": "# Platform Skill\n",

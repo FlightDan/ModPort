@@ -12,7 +12,7 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE", "NOTICE", "ATTRIBUTION.md", "THIRD_PARTY_NOTICES.md"]
 authors = [{name = "FlightDan"}]
 dependencies = [
-  "dispatcher-sdk==0.9.0.dev1",
+  "dispatcher-sdk==0.9.0.dev2",
   "pydantic>=2.7,<3",
   "click>=8.1,<9",
   "httpx>=0.27,<1",
@@ -21,6 +21,8 @@ dependencies = [
   "tree-sitter>=0.23,<0.26",
   "tree-sitter-java>=0.23,<0.26",
   "tree-sitter-kotlin>=1.0,<2",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
   "tomli>=2.0; python_version < '3.11'",
 ]
 
@@ -28,9 +30,6 @@ dependencies = [
 Author = "https://github.com/FlightDan/"
 Repository = "https://github.com/FlightDan/ModPort"
 Issues = "https://github.com/FlightDan/ModPort/issues"
-
-[project.scripts]
-modport = "modport.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -40,7 +39,7 @@ include = ["modport", "modport.*"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-modport = ["rules/*.md", "rules/*.json", "vendor_skills/**/*", "vendor_skills/*", "web_static/*", "desktop_static/*", "desktop_static/assets/*", "locales/*.json"]
+modport = ["rules/*.md", "rules/*.json", "vendor_skills/**/*", "vendor_skills/*", "ui_static/*", "ui_static/**/*", "locales/*.json"]
 
 [tool.unittest]
 testpaths = ["tests"]

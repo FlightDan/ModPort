@@ -1,0 +1,6273 @@
+{
+  "components": {
+    "schemas": {
+      "BillingSettings": {
+        "properties": {
+          "currency": {
+            "default": "USD",
+            "enum": [
+              "USD",
+              "CNY"
+            ],
+            "title": "Currency",
+            "type": "string"
+          },
+          "default_max_hours": {
+            "default": 4.0,
+            "title": "Default Max Hours",
+            "type": "number"
+          },
+          "default_max_tokens": {
+            "default": 5000000,
+            "title": "Default Max Tokens",
+            "type": "integer"
+          },
+          "prices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelPriceSpec"
+            },
+            "title": "Prices",
+            "type": "object"
+          },
+          "soft_alert_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": 15.0,
+            "title": "Soft Alert Usd"
+          }
+        },
+        "title": "BillingSettings",
+        "type": "object"
+      },
+      "BillingSettingsRequest": {
+        "properties": {
+          "billing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillingSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "unlimited_budget": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unlimited Budget"
+          }
+        },
+        "title": "BillingSettingsRequest",
+        "type": "object"
+      },
+      "BillingSettingsResponse": {
+        "properties": {
+          "billing": {
+            "$ref": "#/components/schemas/BillingSettings"
+          },
+          "unlimited_budget": {
+            "title": "Unlimited Budget",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "unlimited_budget",
+          "billing"
+        ],
+        "title": "BillingSettingsResponse",
+        "type": "object"
+      },
+      "BootstrapDefaults": {
+        "properties": {
+          "default_workspace_mode": {
+            "default": "git_worktree",
+            "enum": [
+              "git_worktree",
+              "copy",
+              "direct"
+            ],
+            "title": "Default Workspace Mode",
+            "type": "string"
+          },
+          "max_parallel_coders": {
+            "default": 3,
+            "title": "Max Parallel Coders",
+            "type": "integer"
+          },
+          "max_seconds": {
+            "default": 14400,
+            "title": "Max Seconds",
+            "type": "integer"
+          },
+          "max_tokens": {
+            "default": 5000000,
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "source_loader": {
+            "default": "forge",
+            "title": "Source Loader",
+            "type": "string"
+          },
+          "target_loader": {
+            "default": "neoforge",
+            "title": "Target Loader",
+            "type": "string"
+          },
+          "unlimited_budget": {
+            "default": false,
+            "title": "Unlimited Budget",
+            "type": "boolean"
+          },
+          "validation_scope": {
+            "default": "full",
+            "enum": [
+              "full",
+              "compile_package"
+            ],
+            "title": "Validation Scope",
+            "type": "string"
+          }
+        },
+        "title": "BootstrapDefaults",
+        "type": "object"
+      },
+      "BootstrapResponse": {
+        "properties": {
+          "app_version": {
+            "default": "2.0.0",
+            "title": "App Version",
+            "type": "string"
+          },
+          "auth_state": {
+            "enum": [
+              "authenticated",
+              "login_required"
+            ],
+            "title": "Auth State",
+            "type": "string"
+          },
+          "billing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillingSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "cache_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "data_root": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Data Root"
+          },
+          "defaults": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BootstrapDefaults"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "environment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mode": {
+            "enum": [
+              "desktop",
+              "web"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "platform": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Platform"
+          },
+          "preferences": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PreferencesSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "recent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunSummary"
+            },
+            "title": "Recent Runs",
+            "type": "array"
+          },
+          "remote_monitor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RemoteMonitorStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/RoleEntry"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "workflow_version": {
+            "default": 1,
+            "title": "Workflow Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "auth_state",
+          "capabilities"
+        ],
+        "title": "BootstrapResponse",
+        "type": "object"
+      },
+      "BudgetSettingsRequest": {
+        "properties": {
+          "unlimited_budget": {
+            "title": "Unlimited Budget",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "unlimited_budget"
+        ],
+        "title": "BudgetSettingsRequest",
+        "type": "object"
+      },
+      "BudgetSettingsResponse": {
+        "properties": {
+          "unlimited_budget": {
+            "title": "Unlimited Budget",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "unlimited_budget"
+        ],
+        "title": "BudgetSettingsResponse",
+        "type": "object"
+      },
+      "CachePruneResponse": {
+        "properties": {
+          "cache_summary": {
+            "$ref": "#/components/schemas/CacheSummary"
+          },
+          "freed_bytes": {
+            "default": 0,
+            "title": "Freed Bytes",
+            "type": "integer"
+          },
+          "removed_files": {
+            "default": 0,
+            "title": "Removed Files",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cache_summary"
+        ],
+        "title": "CachePruneResponse",
+        "type": "object"
+      },
+      "CacheSummary": {
+        "properties": {
+          "cache_bytes": {
+            "default": 0,
+            "title": "Cache Bytes",
+            "type": "integer"
+          },
+          "file_count": {
+            "default": 0,
+            "title": "File Count",
+            "type": "integer"
+          },
+          "probe_cache_versions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Probe Cache Versions",
+            "type": "array"
+          }
+        },
+        "title": "CacheSummary",
+        "type": "object"
+      },
+      "CancelRequest": {
+        "properties": {
+          "confirmed": {
+            "const": true,
+            "title": "Confirmed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirmed"
+        ],
+        "title": "CancelRequest",
+        "type": "object"
+      },
+      "Capabilities": {
+        "properties": {
+          "app_updates": {
+            "default": false,
+            "title": "App Updates",
+            "type": "boolean"
+          },
+          "cancel_run": {
+            "default": false,
+            "title": "Cancel Run",
+            "type": "boolean"
+          },
+          "chat_supervisor": {
+            "default": false,
+            "title": "Chat Supervisor",
+            "type": "boolean"
+          },
+          "configure_billing": {
+            "default": false,
+            "title": "Configure Billing",
+            "type": "boolean"
+          },
+          "configure_environment": {
+            "default": false,
+            "title": "Configure Environment",
+            "type": "boolean"
+          },
+          "configure_providers": {
+            "default": false,
+            "title": "Configure Providers",
+            "type": "boolean"
+          },
+          "configure_roles": {
+            "default": false,
+            "title": "Configure Roles",
+            "type": "boolean"
+          },
+          "create_run": {
+            "default": false,
+            "title": "Create Run",
+            "type": "boolean"
+          },
+          "local_folder_picker": {
+            "default": false,
+            "title": "Local Folder Picker",
+            "type": "boolean"
+          },
+          "open_artifacts": {
+            "default": false,
+            "title": "Open Artifacts",
+            "type": "boolean"
+          },
+          "open_data_dir": {
+            "default": false,
+            "title": "Open Data Dir",
+            "type": "boolean"
+          },
+          "open_workspace": {
+            "default": false,
+            "title": "Open Workspace",
+            "type": "boolean"
+          },
+          "remote_monitor_control": {
+            "default": false,
+            "title": "Remote Monitor Control",
+            "type": "boolean"
+          },
+          "rework_run": {
+            "default": true,
+            "title": "Rework Run",
+            "type": "boolean"
+          },
+          "view_artifacts": {
+            "default": true,
+            "title": "View Artifacts",
+            "type": "boolean"
+          },
+          "view_messages": {
+            "default": true,
+            "title": "View Messages",
+            "type": "boolean"
+          },
+          "view_runs": {
+            "default": true,
+            "title": "View Runs",
+            "type": "boolean"
+          },
+          "wiki_contribute": {
+            "default": false,
+            "title": "Wiki Contribute",
+            "type": "boolean"
+          }
+        },
+        "title": "Capabilities",
+        "type": "object"
+      },
+      "ChatMessage": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "user",
+              "supervisor"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "role",
+          "content",
+          "state"
+        ],
+        "title": "ChatMessage",
+        "type": "object"
+      },
+      "ChatRequest": {
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "ChatRequest",
+        "type": "object"
+      },
+      "ChatResponse": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "role": {
+            "const": "user",
+            "default": "user",
+            "title": "Role",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "content",
+          "state"
+        ],
+        "title": "ChatResponse",
+        "type": "object"
+      },
+      "CreateRunRequest": {
+        "properties": {
+          "direct_workspace_confirmed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Direct Workspace Confirmed"
+          },
+          "local_branch_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Local Branch Name"
+          },
+          "local_source_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Local Source Token"
+          },
+          "local_workspace_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "git_worktree",
+                  "copy",
+                  "direct"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Local Workspace Mode"
+          },
+          "max_parallel_coders": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Parallel Coders"
+          },
+          "max_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Seconds"
+          },
+          "max_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Tokens"
+          },
+          "model_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "source_loader": {
+            "default": "forge",
+            "enum": [
+              "forge",
+              "neoforge",
+              "fabric"
+            ],
+            "title": "Source Loader",
+            "type": "string"
+          },
+          "source_loader_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Loader Version"
+          },
+          "source_minecraft": {
+            "title": "Source Minecraft",
+            "type": "string"
+          },
+          "source_mode": {
+            "default": "remote",
+            "enum": [
+              "remote",
+              "local"
+            ],
+            "title": "Source Mode",
+            "type": "string"
+          },
+          "source_repository": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Repository"
+          },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Revision"
+          },
+          "start_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start Stage"
+          },
+          "target_loader": {
+            "default": "neoforge",
+            "enum": [
+              "forge",
+              "neoforge",
+              "fabric"
+            ],
+            "title": "Target Loader",
+            "type": "string"
+          },
+          "target_loader_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Loader Version"
+          },
+          "target_minecraft": {
+            "title": "Target Minecraft",
+            "type": "string"
+          },
+          "unlimited_budget": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unlimited Budget"
+          },
+          "validation_scope": {
+            "default": "full",
+            "enum": [
+              "full",
+              "compile_package"
+            ],
+            "title": "Validation Scope",
+            "type": "string"
+          },
+          "workflow_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "migration",
+                  "artifact_verification"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workflow Mode"
+          }
+        },
+        "required": [
+          "operation_id",
+          "project_name",
+          "source_minecraft",
+          "target_minecraft"
+        ],
+        "title": "CreateRunRequest",
+        "type": "object"
+      },
+      "CreateRunResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_name",
+          "status"
+        ],
+        "title": "CreateRunResponse",
+        "type": "object"
+      },
+      "DeliveryDiffFile": {
+        "properties": {
+          "added": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Added"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "removed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Removed"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "DeliveryDiffFile",
+        "type": "object"
+      },
+      "DeliveryGate": {
+        "properties": {
+          "artifact": {
+            "title": "Artifact",
+            "type": "string"
+          },
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Errors",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "index": {
+            "title": "Index",
+            "type": "integer"
+          },
+          "metrics": {
+            "additionalProperties": true,
+            "title": "Metrics",
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "pending",
+              "deferred"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Summary"
+          }
+        },
+        "required": [
+          "id",
+          "index",
+          "artifact",
+          "available",
+          "status"
+        ],
+        "title": "DeliveryGate",
+        "type": "object"
+      },
+      "DeliveryJar": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "relative_path": {
+            "default": "",
+            "title": "Relative Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Size Bytes"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "DeliveryJar",
+        "type": "object"
+      },
+      "DeliverySummary": {
+        "properties": {
+          "all_hard_gates_passed": {
+            "default": false,
+            "title": "All Hard Gates Passed",
+            "type": "boolean"
+          },
+          "delivery_report_available": {
+            "default": false,
+            "title": "Delivery Report Available",
+            "type": "boolean"
+          },
+          "diff_files": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryDiffFile"
+            },
+            "title": "Diff Files",
+            "type": "array"
+          },
+          "gates": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryGate"
+            },
+            "title": "Gates",
+            "type": "array"
+          },
+          "jars": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryJar"
+            },
+            "title": "Jars",
+            "type": "array"
+          },
+          "mixin_check_available": {
+            "default": false,
+            "title": "Mixin Check Available",
+            "type": "boolean"
+          },
+          "mixin_mismatches": {
+            "items": {},
+            "title": "Mixin Mismatches",
+            "type": "array"
+          },
+          "passed_gates": {
+            "default": 0,
+            "title": "Passed Gates",
+            "type": "integer"
+          },
+          "pending_verification": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pending Verification",
+            "type": "array"
+          },
+          "total_gates": {
+            "default": 3,
+            "title": "Total Gates",
+            "type": "integer"
+          },
+          "validation_scope": {
+            "default": "full",
+            "title": "Validation Scope",
+            "type": "string"
+          }
+        },
+        "title": "DeliverySummary",
+        "type": "object"
+      },
+      "DriverHealthSummary": {
+        "properties": {
+          "heartbeat_age_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Heartbeat Age Seconds"
+          },
+          "lease_held": {
+            "default": false,
+            "title": "Lease Held",
+            "type": "boolean"
+          },
+          "status": {
+            "default": "unknown",
+            "title": "Status",
+            "type": "string"
+          },
+          "watchdog_state": {
+            "default": "unknown",
+            "title": "Watchdog State",
+            "type": "string"
+          }
+        },
+        "title": "DriverHealthSummary",
+        "type": "object"
+      },
+      "EnvironmentCheck": {
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Action"
+          },
+          "action_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Action Label"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "optional": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Optional"
+          },
+          "ready": {
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "secondary_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Secondary Action"
+          },
+          "secondary_action_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Secondary Action Label"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "ready",
+          "detail"
+        ],
+        "title": "EnvironmentCheck",
+        "type": "object"
+      },
+      "EnvironmentStatus": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentCheck"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "java_install": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JavaInstallStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "ready": {
+            "title": "Ready",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ready"
+        ],
+        "title": "EnvironmentStatus",
+        "type": "object"
+      },
+      "GitHubLoginResponse": {
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "login": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Login"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "user_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "User Code"
+          },
+          "verification_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Verification Url"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "GitHubLoginResponse",
+        "type": "object"
+      },
+      "GitHubStatusResponse": {
+        "properties": {
+          "authenticated": {
+            "title": "Authenticated",
+            "type": "boolean"
+          },
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "credential_notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Credential Notice"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "login": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Login"
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Repository"
+          }
+        },
+        "required": [
+          "available",
+          "authenticated"
+        ],
+        "title": "GitHubStatusResponse",
+        "type": "object"
+      },
+      "GraphArtifactRef": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path"
+        ],
+        "title": "GraphArtifactRef",
+        "type": "object"
+      },
+      "GraphNode": {
+        "properties": {
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/GraphArtifactRef"
+            },
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "attempt_count": {
+            "default": 0,
+            "title": "Attempt Count",
+            "type": "integer"
+          },
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Dependencies",
+            "type": "array"
+          },
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Code"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Objective"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Paths",
+            "type": "array"
+          },
+          "stage_id": {
+            "title": "Stage Id",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id",
+          "stage_id",
+          "label",
+          "state"
+        ],
+        "title": "GraphNode",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "JavaInstallStartRequest": {
+        "properties": {
+          "mirror": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "tuna",
+              "adoptium"
+            ],
+            "title": "Mirror",
+            "type": "string"
+          },
+          "replace_active": {
+            "default": false,
+            "title": "Replace Active",
+            "type": "boolean"
+          },
+          "scope": {
+            "enum": [
+              "modport",
+              "global"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "JavaInstallStartRequest",
+        "type": "object"
+      },
+      "JavaInstallStartResponse": {
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentStatus"
+          },
+          "java_install": {
+            "$ref": "#/components/schemas/JavaInstallStatus"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "started": {
+            "title": "Started",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "started",
+          "message",
+          "java_install",
+          "environment"
+        ],
+        "title": "JavaInstallStartResponse",
+        "type": "object"
+      },
+      "JavaInstallStatus": {
+        "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "attempt": {
+            "default": 0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "downloaded_bytes": {
+            "default": 0,
+            "title": "Downloaded Bytes",
+            "type": "integer"
+          },
+          "elapsed_seconds": {
+            "default": 0.0,
+            "title": "Elapsed Seconds",
+            "type": "number"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "error_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Stage"
+          },
+          "eta_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Eta Seconds"
+          },
+          "extracted_entries": {
+            "default": 0,
+            "title": "Extracted Entries",
+            "type": "integer"
+          },
+          "fallback_used": {
+            "default": false,
+            "title": "Fallback Used",
+            "type": "boolean"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished At"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message"
+          },
+          "mirror_id": {
+            "anyOf": [
+              {
+                "enum": [
+                  "tuna",
+                  "adoptium"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mirror Id"
+          },
+          "mirror_preference": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "tuna",
+              "adoptium"
+            ],
+            "title": "Mirror Preference",
+            "type": "string"
+          },
+          "percent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Percent"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "enum": [
+                  "modport",
+                  "global"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Scope"
+          },
+          "source_host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Host"
+          },
+          "speed_bps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Speed Bps"
+          },
+          "stage": {
+            "default": "idle",
+            "enum": [
+              "idle",
+              "checking",
+              "resolving",
+              "downloading",
+              "extracting",
+              "verifying",
+              "configuring",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "stalled": {
+            "default": false,
+            "title": "Stalled",
+            "type": "boolean"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started At"
+          },
+          "state": {
+            "default": "idle",
+            "enum": [
+              "idle",
+              "running",
+              "cancelling",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "total_attempts": {
+            "default": 0,
+            "title": "Total Attempts",
+            "type": "integer"
+          },
+          "total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Bytes"
+          },
+          "total_entries": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Entries"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "title": "JavaInstallStatus",
+        "type": "object"
+      },
+      "LiveEvent": {
+        "properties": {
+          "agent": {
+            "default": "",
+            "title": "Agent",
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "request_id": {
+            "default": "",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "state": {
+            "default": "unknown",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "LiveEvent",
+        "type": "object"
+      },
+      "LocalJavaRequest": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "LocalJavaRequest",
+        "type": "object"
+      },
+      "LocalJavaResponse": {
+        "properties": {
+          "cancelled": {
+            "default": false,
+            "title": "Cancelled",
+            "type": "boolean"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentStatus"
+          },
+          "java_home": {
+            "title": "Java Home",
+            "type": "string"
+          },
+          "major": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Major"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "java_home",
+          "detail",
+          "message",
+          "environment"
+        ],
+        "title": "LocalJavaResponse",
+        "type": "object"
+      },
+      "LocalSourceRequest": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "LocalSourceRequest",
+        "type": "object"
+      },
+      "LocalSourceResponse": {
+        "properties": {
+          "detected": {
+            "additionalProperties": true,
+            "title": "Detected",
+            "type": "object"
+          },
+          "display_path": {
+            "title": "Display Path",
+            "type": "string"
+          },
+          "git": {
+            "additionalProperties": true,
+            "title": "Git",
+            "type": "object"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "warnings_translations": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Warnings Translations"
+          }
+        },
+        "required": [
+          "token",
+          "display_path",
+          "name"
+        ],
+        "title": "LocalSourceResponse",
+        "type": "object"
+      },
+      "LoginRequest": {
+        "properties": {
+          "password": {
+            "title": "Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "title": "LoginRequest",
+        "type": "object"
+      },
+      "ModelConfig": {
+        "properties": {
+          "default": {
+            "$ref": "#/components/schemas/ModelSelection"
+          },
+          "roles": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelSelection"
+            },
+            "title": "Roles",
+            "type": "object"
+          },
+          "stages": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelSelection"
+            },
+            "title": "Stages",
+            "type": "object"
+          }
+        },
+        "required": [
+          "default"
+        ],
+        "title": "ModelConfig",
+        "type": "object"
+      },
+      "ModelPriceSpec": {
+        "properties": {
+          "cache_read": {
+            "default": 0.0,
+            "title": "Cache Read",
+            "type": "number"
+          },
+          "cache_write": {
+            "default": 0.0,
+            "title": "Cache Write",
+            "type": "number"
+          },
+          "input": {
+            "default": 0.0,
+            "title": "Input",
+            "type": "number"
+          },
+          "output": {
+            "default": 0.0,
+            "title": "Output",
+            "type": "number"
+          },
+          "tiers": {
+            "items": {
+              "$ref": "#/components/schemas/ModelPriceTierSpec"
+            },
+            "title": "Tiers",
+            "type": "array"
+          }
+        },
+        "title": "ModelPriceSpec",
+        "type": "object"
+      },
+      "ModelPriceTierSpec": {
+        "properties": {
+          "cache_read": {
+            "default": 0.0,
+            "title": "Cache Read",
+            "type": "number"
+          },
+          "cache_write": {
+            "default": 0.0,
+            "title": "Cache Write",
+            "type": "number"
+          },
+          "input": {
+            "default": 0.0,
+            "title": "Input",
+            "type": "number"
+          },
+          "min_context_tokens": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "title": "Min Context Tokens",
+            "type": "integer"
+          },
+          "output": {
+            "default": 0.0,
+            "title": "Output",
+            "type": "number"
+          }
+        },
+        "required": [
+          "min_context_tokens"
+        ],
+        "title": "ModelPriceTierSpec",
+        "type": "object"
+      },
+      "ModelSelection": {
+        "properties": {
+          "fallback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelSelectionBase"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "title": "Reasoning Effort",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "reasoning_effort"
+        ],
+        "title": "ModelSelection",
+        "type": "object"
+      },
+      "ModelSelectionBase": {
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "title": "Reasoning Effort",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "reasoning_effort"
+        ],
+        "title": "ModelSelectionBase",
+        "type": "object"
+      },
+      "ModelSettingsResponse": {
+        "properties": {
+          "billing": {
+            "$ref": "#/components/schemas/BillingSettings"
+          },
+          "model_config": {
+            "$ref": "#/components/schemas/ModelConfig"
+          },
+          "preferences": {
+            "$ref": "#/components/schemas/PreferencesSettings"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderSpec"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "unlimited_budget": {
+            "default": false,
+            "title": "Unlimited Budget",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "model_config"
+        ],
+        "title": "ModelSettingsResponse",
+        "type": "object"
+      },
+      "ModelSettingsSaveRequest": {
+        "properties": {
+          "billing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillingSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model_config": {
+            "$ref": "#/components/schemas/ModelConfig"
+          },
+          "preferences": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PreferencesSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderSaveSpec"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "unlimited_budget": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unlimited Budget"
+          }
+        },
+        "required": [
+          "providers",
+          "model_config"
+        ],
+        "title": "ModelSettingsSaveRequest",
+        "type": "object"
+      },
+      "ModelUsageBucket": {
+        "properties": {
+          "cache_creation_input_tokens": {
+            "default": 0,
+            "title": "Cache Creation Input Tokens",
+            "type": "integer"
+          },
+          "cache_read_input_tokens": {
+            "default": 0,
+            "title": "Cache Read Input Tokens",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "model_turns": {
+            "default": 0,
+            "title": "Model Turns",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "title": "ModelUsageBucket",
+        "type": "object"
+      },
+      "PreferencesResponse": {
+        "properties": {
+          "preferences": {
+            "$ref": "#/components/schemas/PreferencesSettings"
+          }
+        },
+        "required": [
+          "preferences"
+        ],
+        "title": "PreferencesResponse",
+        "type": "object"
+      },
+      "PreferencesSettings": {
+        "properties": {
+          "default_workspace_mode": {
+            "default": "git_worktree",
+            "enum": [
+              "git_worktree",
+              "copy",
+              "direct"
+            ],
+            "title": "Default Workspace Mode",
+            "type": "string"
+          },
+          "max_parallel_coders": {
+            "default": 3,
+            "title": "Max Parallel Coders",
+            "type": "integer"
+          },
+          "remote_monitor_host": {
+            "default": "127.0.0.1",
+            "title": "Remote Monitor Host",
+            "type": "string"
+          },
+          "remote_monitor_port": {
+            "default": 8740,
+            "title": "Remote Monitor Port",
+            "type": "integer"
+          },
+          "watchdog_enabled": {
+            "default": true,
+            "title": "Watchdog Enabled",
+            "type": "boolean"
+          }
+        },
+        "title": "PreferencesSettings",
+        "type": "object"
+      },
+      "PriceLookupModelItem": {
+        "properties": {
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Base Url"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "provider_id": {
+            "title": "Provider Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "provider_id",
+          "model_id"
+        ],
+        "title": "PriceLookupModelItem",
+        "type": "object"
+      },
+      "PriceLookupRequest": {
+        "properties": {
+          "force_refresh": {
+            "default": false,
+            "title": "Force Refresh",
+            "type": "boolean"
+          },
+          "models": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PriceLookupModelItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Models"
+          }
+        },
+        "title": "PriceLookupRequest",
+        "type": "object"
+      },
+      "PriceLookupResponse": {
+        "properties": {
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Errors",
+            "type": "array"
+          },
+          "matched_count": {
+            "default": 0,
+            "title": "Matched Count",
+            "type": "integer"
+          },
+          "matched_sources": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Matched Sources",
+            "type": "object"
+          },
+          "prices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelPriceSpec"
+            },
+            "title": "Prices",
+            "type": "object"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "unmatched_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unmatched Models",
+            "type": "array"
+          }
+        },
+        "title": "PriceLookupResponse",
+        "type": "object"
+      },
+      "ProviderModelSpec": {
+        "properties": {
+          "context_window": {
+            "title": "Context Window",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "max_output_tokens": {
+            "title": "Max Output Tokens",
+            "type": "integer"
+          },
+          "reasoning_efforts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasoning Efforts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "context_window",
+          "max_output_tokens",
+          "reasoning_efforts"
+        ],
+        "title": "ProviderModelSpec",
+        "type": "object"
+      },
+      "ProviderProbeRequest": {
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Key"
+          },
+          "api_type": {
+            "default": "openai-compatible",
+            "enum": [
+              "openai",
+              "openai-compatible",
+              "anthropic"
+            ],
+            "title": "Api Type",
+            "type": "string"
+          },
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "provider_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider Id"
+          }
+        },
+        "required": [
+          "base_url"
+        ],
+        "title": "ProviderProbeRequest",
+        "type": "object"
+      },
+      "ProviderProbeResponse": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "latency_ms": {
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "status",
+          "latency_ms",
+          "detail"
+        ],
+        "title": "ProviderProbeResponse",
+        "type": "object"
+      },
+      "ProviderSaveSpec": {
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Key"
+          },
+          "api_type": {
+            "enum": [
+              "openai",
+              "openai-compatible",
+              "anthropic"
+            ],
+            "title": "Api Type",
+            "type": "string"
+          },
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderModelSpec"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "api_type",
+          "base_url",
+          "models"
+        ],
+        "title": "ProviderSaveSpec",
+        "type": "object"
+      },
+      "ProviderSpec": {
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Key"
+          },
+          "api_key_configured": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Key Configured"
+          },
+          "api_type": {
+            "enum": [
+              "openai",
+              "openai-compatible",
+              "anthropic"
+            ],
+            "title": "Api Type",
+            "type": "string"
+          },
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderModelSpec"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "api_type",
+          "base_url",
+          "models"
+        ],
+        "title": "ProviderSpec",
+        "type": "object"
+      },
+      "RemoteMonitorRequest": {
+        "properties": {
+          "action": {
+            "enum": [
+              "start",
+              "stop",
+              "regenerate_token"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Port"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "RemoteMonitorRequest",
+        "type": "object"
+      },
+      "RemoteMonitorStatus": {
+        "properties": {
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "host": {
+            "default": "127.0.0.1",
+            "title": "Host",
+            "type": "string"
+          },
+          "port": {
+            "default": 8740,
+            "title": "Port",
+            "type": "integer"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Url"
+          }
+        },
+        "title": "RemoteMonitorStatus",
+        "type": "object"
+      },
+      "RepositoryInspectRequest": {
+        "properties": {
+          "repository": {
+            "title": "Repository",
+            "type": "string"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          }
+        },
+        "required": [
+          "repository"
+        ],
+        "title": "RepositoryInspectRequest",
+        "type": "object"
+      },
+      "RepositoryInspectResponse": {
+        "properties": {
+          "branches": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Branches",
+            "type": "array"
+          },
+          "default_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Default Revision"
+          },
+          "detected": {
+            "additionalProperties": true,
+            "title": "Detected",
+            "type": "object"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "warnings_translations": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Warnings Translations"
+          }
+        },
+        "title": "RepositoryInspectResponse",
+        "type": "object"
+      },
+      "ReworkRequest": {
+        "properties": {
+          "instructions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Instructions"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Operation Id"
+          },
+          "resume_only": {
+            "default": false,
+            "title": "Resume Only",
+            "type": "boolean"
+          },
+          "target_ticket_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Ticket Ids"
+          }
+        },
+        "title": "ReworkRequest",
+        "type": "object"
+      },
+      "ReworkResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "applied_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Applied Action"
+          },
+          "driver_launched": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Driver Launched"
+          },
+          "driver_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Driver Mode"
+          },
+          "ok": {
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "reopen_epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reopen Epoch"
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunDetail"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Run Id"
+          },
+          "target_displays": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Displays",
+            "type": "array"
+          }
+        },
+        "title": "ReworkResponse",
+        "type": "object"
+      },
+      "RoleEntry": {
+        "properties": {
+          "group": {
+            "title": "Group",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "selection": {
+            "$ref": "#/components/schemas/ModelSelection"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stage"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "group",
+          "target",
+          "selection"
+        ],
+        "title": "RoleEntry",
+        "type": "object"
+      },
+      "RoleTokenUsage": {
+        "properties": {
+          "breakdown_complete": {
+            "default": false,
+            "title": "Breakdown Complete",
+            "type": "boolean"
+          },
+          "cache_creation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Creation Input Tokens"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Hit Ratio"
+          },
+          "cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Read Input Tokens"
+          },
+          "calls": {
+            "default": 0,
+            "title": "Calls",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Tokens"
+          },
+          "model_turns": {
+            "default": 0,
+            "title": "Model Turns",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Output Tokens"
+          },
+          "reasoning_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reasoning Ratio"
+          },
+          "reasoning_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reasoning Tokens"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "total_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Input Tokens"
+          },
+          "total_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Tokens"
+          },
+          "visible_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Visible Output Tokens"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "title": "RoleTokenUsage",
+        "type": "object"
+      },
+      "RunArtifactResponse": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "relative_path": {
+            "title": "Relative Path",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "relative_path",
+          "content"
+        ],
+        "title": "RunArtifactResponse",
+        "type": "object"
+      },
+      "RunBudget": {
+        "additionalProperties": true,
+        "properties": {
+          "exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Exhausted"
+          },
+          "max_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Seconds"
+          },
+          "max_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Tokens"
+          },
+          "token_breakdown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenBreakdown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "token_usage_complete": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Usage Complete"
+          },
+          "used_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Used Tokens"
+          }
+        },
+        "title": "RunBudget",
+        "type": "object"
+      },
+      "RunDetail": {
+        "additionalProperties": true,
+        "properties": {
+          "acceptance_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Acceptance Status"
+          },
+          "budget": {
+            "$ref": "#/components/schemas/RunBudget"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliverySummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "desired_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Desired State"
+          },
+          "driver_health": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DriverHealthSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "elapsed_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Elapsed Seconds"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "execution_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Execution Run Id"
+          },
+          "graph": {
+            "items": {
+              "$ref": "#/components/schemas/GraphNode"
+            },
+            "title": "Graph",
+            "type": "array"
+          },
+          "groups": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Groups"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "live_events": {
+            "items": {
+              "$ref": "#/components/schemas/LiveEvent"
+            },
+            "title": "Live Events",
+            "type": "array"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "mod_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mod Id"
+          },
+          "model_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "notice": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Notice"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed At"
+          },
+          "project_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Name"
+          },
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunRequestInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Run Id"
+          },
+          "sdk_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sdk Revision"
+          },
+          "sdk_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sdk State"
+          },
+          "stages": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StageGroup"
+            },
+            "title": "Stages",
+            "type": "object"
+          },
+          "stale": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stale"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "State"
+          },
+          "status": {
+            "default": "unknown",
+            "title": "Status",
+            "type": "string"
+          },
+          "supervisor": {
+            "$ref": "#/components/schemas/SupervisorState"
+          },
+          "token_by_role": {
+            "items": {
+              "$ref": "#/components/schemas/RoleTokenUsage"
+            },
+            "title": "Token By Role",
+            "type": "array"
+          },
+          "unblock_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnblockAction"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          },
+          "workflow_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workflow Version"
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "workspace_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workspace Branch"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "RunDetail",
+        "type": "object"
+      },
+      "RunListResponse": {
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunSummary"
+            },
+            "title": "Runs",
+            "type": "array"
+          }
+        },
+        "title": "RunListResponse",
+        "type": "object"
+      },
+      "RunRequestInfo": {
+        "properties": {
+          "mod_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mod Id"
+          },
+          "source_loader": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Loader"
+          },
+          "source_loader_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Loader Version"
+          },
+          "source_minecraft": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Minecraft"
+          },
+          "target_loader": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Loader"
+          },
+          "target_loader_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Loader Version"
+          },
+          "target_minecraft": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Minecraft"
+          },
+          "validation_scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Validation Scope"
+          },
+          "workflow_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Workflow Mode"
+          }
+        },
+        "title": "RunRequestInfo",
+        "type": "object"
+      },
+      "RunSummary": {
+        "additionalProperties": true,
+        "properties": {
+          "acceptance_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Acceptance Status"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Branch"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_message_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Message At"
+          },
+          "message_count": {
+            "default": 0,
+            "title": "Message Count",
+            "type": "integer"
+          },
+          "mod_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mod Id"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "source_loader": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Loader"
+          },
+          "source_minecraft": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Minecraft"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_loader": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Loader"
+          },
+          "target_minecraft": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Minecraft"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id",
+          "project_name",
+          "status"
+        ],
+        "title": "RunSummary",
+        "type": "object"
+      },
+      "SessionStatusResponse": {
+        "properties": {
+          "authenticated": {
+            "title": "Authenticated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "authenticated"
+        ],
+        "title": "SessionStatusResponse",
+        "type": "object"
+      },
+      "SetupRequest": {
+        "properties": {
+          "action": {
+            "enum": [
+              "prepare_workspace",
+              "check_environment",
+              "install_java_modport",
+              "install_java_global"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "mirror": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "tuna",
+                  "adoptium"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mirror"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "SetupRequest",
+        "type": "object"
+      },
+      "SetupResponse": {
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentStatus"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "environment"
+        ],
+        "title": "SetupResponse",
+        "type": "object"
+      },
+      "SseRunSnapshotEvent": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/RunDetail"
+          },
+          "event": {
+            "const": "run_snapshot",
+            "default": "run_snapshot",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseRunSnapshotEvent",
+        "type": "object"
+      },
+      "StageGroup": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StageItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "state"
+        ],
+        "title": "StageGroup",
+        "type": "object"
+      },
+      "StageItem": {
+        "additionalProperties": true,
+        "properties": {
+          "active_agents": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Active Agents"
+          },
+          "attempts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attempts"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail"
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Execution Id"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "label_is_stage": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Label Is Stage"
+          },
+          "sdk_active_agents": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sdk Active Agents"
+          },
+          "sdk_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sdk State"
+          },
+          "stage_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stage Id"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "worker_process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkerProcessInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "state"
+        ],
+        "title": "StageItem",
+        "type": "object"
+      },
+      "SupervisorState": {
+        "properties": {
+          "busy": {
+            "default": false,
+            "title": "Busy",
+            "type": "boolean"
+          }
+        },
+        "title": "SupervisorState",
+        "type": "object"
+      },
+      "TokenBreakdown": {
+        "properties": {
+          "breakdown_complete": {
+            "default": false,
+            "title": "Breakdown Complete",
+            "type": "boolean"
+          },
+          "cache_creation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Creation Input Tokens"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Hit Ratio"
+          },
+          "cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Read Input Tokens"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Tokens"
+          },
+          "model_turns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model Turns"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Output Tokens"
+          },
+          "reasoning_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reasoning Ratio"
+          },
+          "reasoning_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reasoning Tokens"
+          },
+          "total_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Input Tokens"
+          },
+          "total_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Tokens"
+          },
+          "visible_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Visible Output Tokens"
+          }
+        },
+        "title": "TokenBreakdown",
+        "type": "object"
+      },
+      "UnblockAction": {
+        "properties": {
+          "available_targets": {
+            "items": {
+              "$ref": "#/components/schemas/UnblockTarget"
+            },
+            "title": "Available Targets",
+            "type": "array"
+          },
+          "block_kind": {
+            "default": "unknown",
+            "title": "Block Kind",
+            "type": "string"
+          },
+          "block_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Block Reason"
+          },
+          "can_unblock": {
+            "default": false,
+            "title": "Can Unblock",
+            "type": "boolean"
+          },
+          "disabled_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Disabled Reason"
+          },
+          "recommended_displays": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Recommended Displays",
+            "type": "array"
+          },
+          "recommended_instructions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Recommended Instructions"
+          },
+          "recommended_labels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Recommended Labels",
+            "type": "array"
+          },
+          "recommended_targets": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Recommended Targets",
+            "type": "array"
+          }
+        },
+        "title": "UnblockAction",
+        "type": "object"
+      },
+      "UnblockTarget": {
+        "properties": {
+          "display": {
+            "title": "Display",
+            "type": "string"
+          },
+          "instance_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Instance Key"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Label"
+          },
+          "reworkable": {
+            "default": false,
+            "title": "Reworkable",
+            "type": "boolean"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "state": {
+            "default": "unknown",
+            "title": "State",
+            "type": "string"
+          },
+          "ticket_id": {
+            "title": "Ticket Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "role",
+          "display"
+        ],
+        "title": "UnblockTarget",
+        "type": "object"
+      },
+      "UsageSummaryResponse": {
+        "properties": {
+          "by_model": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ModelUsageBucket"
+            },
+            "title": "By Model",
+            "type": "object"
+          },
+          "cache_creation_input_tokens": {
+            "default": 0,
+            "title": "Cache Creation Input Tokens",
+            "type": "integer"
+          },
+          "cache_hit_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Hit Ratio"
+          },
+          "cache_read_input_tokens": {
+            "default": 0,
+            "title": "Cache Read Input Tokens",
+            "type": "integer"
+          },
+          "days": {
+            "default": 7,
+            "title": "Days",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "reasoning_tokens": {
+            "default": 0,
+            "title": "Reasoning Tokens",
+            "type": "integer"
+          },
+          "runs_counted": {
+            "default": 0,
+            "title": "Runs Counted",
+            "type": "integer"
+          },
+          "runs_incomplete": {
+            "default": 0,
+            "title": "Runs Incomplete",
+            "type": "integer"
+          },
+          "total_input_tokens": {
+            "default": 0,
+            "title": "Total Input Tokens",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "title": "UsageSummaryResponse",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      },
+      "WikiDraftDetail": {
+        "additionalProperties": true,
+        "properties": {
+          "body": {
+            "default": "",
+            "title": "Body",
+            "type": "string"
+          },
+          "content": {
+            "default": "",
+            "title": "Content",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pr Url"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "WikiDraftDetail",
+        "type": "object"
+      },
+      "WikiDraftListResponse": {
+        "properties": {
+          "drafts": {
+            "items": {
+              "$ref": "#/components/schemas/WikiDraftSummary"
+            },
+            "title": "Drafts",
+            "type": "array"
+          }
+        },
+        "title": "WikiDraftListResponse",
+        "type": "object"
+      },
+      "WikiDraftSummary": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pr Url"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "WikiDraftSummary",
+        "type": "object"
+      },
+      "WikiDraftUpdateRequest": {
+        "additionalProperties": true,
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Body"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          }
+        },
+        "title": "WikiDraftUpdateRequest",
+        "type": "object"
+      },
+      "WikiExportRequest": {
+        "properties": {
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id"
+        ],
+        "title": "WikiExportRequest",
+        "type": "object"
+      },
+      "WikiSubmitRequest": {
+        "properties": {
+          "expected_login": {
+            "title": "Expected Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_login"
+        ],
+        "title": "WikiSubmitRequest",
+        "type": "object"
+      },
+      "WikiUpdateRequest": {
+        "properties": {
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          }
+        },
+        "title": "WikiUpdateRequest",
+        "type": "object"
+      },
+      "WorkerProcessInfo": {
+        "properties": {
+          "observed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Observed At"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "state": {
+            "default": "unknown",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "title": "WorkerProcessInfo",
+        "type": "object"
+      },
+      "WorkspaceSpec": {
+        "additionalProperties": true,
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Branch"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mode"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Path"
+          }
+        },
+        "title": "WorkspaceSpec",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "ModPort UI Service",
+    "version": "2.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/billing-settings": {
+      "post": {
+        "operationId": "save_billing_settings_api_billing_settings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BillingSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Save Billing Settings",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/billing-settings/fetch-prices": {
+      "post": {
+        "operationId": "fetch_billing_prices_api_billing_settings_fetch_prices_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PriceLookupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PriceLookupResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Fetch Billing Prices",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/bootstrap": {
+      "get": {
+        "operationId": "desktop_bootstrap_api_bootstrap_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BootstrapResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Desktop Bootstrap",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/budget-settings": {
+      "get": {
+        "operationId": "get_budget_settings_api_budget_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Budget Settings",
+        "tags": [
+          "desktop"
+        ]
+      },
+      "post": {
+        "operationId": "save_budget_settings_api_budget_settings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Save Budget Settings",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/cache/prune": {
+      "post": {
+        "operationId": "prune_cache_api_cache_prune_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachePruneResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Prune Cache",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/github/login": {
+      "get": {
+        "operationId": "github_login_status_api_github_login_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubLoginResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Github Login Status",
+        "tags": [
+          "desktop"
+        ]
+      },
+      "post": {
+        "operationId": "github_start_login_api_github_login_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubLoginResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Github Start Login",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/github/login/cancel": {
+      "post": {
+        "operationId": "github_cancel_login_api_github_login_cancel_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubLoginResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Github Cancel Login",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/github/status": {
+      "get": {
+        "operationId": "github_status_api_github_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Github Status",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/local-java": {
+      "post": {
+        "operationId": "register_local_java_api_local_java_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalJavaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalJavaResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Register Local Java",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/local-source": {
+      "post": {
+        "operationId": "register_local_source_api_local_source_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalSourceResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Register Local Source",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/login": {
+      "post": {
+        "operationId": "web_login_api_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Web Login",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/logout": {
+      "post": {
+        "operationId": "web_logout_api_logout_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Web Logout",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/model-settings": {
+      "get": {
+        "operationId": "get_model_settings_api_model_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Model Settings",
+        "tags": [
+          "desktop"
+        ]
+      },
+      "post": {
+        "operationId": "save_model_settings_api_model_settings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelSettingsSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Save Model Settings",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/model-settings/probe": {
+      "post": {
+        "operationId": "probe_provider_api_model_settings_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderProbeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderProbeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Probe Provider",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/preferences": {
+      "post": {
+        "operationId": "save_preferences_api_preferences_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreferencesSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreferencesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Save Preferences",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/remote-monitor": {
+      "get": {
+        "operationId": "get_remote_monitor_api_remote_monitor_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteMonitorStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Remote Monitor",
+        "tags": [
+          "desktop"
+        ]
+      },
+      "post": {
+        "operationId": "control_remote_monitor_api_remote_monitor_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteMonitorRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteMonitorStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Control Remote Monitor",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/repository": {
+      "post": {
+        "operationId": "inspect_repository_api_repository_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryInspectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryInspectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Inspect Repository",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/runs": {
+      "get": {
+        "operationId": "list_runs_api_runs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Runs",
+        "tags": [
+          "runs"
+        ]
+      },
+      "post": {
+        "operationId": "create_run_api_runs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateRunResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Create Run",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/runs/{run_id}": {
+      "get": {
+        "operationId": "get_run_api_runs__run_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Run",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/artifact/{filename}": {
+      "get": {
+        "operationId": "get_run_artifact_api_runs__run_id__artifact__filename__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "filename",
+            "required": true,
+            "schema": {
+              "title": "Filename",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunArtifactResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Run Artifact",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/cancel": {
+      "post": {
+        "operationId": "cancel_run_api_runs__run_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Run",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/chat": {
+      "post": {
+        "operationId": "send_chat_api_runs__run_id__chat_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Send Chat",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/events": {
+      "get": {
+        "operationId": "stream_run_events_api_runs__run_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseRunSnapshotEvent"
+                }
+              }
+            },
+            "description": "Server-Sent Events Stream"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stream Run Events",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/evidence": {
+      "get": {
+        "operationId": "web_run_evidence_api_runs__run_id__evidence_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Web Run Evidence",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/live": {
+      "get": {
+        "operationId": "web_run_live_api_runs__run_id__live_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Web Run Live",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/rework": {
+      "post": {
+        "operationId": "submit_rework_api_runs__run_id__rework_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReworkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReworkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit Rework",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/steps/{step_id}": {
+      "get": {
+        "operationId": "web_run_step_api_runs__run_id__steps__step_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "step_id",
+            "required": true,
+            "schema": {
+              "title": "Step Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Web Run Step",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/runs/{run_id}/tasks/{task_id}": {
+      "get": {
+        "operationId": "web_run_task_api_runs__run_id__tasks__task_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Web Run Task",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/session": {
+      "get": {
+        "operationId": "web_session_api_session_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Web Session",
+        "tags": [
+          "web"
+        ]
+      }
+    },
+    "/api/setup": {
+      "post": {
+        "operationId": "run_setup_api_setup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Run Setup",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/java": {
+      "get": {
+        "operationId": "get_java_install_status_api_setup_java_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JavaInstallStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Java Install Status",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/java/cancel": {
+      "post": {
+        "operationId": "cancel_java_install_api_setup_java_cancel_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JavaInstallStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Cancel Java Install",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/java/clear-custom": {
+      "post": {
+        "operationId": "clear_custom_java_api_setup_java_clear_custom_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Clear Custom Java",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/java/start": {
+      "post": {
+        "operationId": "start_java_install_api_setup_java_start_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JavaInstallStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JavaInstallStartResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Java Install",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/usage-summary": {
+      "get": {
+        "operationId": "get_usage_summary_api_usage_summary_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageSummaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Usage Summary",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/contributions": {
+      "get": {
+        "operationId": "list_wiki_drafts_api_wiki_contributions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiDraftListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Wiki Drafts",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/contributions/{draft_id}": {
+      "get": {
+        "operationId": "get_wiki_draft_api_wiki_contributions__draft_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft_id",
+            "required": true,
+            "schema": {
+              "title": "Draft Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiDraftDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Wiki Draft",
+        "tags": [
+          "desktop"
+        ]
+      },
+      "post": {
+        "operationId": "update_wiki_draft_api_wiki_contributions__draft_id__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft_id",
+            "required": true,
+            "schema": {
+              "title": "Draft Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WikiDraftUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiDraftDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Wiki Draft",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/contributions/{draft_id}/submit": {
+      "post": {
+        "operationId": "submit_wiki_draft_api_wiki_contributions__draft_id__submit_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft_id",
+            "required": true,
+            "schema": {
+              "title": "Draft Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WikiSubmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit Wiki Draft",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/export": {
+      "post": {
+        "operationId": "export_wiki_findings_api_wiki_export_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WikiExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Export Wiki Findings",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/update": {
+      "post": {
+        "operationId": "update_wiki_cache_api_wiki_update_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WikiUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Update Wiki Cache",
+        "tags": [
+          "desktop"
+        ]
+      }
+    }
+  }
+}

@@ -317,15 +317,14 @@ def _reconstruct_native_snapshot(
         effective_state = "running"
 
     if effective_state == "failed" and isinstance(err_data, Mapping):
-        msg = str(err_data.get("message") or err_data.get("type") or "")
+        from .lifecycle import is_hard_stop_error
+
+        msg = str(err_data.get("message") or err_data.get("error_type") or err_data.get("type") or "")
         if msg and not app_state.get("terminal_reason"):
             app_state["terminal_reason"] = msg[:2000]
-        err_report = err_data.get("report") if isinstance(err_data.get("report"), Mapping) else {}
         if (
             msg in {"provider_quota_exhausted", "supervisor_provider_quota_exhausted"}
-            or err_data.get("type") == "BudgetError"
-            or err_report.get("hard_stop") is True
-            or err_report.get("provider_failure_kind") == "provider_quota"
+            or is_hard_stop_error(err_data)
         ):
             app_state.setdefault("stop_reason", (msg or "provider_quota_exhausted")[:500])
             app_state["hard_stop"] = True

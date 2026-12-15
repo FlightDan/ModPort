@@ -503,7 +503,7 @@ class TargetRuntimeStorageTests(unittest.TestCase):
     def test_current_author_prompt_preserves_sources_and_routes_runtime_to_host_environment(self):
         from modport.prompts import role_prompt_text
         prompt_text = role_prompt_text('coder')
-        self.assertIn('modport_sandbox_run_project_command', prompt_text)
+        self.assertIn('via build', prompt_text)
         self.assertNotIn(TARGET_RUNTIME_ENV, prompt_text)
         self.assertNotIn('MODPORT_GRADLE_LAUNCHER', prompt_text)
         self.assertIn('preserve observable behavior, public APIs, registrations, resources, persistence, networking, frozen IDs and assertions', prompt_text)

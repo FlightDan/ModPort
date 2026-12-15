@@ -13,5 +13,4 @@
 `docs/` 只收录下载和使用 ModPort 所需的说明；内部开发档案与审计记录不随公开发行物提供。
 运行时使用的完整规则位于 `src/modport/rules/`。
 
-运行数据默认保存在当前用户的数据目录。CLI 的环境变量覆盖见项目
-README；桌面版的数据位置及 `MODPORT_DESKTOP_DATA_ROOT` 见桌面版说明。
+桌面版的数据位置及 `MODPORT_DESKTOP_DATA_ROOT` 等环境变量说明见 [桌面版说明](DESKTOP.md) 与 [README](../README.md)。

@@ -11,7 +11,12 @@ from typing import Any
 
 from dispatcher_sdk.workflows import StepContext
 
-from .goal_planning import bound_path_list, matches_owned_pattern
+from .goal_planning import (
+    bound_path_list,
+    compile_owned_pattern_branches,
+    matches_owned_pattern,
+    parse_segment_glob_tokens,
+)
 from .triad_contracts import triad_step
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
@@ -42,49 +47,10 @@ def _path(value: Any, *, shared: bool = False) -> str:
         raise ValueError("owned paths must be contained relative paths")
     if not shared and parts[0] == ".modport" and (len(parts) < 2 or parts[1] != "tests"):
         raise ValueError("only .modport/tests may be owned by a coder")
-    return "/".join(parts)
-
-
-def _parse_char_glob_tokens(seg: str) -> list[str | tuple[bool, frozenset[str]]]:
-    tokens: list[str | tuple[bool, frozenset[str]]] = []
-    i, n = 0, len(seg)
-    while i < n:
-        ch = seg[i]
-        if ch == "*":
-            if not tokens or tokens[-1] != "*":
-                tokens.append("*")
-            i += 1
-        elif ch == "?":
-            tokens.append((True, frozenset()))
-            i += 1
-        elif ch == "[":
-            j = seg.find("]", i + 1)
-            if j == -1:
-                tokens.append((False, frozenset({"["})))
-                i += 1
-            else:
-                inner = seg[i + 1 : j]
-                neg = inner.startswith(("!", "^"))
-                if neg:
-                    inner = inner[1:]
-                chars: set[str] = set()
-                k = 0
-                while k < len(inner):
-                    if k + 2 < len(inner) and inner[k + 1] == "-":
-                        lo, hi = ord(inner[k]), ord(inner[k + 2])
-                        if lo <= hi:
-                            chars.update(chr(c) for c in range(lo, hi + 1) if chr(c) != "/")
-                        k += 3
-                    else:
-                        if inner[k] != "/":
-                            chars.add(inner[k])
-                        k += 1
-                tokens.append((neg, frozenset(chars)))
-                i = j + 1
-        else:
-            tokens.append((False, frozenset({ch})))
-            i += 1
-    return tokens
+    normalized = "/".join(parts)
+    if not compile_owned_pattern_branches(normalized, strict=True):
+        raise ValueError(f"owned path pattern matches no valid paths: {value!r}")
+    return normalized
 
 
 def _char_tokens_overlap(t1: tuple[bool, frozenset[str]], t2: tuple[bool, frozenset[str]]) -> bool:
@@ -100,8 +66,10 @@ def _char_tokens_overlap(t1: tuple[bool, frozenset[str]], t2: tuple[bool, frozen
 
 
 def _segment_globs_overlap(seg_a: str, seg_b: str) -> bool:
-    ta = _parse_char_glob_tokens(seg_a)
-    tb = _parse_char_glob_tokens(seg_b)
+    ta = parse_segment_glob_tokens(seg_a, strict=False)
+    tb = parse_segment_glob_tokens(seg_b, strict=False)
+    if ta is None or tb is None:
+        return False
     na, nb = len(ta), len(tb)
     # States: 0 = unreachable, 1 = reachable via empty match only, 2 = reachable via >=1 char match
     dp = [[0] * (nb + 1) for _ in range(na + 1)]
@@ -134,37 +102,7 @@ def _segment_globs_overlap(seg_a: str, seg_b: str) -> bool:
     return dp[na][nb] == 2
 
 
-def _pattern_to_segment_spec(raw: str) -> list[str]:
-    norm = raw.replace("\\", "/").strip("/")
-    if not norm:
-        return []
-    has_glob = any(c in norm for c in ("*", "?", "["))
-    if not has_glob:
-        return [*norm.split("/"), "**"]
-    if norm.endswith("/**"):
-        prefix = norm[:-3]
-        return [*(prefix.split("/") if prefix else ()), "**"]
-    segs: list[str] = []
-    for part in norm.split("/"):
-        if part == "**":
-            if not segs or segs[-1] != "**":
-                segs.append("**")
-        elif "**" in part:
-            chunks = part.split("**")
-            if chunks[0]:
-                segs.append(chunks[0] + "*")
-            if not segs or segs[-1] != "**":
-                segs.append("**")
-            if chunks[-1]:
-                segs.append("*" + chunks[-1])
-        else:
-            segs.append(part)
-    return segs
-
-
-def _patterns_overlap(left: str, right: str) -> bool:
-    sa = _pattern_to_segment_spec(left)
-    sb = _pattern_to_segment_spec(right)
+def _branch_specs_overlap(sa: Sequence[str], sb: Sequence[str]) -> bool:
     if not sa or not sb:
         return False
     na, nb = len(sa), len(sb)
@@ -197,6 +135,18 @@ def _patterns_overlap(left: str, right: str) -> bool:
                 elif _segment_globs_overlap(pa, pb):
                     dp[i + 1][j + 1] = 2
     return dp[na][nb] == 2
+
+
+def _patterns_overlap(left: str, right: str) -> bool:
+    branches_a = compile_owned_pattern_branches(left, strict=False)
+    branches_b = compile_owned_pattern_branches(right, strict=False)
+    if not branches_a or not branches_b:
+        return False
+    for ba in branches_a:
+        for bb in branches_b:
+            if _branch_specs_overlap(ba, bb):
+                return True
+    return False
 
 
 def _normalize_plan_tasks(
@@ -610,7 +560,7 @@ def workspace_changed_project_paths(ws: Path, ephem_meta: Mapping[str, Any] | No
     gstore = GitStore(git_dir)
     idx = gstore._index_dir / f"probe-{ws.name}"
     cache_rels = [str(m.get("target_rel") or "").strip("/") for m in (ephem_meta.get("cache_mounts") or ()) if isinstance(m, Mapping)]
-    ignored = [".sdk-workspace-id", ".AgentAppinfo", ".modport/**", *BUILD_IGNORED_PATHS, *cache_rels, *(f"{r}/**" for r in cache_rels if r)]
+    ignored = [".sdk-workspace-id", ".AgentAppinfo", ".sdk-context", ".sdk-context/**", ".modport/**", *BUILD_IGNORED_PATHS, *cache_rels, *(f"{r}/**" for r in cache_rels if r)]
     try:
         gstore._run_git(["read-tree", base_sha], index_file=idx)
         gstore._run_git(["add", "-A"], work_tree=ws, index_file=idx)
@@ -628,7 +578,7 @@ def _sync_commit_into_workspace(ctx: StepContext, commit_sha: str) -> None:
     stage = ws.parent / f".integrate-checkout-{ctx.ticket_id.replace(':', '_')}"
     try:
         ctx.git.checkout_workspace(stage, commit_sha)
-        preserve = {".modport", ".sdk-workspace-id", ".AgentAppinfo"}
+        preserve = {".modport", ".sdk-workspace-id", ".AgentAppinfo", ".sdk-context"}
         for child in list(ws.iterdir()):
             if child.name in preserve:
                 continue
@@ -703,7 +653,7 @@ def integrate_coder_units(
 
         project_paths = sorted(
             p for p in observed_paths
-            if not p.startswith(".modport/") and p not in {".sdk-workspace-id", ".AgentAppinfo"}
+            if not p.startswith((".modport/", ".sdk-context/")) and p not in {".sdk-workspace-id", ".AgentAppinfo", ".sdk-context"}
         )
         violations = [p for p in project_paths if not any(matches_owned_pattern(p, pat) for pat in owned_patterns)]
         if violations:
@@ -727,7 +677,7 @@ def integrate_coder_units(
     if _SHA.fullmatch(dev_base_sha) and _SHA.fullmatch(merged_sha):
         try:
             for p in ctx.git.changed_paths(dev_base_sha, merged_sha):
-                if not p.startswith(".modport/") and p not in {".sdk-workspace-id", ".AgentAppinfo"}:
+                if not p.startswith((".modport/", ".sdk-context/")) and p not in {".sdk-workspace-id", ".AgentAppinfo", ".sdk-context"}:
                     all_changed.add(str(p))
         except Exception:
             pass

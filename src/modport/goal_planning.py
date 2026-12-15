@@ -26,57 +26,213 @@ def relative_path(value: Any) -> str:
     return value
 
 
-@functools.lru_cache(maxsize=2048)
-def _compile_owned_glob(pat: str) -> re.Pattern[str]:
-    out = ["^"]
-    i = 0
-    n = len(pat)
+@functools.lru_cache(maxsize=4096)
+def parse_segment_glob_tokens(
+    seg: str,
+    *,
+    strict: bool = False,
+) -> tuple[str | tuple[bool, frozenset[str]], ...] | None:
+    tokens: list[str | tuple[bool, frozenset[str]]] = []
+    i, n = 0, len(seg)
     while i < n:
-        if pat[i : i + 3] == "**/":
-            out.append("(?:.+/)?")
-            i += 3
-        elif pat[i : i + 3] == "/**":
-            out.append("(?:/.*)?")
-            i += 3
-        elif pat[i : i + 2] == "**":
-            out.append(".*")
-            i += 2
-        elif pat[i] == "*":
-            out.append("[^/]*")
+        ch = seg[i]
+        if ch == "*":
+            if not tokens or tokens[-1] != "*":
+                tokens.append("*")
             i += 1
-        elif pat[i] == "?":
-            out.append("[^/]")
+        elif ch == "?":
+            tokens.append((True, frozenset()))
             i += 1
-        elif pat[i] == "[":
-            j = pat.find("]", i + 1)
+        elif ch == "[":
+            j = seg.find("]", i + 1)
             if j == -1:
-                out.append(re.escape("["))
+                if strict:
+                    raise ValueError(f"unclosed character class '[' in owned_paths pattern {seg!r}")
+                tokens.append((False, frozenset({"["})))
                 i += 1
             else:
-                inner = pat[i + 1 : j]
-                if inner.startswith("!"):
-                    inner = "^" + inner[1:]
-                out.append(f"[{inner}]")
+                inner = seg[i + 1 : j]
+                neg = inner.startswith(("!", "^"))
+                body = inner[1:] if neg else inner
+                if not body or "/" in body:
+                    if strict:
+                        raise ValueError(f"empty or invalid character class in owned_paths pattern {seg!r}")
+                    return None
+                chars: set[str] = set()
+                k = 0
+                while k < len(body):
+                    if k + 2 < len(body) and body[k + 1] == "-":
+                        lo, hi = ord(body[k]), ord(body[k + 2])
+                        if lo > hi:
+                            if strict:
+                                raise ValueError(f"reversed character range in owned_paths pattern {seg!r}")
+                            return None
+                        chars.update(chr(c) for c in range(lo, hi + 1) if chr(c) != "/")
+                        k += 3
+                    else:
+                        if body[k] != "/":
+                            chars.add(body[k])
+                        k += 1
+                if not neg and not chars:
+                    if strict:
+                        raise ValueError(f"empty character class in owned_paths pattern {seg!r}")
+                    return None
+                tokens.append((neg, frozenset(chars)))
                 i = j + 1
         else:
-            out.append(re.escape(pat[i]))
+            tokens.append((False, frozenset({ch})))
             i += 1
-    out.append(r"\Z")
-    return re.compile("".join(out))
+    return tuple(tokens)
+
+
+@functools.lru_cache(maxsize=8192)
+def segment_glob_matches(seg_pat: str, concrete_seg: str) -> bool:
+    if not concrete_seg or "/" in concrete_seg:
+        return False
+    tokens = parse_segment_glob_tokens(seg_pat, strict=False)
+    if tokens is None:
+        return False
+    nt, nc = len(tokens), len(concrete_seg)
+    dp = [False] * (nc + 1)
+    dp[0] = True
+    for tok in tokens:
+        if tok == "*":
+            seen = False
+            for j in range(nc + 1):
+                if dp[j]:
+                    seen = True
+                elif seen:
+                    dp[j] = True
+        else:
+            neg, chars = tok
+            nxt = [False] * (nc + 1)
+            for j in range(nc):
+                if dp[j]:
+                    c = concrete_seg[j]
+                    if (c not in chars) if neg else (c in chars):
+                        nxt[j + 1] = True
+            dp = nxt
+    return dp[nc]
+
+
+def _collapse_globstar_seq(seq: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in seq:
+        if item == "**" and out and out[-1] == "**":
+            continue
+        out.append(item)
+    return tuple(out)
+
+
+def _expand_intrasegment_globstars(raw_part: str, *, strict: bool = False) -> list[tuple[str, ...]]:
+    part = re.sub(r"\*{3,}", "**", raw_part)
+    if part == "**":
+        return [("**",)]
+    if "**" not in part:
+        if parse_segment_glob_tokens(part, strict=strict) is None:
+            return []
+        return [(part,)]
+    chunks = part.split("**")
+    if strict and len(chunks) > 4:
+        raise ValueError(f"excessive '**' wildcards in single path segment {raw_part!r}")
+    if len(chunks) > 4:
+        chunks = [chunks[0], "*".join(chunks[1:-1]), chunks[-1]]
+    gaps = len(chunks) - 1
+    results: list[tuple[str, ...]] = []
+    for mask in range(1 << gaps):
+        seq: list[str] = []
+        cur = chunks[0]
+        for g in range(gaps):
+            if (mask >> g) & 1:
+                seq.append(cur + "*")
+                seq.append("**")
+                cur = "*" + chunks[g + 1]
+            else:
+                cur = cur + "*" + chunks[g + 1]
+        seq.append(cur)
+        valid = True
+        norm_seq: list[str] = []
+        for s in seq:
+            if s == "**":
+                norm_seq.append("**")
+            else:
+                s_clean = re.sub(r"\*{2,}", "*", s)
+                if parse_segment_glob_tokens(s_clean, strict=strict) is None:
+                    valid = False
+                    break
+                norm_seq.append(s_clean)
+        if valid:
+            collapsed = _collapse_globstar_seq(norm_seq)
+            if collapsed not in results:
+                results.append(collapsed)
+    return results
+
+
+MAX_OWNED_PATTERN_BRANCHES = 64
+
+
+@functools.lru_cache(maxsize=4096)
+def compile_owned_pattern_branches(raw_pattern: str, *, strict: bool = False) -> tuple[tuple[str, ...], ...]:
+    norm = str(raw_pattern).replace("\\", "/").strip("/")
+    if not norm:
+        return ()
+    has_glob = any(c in norm for c in ("*", "?", "["))
+    if not has_glob:
+        return (tuple([*norm.split("/"), "**"]),)
+    trailing_globstar = norm.endswith("/**")
+    core = norm[:-3] if trailing_globstar else norm
+    raw_parts = [p for p in core.split("/") if p] if core else []
+    branches: list[tuple[str, ...]] = [()]
+    for raw_part in raw_parts:
+        alts = _expand_intrasegment_globstars(raw_part, strict=strict)
+        if not alts:
+            return ()
+        if len(alts) > 1 and len(branches) * len(alts) > MAX_OWNED_PATTERN_BRANCHES:
+            if strict:
+                raise ValueError(f"excessive intrasegment '**' combinations in owned_paths pattern {raw_pattern!r}")
+            alts = [("**",)]
+        next_branches: list[tuple[str, ...]] = []
+        for prefix in branches:
+            for alt in alts:
+                cand = _collapse_globstar_seq((*prefix, *alt))
+                if cand not in next_branches:
+                    next_branches.append(cand)
+        branches = next_branches
+    if trailing_globstar:
+        branches = list(dict.fromkeys(_collapse_globstar_seq((*b, "**")) for b in branches))
+    return tuple(b for b in branches if b)
+
+
+def _branch_matches_segments(branch: tuple[str, ...], segs: Sequence[str]) -> bool:
+    nb, ns = len(branch), len(segs)
+    dp = [False] * (ns + 1)
+    dp[0] = True
+    for pat in branch:
+        if pat == "**":
+            seen = False
+            for j in range(ns + 1):
+                if dp[j]:
+                    seen = True
+                elif seen:
+                    dp[j] = True
+        else:
+            nxt = [False] * (ns + 1)
+            for j in range(ns):
+                if dp[j] and segment_glob_matches(pat, segs[j]):
+                    nxt[j + 1] = True
+            dp = nxt
+    return dp[ns]
 
 
 def matches_owned_pattern(rel_path: str, pattern: str) -> bool:
     path = relative_path(rel_path)
-    pat = str(pattern).replace("\\", "/").strip("/")
-    if not pat:
+    if not isinstance(pattern, str):
         return False
-    if pat.endswith("/**"):
-        prefix = pat[:-3]
-        if "*" not in prefix and "?" not in prefix and "[" not in prefix:
-            return path == prefix or path.startswith(f"{prefix}/")
-    if "*" in pat or "?" in pat or "[" in pat:
-        return bool(_compile_owned_glob(pat).match(path))
-    return path == pat or path.startswith(f"{pat}/")
+    branches = compile_owned_pattern_branches(pattern, strict=False)
+    if not branches:
+        return False
+    segs = path.split("/")
+    return any(_branch_matches_segments(b, segs) for b in branches)
 
 
 def bound_path_list(paths: Sequence[str], *, max_items: int = 64, max_bytes: int = 6144) -> tuple[list[str], bool]:

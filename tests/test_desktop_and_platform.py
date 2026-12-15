@@ -1546,6 +1546,623 @@ class DesktopBudgetSettingsTests(unittest.TestCase):
                 self.assertIsNone(submitted_req.budget.max_tokens)
                 self.assertIsNone(submitted_req.budget.max_agent_assignments)
 
+    def test_v2_billing_and_preferences_settings_roundtrip_and_validation(self):
+        from modport.desktop_model_settings import ModelSettingsStore
+        from modport.desktop_service import DesktopApplication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "desktop-v2"
+            app = DesktopApplication(root, operations=InertOperations(), supervisor=InertSupervisor())
+            with patch.object(app, "environment", return_value={"ready": True, "checks": []}):
+                saved_billing = app.request("POST", "/api/billing-settings", {
+                    "unlimited_budget": False,
+                    "billing": {
+                        "currency": "CNY",
+                        "soft_alert_usd": 20.5,
+                        "default_max_hours": 6.0,
+                        "default_max_tokens": 8000000,
+                        "prices": {
+                            "openai/gpt-5.4": {
+                                "input": 2.5,
+                                "cache_read": 0.25,
+                                "cache_write": 2.5,
+                                "output": 15.0,
+                                "tiers": [
+                                    {"min_context_tokens": 272000, "input": 5.0, "cache_read": 0.5, "cache_write": 5.0, "output": 22.5},
+                                    {"min_context_tokens": 128000, "input": 3.5, "cache_read": 0.35, "cache_write": 3.5, "output": 18.0},
+                                ],
+                            }
+                        },
+                    },
+                })
+                self.assertEqual(saved_billing["billing"]["currency"], "CNY")
+                self.assertEqual(saved_billing["billing"]["default_max_tokens"], 8000000)
+                self.assertEqual(
+                    [t["min_context_tokens"] for t in saved_billing["billing"]["prices"]["openai/gpt-5.4"]["tiers"]],
+                    [128000, 272000],
+                )
+
+                saved_prefs = app.request("POST", "/api/preferences", {
+                    "max_parallel_coders": 4,
+                    "default_workspace_mode": "copy",
+                    "watchdog_enabled": False,
+                    "remote_monitor_host": "127.0.0.1",
+                    "remote_monitor_port": 8741,
+                })
+                self.assertEqual(saved_prefs["preferences"]["max_parallel_coders"], 4)
+                self.assertFalse(saved_prefs["preferences"]["watchdog_enabled"])
+
+                # Preserved across ordinary model settings save and visible in bootstrap.
+                initial = ModelSettingsStore(root).read()
+                clean_providers = [{k: v for k, v in item.items() if k != "api_key_configured"} for item in initial["providers"]]
+                app.request("POST", "/api/model-settings", {"providers": clean_providers, "model_config": initial["model_config"]})
+                boot = app.request("GET", "/api/bootstrap")
+                self.assertEqual(boot["billing"]["currency"], "CNY")
+                self.assertEqual(boot["preferences"]["max_parallel_coders"], 4)
+                self.assertEqual(boot["defaults"]["max_seconds"], 21600)
+                self.assertEqual(boot["defaults"]["max_tokens"], 8000000)
+
+                with self.assertRaises(ValueError):
+                    app.request("POST", "/api/billing-settings", {"currency": "EUR"})
+                with self.assertRaises(ValueError):
+                    app.request("POST", "/api/billing-settings", {
+                        "billing": {
+                            "prices": {
+                                "openai/gpt-5.4": {
+                                    "input": 2.5,
+                                    "output": 15.0,
+                                    "tiers": [
+                                        {"min_context_tokens": 200000, "input": 5.0, "output": 22.5},
+                                        {"min_context_tokens": 200000, "input": 6.0, "output": 25.0},
+                                    ],
+                                }
+                            }
+                        }
+                    })
+                with self.assertRaises(ValueError):
+                    app.request("POST", "/api/preferences", {"max_parallel_coders": 99})
+
+    def test_model_selection_validation_reports_exact_slot_and_localizes(self):
+        from modport.desktop_i18n import language_scope, owned_display
+        from modport.desktop_model_settings import ModelSettingsStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ModelSettingsStore(Path(tmp) / "desktop-validate")
+            openai_only = [{
+                "id": "openai",
+                "name": "OpenAI",
+                "api_type": "openai",
+                "base_url": "http://127.0.0.1:8317/v1",
+                "models": [{
+                    "id": "gpt-6-luna",
+                    "context_window": 200000,
+                    "max_output_tokens": 16384,
+                    "reasoning_efforts": ["low", "medium", "high"],
+                }],
+            }]
+
+            # Missing model inside a role's fallback pinpoints roles.planner.fallback.
+            with self.assertRaises(ValueError) as ctx_fb:
+                store.save({
+                    "providers": openai_only,
+                    "model_config": {
+                        "default": {"model": "openai/gpt-6-luna", "reasoning_effort": "high"},
+                        "roles": {
+                            "planner": {
+                                "model": "openai/gpt-6-luna",
+                                "reasoning_effort": "high",
+                                "fallback": {
+                                    "model": "bailian/deepseek-v4-flash-0731",
+                                    "reasoning_effort": "xhigh",
+                                },
+                            },
+                        },
+                        "stages": {},
+                    },
+                })
+            self.assertIn("「roles.planner.fallback」", str(ctx_fb.exception))
+            self.assertIn("bailian/deepseek-v4-flash-0731", str(ctx_fb.exception))
+            with language_scope("en"):
+                self.assertEqual(
+                    owned_display(str(ctx_fb.exception)),
+                    "Selected model bailian/deepseek-v4-flash-0731 for roles.planner.fallback is not configured. Add it or change the role selection.",
+                )
+
+            # Unsupported effort inside a stage override pinpoints stages.escalation_audit.
+            with self.assertRaises(ValueError) as ctx_eff:
+                store.save({
+                    "providers": openai_only,
+                    "model_config": {
+                        "default": {"model": "openai/gpt-6-luna", "reasoning_effort": "high"},
+                        "roles": {},
+                        "stages": {
+                            "escalation_audit": {
+                                "model": "openai/gpt-6-luna",
+                                "reasoning_effort": "xhigh",
+                            },
+                        },
+                    },
+                })
+            self.assertIn("「stages.escalation_audit」", str(ctx_eff.exception))
+            with language_scope("en"):
+                self.assertEqual(
+                    owned_display(str(ctx_eff.exception)),
+                    "Model openai/gpt-6-luna for stages.escalation_audit does not support reasoning effort xhigh. Available values: high、low、medium.",
+                )
+
+    def test_v2_run_artifact_viewer_allowlist_redaction_and_symlink_rejection(self):
+        from modport.desktop_model_settings import ModelSettingsStore
+        from modport.desktop_service import DesktopApplication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "desktop-art"
+            operations = InertOperations()
+            app = DesktopApplication(root, operations=operations, supervisor=InertSupervisor())
+            initial = ModelSettingsStore(root).read()
+            with patch.object(app, "environment", return_value={"ready": True, "checks": []}):
+                created = app.request("POST", "/api/runs", {
+                    "operation_id": uuid.uuid4().hex,
+                    "project_name": "Artifact Viewer Test",
+                    "source_repository": "https://github.com/example/sample",
+                    "source_minecraft": "1.20.1",
+                    "target_minecraft": "26.1",
+                    "max_seconds": 3600,
+                    "max_tokens": 100000,
+                    "validation_scope": "compile_package",
+                    "model_config": initial["model_config"],
+                })
+                run_id = created["id"]
+                self.assertEqual(operations.submissions[0][1].validation_scope, "compile_package")
+
+                art_dir = app.state.run_dir(run_id) / "artifacts"
+                art_dir.mkdir(parents=True, exist_ok=True)
+                (art_dir / "manifest-alignment-report.json").write_text(
+                    json.dumps({"status": "passed", "summary": "aligned", "secret_hint": "sk-test-secret-1234567890abcdef"}),
+                    encoding="utf-8",
+                )
+                outside = Path(tmp) / "outside.json"
+                outside.write_text('{"leak": true}', encoding="utf-8")
+                (art_dir / "delivery-report.json").symlink_to(outside)
+
+                doc = app.request("GET", f"/api/runs/{run_id}/artifact/manifest-alignment-report.json")
+                self.assertEqual(doc["name"], "manifest-alignment-report.json")
+                self.assertNotIn("sk-test-secret-1234567890abcdef", doc["content"])
+
+                # Status delivery reflects real manifest alignment pass and deferred probes for compile_package.
+                status = app.request("GET", f"/api/runs/{run_id}")
+                gates = {g["id"]: g["status"] for g in status["delivery"]["gates"]}
+                self.assertEqual(gates["manifest_alignment"], "passed")
+                self.assertEqual(gates["neoforge_server_probe"], "deferred")
+                self.assertEqual(gates["neoforge_client_probe"], "deferred")
+
+                # Non-allowlisted and symlinked artifacts are rejected.
+                with self.assertRaises(KeyError):
+                    app.request("GET", f"/api/runs/{run_id}/artifact/run.json")
+                with self.assertRaises(KeyError):
+                    app.request("GET", f"/api/runs/{run_id}/artifact/delivery-report.json")
+
+                # Artifact verification start_stage forces workflow_mode and full validation scope.
+                created_av = app.request("POST", "/api/runs", {
+                    "operation_id": uuid.uuid4().hex,
+                    "project_name": "Artifact Verify Mode",
+                    "source_repository": "https://github.com/example/sample",
+                    "source_minecraft": "1.20.1",
+                    "target_minecraft": "26.1",
+                    "max_seconds": 3600,
+                    "max_tokens": 100000,
+                    "validation_scope": "compile_package",
+                    "start_stage": "artifact_verification",
+                    "model_config": initial["model_config"],
+                })
+                self.assertTrue(created_av["id"].startswith("desktop-"))
+                av_req = operations.submissions[1][1]
+                self.assertEqual(av_req.workflow_mode, "artifact_verification")
+                self.assertEqual(av_req.validation_scope, "full")
+
+    def test_v2_usage_summary_cache_prune_probe_and_remote_monitor_lifecycle(self):
+        import socket as _socket
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+        from modport.desktop_service import DesktopApplication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "desktop-rm"
+            app = DesktopApplication(root, operations=InertOperations(), supervisor=InertSupervisor())
+            try:
+                usage = app.request("GET", "/api/usage-summary")
+                self.assertEqual(usage["days"], 7)
+                self.assertEqual(usage["total_tokens"], 0)
+
+                # Cache prune removes stale files (>14 days) and keeps fresh files.
+                cache_dir = root / "cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                stale = cache_dir / "old.tmp"
+                fresh = cache_dir / "new.tmp"
+                stale.write_bytes(b"12345")
+                fresh.write_bytes(b"67890")
+                old_ts = time.time() - 20 * 86400
+                os.utime(stale, (old_ts, old_ts))
+                pruned = app.request("POST", "/api/cache/prune", {})
+                self.assertEqual(pruned["removed_files"], 1)
+                self.assertFalse(stale.exists())
+                self.assertTrue(fresh.exists())
+
+                # Probe rejects non-HTTP URLs locally without outbound request.
+                with self.assertRaises(ValueError):
+                    app.request("POST", "/api/model-settings/probe", {"base_url": "file:///etc/passwd"})
+
+                # Remote monitor lifecycle and physical isolation of desktop model-settings route.
+                with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as probe_sock:
+                    probe_sock.bind(("127.0.0.1", 0))
+                    free_port = probe_sock.getsockname()[1]
+                started = app.request("POST", "/api/remote-monitor", {"action": "start", "host": "127.0.0.1", "port": free_port})
+                self.assertTrue(started["enabled"])
+                self.assertRegex(started["token"], r"^MP-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$")
+                self.assertEqual(app.request("GET", "/api/remote-monitor")["port"], free_port)
+
+                with urlopen(f"http://127.0.0.1:{free_port}/", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                with self.assertRaises(HTTPError) as auth_ctx:
+                    urlopen(f"http://127.0.0.1:{free_port}/api/session", timeout=5)
+                self.assertEqual(auth_ctx.exception.code, 401)
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(f"http://127.0.0.1:{free_port}/api/model-settings", timeout=5)
+                self.assertIn(ctx.exception.code, (401, 404))
+
+                rotated = app.request("POST", "/api/remote-monitor", {"action": "regenerate_token"})
+                self.assertNotEqual(rotated["token"], started["token"])
+                stopped = app.request("POST", "/api/remote-monitor", {"action": "stop"})
+                self.assertFalse(stopped["enabled"])
+            finally:
+                app.remote_monitor.stop()
+
+
+class WindowsCrossPlatformRegressionTests(unittest.TestCase):
+    """Guard against POSIX-only stdlib assumptions breaking Windows desktop startup and runtime."""
+
+    def test_all_modport_submodules_import_cleanly_when_posix_only_modules_are_missing(self):
+        script = (
+            "import asyncio, importlib, pkgutil, psutil, sys\n"
+            "POSIX_ONLY = (\n"
+            "    'fcntl', 'pwd', 'grp', 'resource', 'termios', 'tty', 'pty',\n"
+            "    'syslog', 'nis', 'spwd', 'crypt', 'curses', 'readline', 'dbm.gnu', 'dbm.ndbm',\n"
+            ")\n"
+            "for name in POSIX_ONLY:\n"
+            "    sys.modules[name] = None\n"
+            "import modport\n"
+            "count = 0\n"
+            "for mod_info in pkgutil.walk_packages(modport.__path__, modport.__name__ + '.'):\n"
+            "    importlib.import_module(mod_info.name)\n"
+            "    count += 1\n"
+            "assert count >= 60, f'unexpectedly few submodules imported: {count}'\n"
+            "print(count)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, msg=proc.stdout + proc.stderr)
+
+    def test_atomic_resource_uses_file_os_fstat_and_flushes_before_freezing_readonly(self):
+        from modport import atomic_resource as ar
+        from modport.platform_files import _NativeStat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "sample.json"
+            sample.write_text('{"ok": true}\n', encoding="utf-8")
+
+            fstat_calls = []
+            real_fstat = ar._fos.fstat
+
+            def tracked_fstat(fd):
+                fstat_calls.append(fd)
+                return _NativeStat(real_fstat(fd), True)
+
+            with patch.object(ar._fos, "fstat", side_effect=tracked_fstat):
+                data = ar.read_bounded_bytes(sample, max_bytes=1024, require_host_owned=True)
+                self.assertIn(b'"ok": true', data)
+                with ar.hold_flock(root / "resource.lock", blocking=False) as acquired:
+                    self.assertTrue(acquired)
+            self.assertGreaterEqual(len(fstat_calls), 2)
+
+            order = []
+            real_fsync_tree = ar.fsync_tree
+            real_freeze = ar.freeze_readonly_tree
+            with patch.object(ar, "fsync_tree", side_effect=lambda p: (order.append("fsync"), real_fsync_tree(p))[1]), \
+                    patch.object(ar, "freeze_readonly_tree", side_effect=lambda p: (order.append("freeze"), real_freeze(p))[1]):
+                dest = root / "published-dir"
+                ar.atomic_publish_dir(dest, lambda stage: (stage / "item.txt").write_text("x", encoding="utf-8"), freeze_readonly=True)
+                ar.remove_staging_path(dest)
+            self.assertEqual(["fsync", "freeze"], order)
+
+    def test_flock_accepts_file_object_and_diagnose_process_exit_handles_missing_sigkill(self):
+        from modport import platform_files as pf
+        from modport.process_diagnostics import CgroupMemoryEvents, diagnose_process_exit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lk = Path(tmp) / "bundle.lock"
+            with lk.open("w+", encoding="utf-8") as handle:
+                pf.flock(handle, pf.LOCK_EX | pf.LOCK_NB)
+                pf.flock(handle, pf.LOCK_UN)
+
+        before = CgroupMemoryEvents("/sys/fs/cgroup/test", {"oom_kill": 0, "oom_group_kill": 0}, 1.0)
+        after = CgroupMemoryEvents("/sys/fs/cgroup/test", {"oom_kill": 1, "oom_group_kill": 0}, 2.0)
+        fake_signal = SimpleNamespace(NSIG=32)
+        with patch("modport.process_diagnostics.signal", fake_signal):
+            diag = diagnose_process_exit(-9, before=before, after=after, exclusive_scope=True)
+            self.assertEqual("confirmed_oom", diag.classification)
+
+
+class ProviderProbeErrorDetailTests(unittest.TestCase):
+    """Verify connectivity probe preserves and safely formats upstream HTTP error details."""
+
+    def test_probe_extracts_server_error_messages_across_formats_and_redacts_secrets(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from modport.desktop_service import DesktopApplication, _probe_provider_endpoint
+
+        responses: list[tuple[int, str, bytes]] = []
+
+        class FakeProviderHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, ctype, payload = responses.pop(0)
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviderHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            # 1. OpenAI 401 JSON with Invalid API key
+            responses.append((
+                401,
+                "application/json",
+                json.dumps({"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai", api_key="my-bad-key-1234")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], 401)
+            self.assertEqual(res["detail"], "HTTP 401: Invalid API key")
+
+            # 2. Echoed API key and sk- token are redacted while preserving full error explanation
+            responses.append((
+                401,
+                "application/json",
+                json.dumps({
+                    "error": {
+                        "message": "Incorrect API key provided: sk-secret1234567890 and custom-secret-key-9999. You can find your API key at https://platform.openai.com/account/api-keys.",
+                        "type": "invalid_request_error",
+                        "code": "invalid_api_key",
+                    }
+                }).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai", api_key="custom-secret-key-9999")
+            self.assertFalse(res["ok"])
+            self.assertIn("Incorrect API key provided: [REDACTED] and [REDACTED].", res["detail"])
+            self.assertIn("(invalid_api_key)", res["detail"])
+            self.assertNotIn("sk-secret1234567890", res["detail"])
+            self.assertNotIn("custom-secret-key-9999", res["detail"])
+
+            # 3. Anthropic 401 JSON
+            responses.append((
+                401,
+                "application/json",
+                json.dumps({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="anthropic", api_key="anthro-bad")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["detail"], "HTTP 401: invalid x-api-key (authentication_error)")
+
+            # 4. Gemini JSON array wrapper
+            responses.append((
+                401,
+                "application/json",
+                json.dumps([{"error": {"code": 401, "message": "API key not valid.", "status": "UNAUTHENTICATED"}}]).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="gem-bad")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["detail"], "HTTP 401: API key not valid. (UNAUTHENTICATED)")
+
+            # 5. Bailian / FastAPI / OAuth2 error shapes
+            responses.append((
+                401,
+                "application/json",
+                json.dumps({"code": "InvalidApiKey", "message": "Invalid API-key provided."}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="dash-bad")
+            self.assertEqual(res["detail"], "HTTP 401: Invalid API-key provided.")
+
+            responses.append((
+                401,
+                "application/json",
+                json.dumps({"detail": "Invalid API key"}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="fast-bad")
+            self.assertEqual(res["detail"], "HTTP 401: Invalid API key")
+
+            responses.append((
+                401,
+                "application/json",
+                json.dumps({"error": "invalid_token", "error_description": "Token expired"}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="tok-bad")
+            self.assertEqual(res["detail"], "HTTP 401: Token expired (invalid_token)")
+
+            # 6. Plain text 401 body
+            responses.append((401, "text/plain; charset=utf-8", b"Invalid API key\n"))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="plain-bad")
+            self.assertEqual(res["detail"], "HTTP 401: Invalid API key")
+
+            # 7. Empty 401 body falls back to HTTP status phrase
+            responses.append((401, "text/plain", b""))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="empty-bad")
+            self.assertEqual(res["detail"], "HTTP 401 Unauthorized")
+
+            # 8. HTML gateway error page extracts <title> without raw markup
+            responses.append((
+                502,
+                "text/html",
+                b"<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>",
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key=None)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], 502)
+            self.assertEqual(res["detail"], "HTTP 502: Bad Gateway")
+
+            # 9. HTTP 200 carrying an application-level error payload without models is reported as failure
+            responses.append((
+                200,
+                "application/json",
+                json.dumps({"error": {"message": "Invalid API key"}}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai-compatible", api_key="wrap-bad")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], 200)
+            self.assertEqual(res["detail"], "HTTP 200: Invalid API key")
+
+            # 10. HTTP 200 with models succeeds
+            responses.append((
+                200,
+                "application/json",
+                json.dumps({"data": [{"id": "gpt-5.4"}, {"id": "gpt-5.4-mini"}]}).encode("utf-8"),
+            ))
+            res = _probe_provider_endpoint(base_url=base_url, api_type="openai", api_key="good-key")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["models"], ["gpt-5.4", "gpt-5.4-mini"])
+
+            # 11. Saved provider key resolved server-side is redacted if echoed back by upstream
+            with tempfile.TemporaryDirectory() as tmp:
+                app = DesktopApplication(Path(tmp) / "probe-redaction", operations=InertOperations(), supervisor=InertSupervisor())
+                try:
+                    settings = app.request("GET", "/api/model-settings")
+                    providers = []
+                    for item in settings["providers"]:
+                        row = {k: v for k, v in item.items() if k != "api_key_configured"}
+                        if row["id"] == settings["providers"][0]["id"]:
+                            row["api_key"] = "saved-host-secret-9876"
+                        providers.append(row)
+                    app.request("POST", "/api/model-settings", {"providers": providers, "model_config": settings["model_config"]})
+                    responses.append((
+                        401,
+                        "application/json",
+                        json.dumps({"error": {"message": "Invalid API key: saved-host-secret-9876"}}).encode("utf-8"),
+                    ))
+                    probed = app.request("POST", "/api/model-settings/probe", {
+                        "provider_id": providers[0]["id"],
+                        "base_url": base_url,
+                        "api_type": "openai",
+                    })
+                    self.assertFalse(probed["ok"])
+                    self.assertEqual(probed["detail"], "HTTP 401: Invalid API key: [REDACTED]")
+                    self.assertNotIn("saved-host-secret-9876", probed["detail"])
+                finally:
+                    app.remote_monitor.stop()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_probe_handles_empty_exception_and_invalid_port(self):
+        from modport.desktop_service import _probe_provider_endpoint
+        from modport.desktop_i18n import language_scope
+
+        with patch("modport.desktop_service.fetch_bounded_bytes", side_effect=TimeoutError()):
+            res = _probe_provider_endpoint(base_url="https://api.example.com/v1", api_type="openai", api_key="secret-key-9999")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], 0)
+            self.assertEqual(res["detail"], "TimeoutError")
+
+        with patch("modport.desktop_service.fetch_bounded_bytes", side_effect=ValueError("bad header secret-key-9999")):
+            res = _probe_provider_endpoint(base_url="https://api.example.com/v1", api_type="openai", api_key="secret-key-9999")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["detail"], "bad header [REDACTED]")
+
+        with language_scope("en"):
+            with self.assertRaisesRegex(ValueError, "Provider URL must be HTTP"):
+                _probe_provider_endpoint(base_url="http://example.com:99999/v1", api_type="openai", api_key=None)
+
+    def test_probe_reads_large_models_catalog_and_settings_accept_safe_custom_reasoning_efforts(self):
+        from modport.desktop_model_settings import ModelSettingsStore, validate_providers
+        from modport.desktop_service import _probe_provider_endpoint
+
+        large_payload = json.dumps(
+            {"data": [{"id": f"vendor/model-{i:03d}"} for i in range(150)]}
+        ).encode("utf-8")
+        with patch(
+            "modport.desktop_service.fetch_bounded_bytes",
+            return_value=(large_payload, 200, {"content-type": "application/json"}, "https://api.example.com/v1/models"),
+        ):
+            res = _probe_provider_endpoint(base_url="https://api.example.com/v1", api_type="openai-compatible", api_key=None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["models"]), 150)
+        self.assertEqual(res["models"][0], "vendor/model-000")
+        self.assertEqual(res["models"][-1], "vendor/model-149")
+
+        providers = validate_providers(
+            [
+                {
+                    "id": "custom",
+                    "name": "Custom",
+                    "api_type": "openai-compatible",
+                    "base_url": "https://api.example.com/v1",
+                    "models": [
+                        {
+                            "id": "demo-model",
+                            "context_window": 272000,
+                            "max_output_tokens": 32000,
+                            "reasoning_efforts": ["none", "high", "budget_16k"],
+                        }
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(providers[0]["models"][0]["reasoning_efforts"], ["none", "high", "budget_16k"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ModelSettingsStore(Path(tmp) / "custom-effort")
+            saved = store.save(
+                {
+                    "providers": providers,
+                    "model_config": {
+                        "default": {"model": "custom/demo-model", "reasoning_effort": "budget_16k"},
+                        "roles": {},
+                        "stages": {},
+                    },
+                }
+            )
+            self.assertEqual(saved["model_config"]["default"]["reasoning_effort"], "budget_16k")
+
+        for bad_effort in ("", "has space", "{env:SECRET}", "high;rm"):
+            with self.subTest(bad_effort=bad_effort), self.assertRaisesRegex(ValueError, "Invalid model reasoning efforts"):
+                validate_providers(
+                    [
+                        {
+                            "id": "custom",
+                            "name": "Custom",
+                            "api_type": "openai-compatible",
+                            "base_url": "https://api.example.com/v1",
+                            "models": [
+                                {
+                                    "id": "demo-model",
+                                    "context_window": 128000,
+                                    "max_output_tokens": 16384,
+                                    "reasoning_efforts": [bad_effort],
+                                }
+                            ],
+                        }
+                    ]
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
