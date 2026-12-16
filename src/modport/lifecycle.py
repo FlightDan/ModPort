@@ -931,12 +931,19 @@ def _resolve_recommendation_from_records(
 
     disabled_reason: str | None = None
     can_unblock = False
-    if sdk_status == "succeeded" or user_cancelled or superseded:
+    if user_cancelled or superseded:
         block_kind = "terminal"
-        disabled_reason = "succeeded" if sdk_status == "succeeded" else ("superseded" if superseded else "cancelled")
+        disabled_reason = "superseded" if superseded else "cancelled"
     elif hard_budget_stop:
         block_kind = "budget_exhausted"
         disabled_reason = "budget_or_quota_exhausted"
+    elif sdk_status == "succeeded":
+        if available_targets:
+            can_unblock = True
+            block_kind = "post_delivery_rework"
+        else:
+            block_kind = "terminal"
+            disabled_reason = "succeeded"
     elif has_research_wait:
         block_kind = "research_import_required"
         disabled_reason = "research_import_required"
@@ -1061,6 +1068,24 @@ def _resolve_recommendation_from_records(
         err_tid = err.get("ticket_id")
         if isinstance(err_tid, str) and err_tid in tickets_by_id and _is_active_reworkable(tickets_by_id[err_tid]):
             rec_tids = [err_tid]
+    if not rec_tids and sdk_status == "succeeded" and available_targets:
+        integrate_row = next(
+            (
+                t for t in reworkable_targets
+                if t.get("role") == "coder" and t.get("instance_key") == "__integrate__"
+            ),
+            None,
+        )
+        if integrate_row is not None:
+            rec_tids = [str(integrate_row["ticket_id"])]
+        else:
+            coder_rows = [t for t in reworkable_targets if t.get("role") == "coder"]
+            if coder_rows:
+                rec_tids = [str(coder_rows[-1]["ticket_id"])]
+            elif reworkable_targets:
+                rec_tids = [str(reworkable_targets[0]["ticket_id"])]
+            else:
+                rec_tids = [str(available_targets[0]["ticket_id"])]
 
     wait_inst = next(
         (str(wp.get("instructions")).strip() for wp in wait_payloads if isinstance(wp.get("instructions"), str) and str(wp.get("instructions")).strip()),
@@ -1071,7 +1096,7 @@ def _resolve_recommendation_from_records(
         None,
     )
 
-    if rec_instructions is None:
+    if rec_instructions is None and sdk_status != "succeeded":
         for candidate in (
             parked.get("instructions"),
             (parked.get("senior_escalation_audit") or {}).get("auditor_reason") if isinstance(parked.get("senior_escalation_audit"), Mapping) else None,
@@ -1326,13 +1351,14 @@ def submit_rework_or_unblock(
         eng = open_modport_workflow_engine(root, enable_dbos=False)
         try:
             store = eng.store
-            if store.get_run(run_id)["status"] not in {"succeeded", "cancelled"}:
+            if store.get_run(run_id)["status"] != "cancelled":
                 ensure_driver_workspace(header)
             with store.run_transaction(run_id, control=True):
                 cur = store.get_run(run_id)
                 epoch = store.get_reopen_epoch(run_id)
-                if cur["status"] in ("cancelled", "succeeded"):
-                    raise ValueError(f"{cur['status']} workflow run cannot be reopened")
+                if cur["status"] == "cancelled":
+                    raise ValueError("cancelled workflow run cannot be reopened")
+                is_succeeded_rework = cur["status"] == "succeeded"
                 if _hard_stop(cur):
                     raise ValueError("原有预算或配额已耗尽，无法继续返工或恢复")
                 open_waits = store.list_open_waits(run_id)
@@ -1377,11 +1403,16 @@ def submit_rework_or_unblock(
                     )
                     prior_inst = str(rec_info.get("recommended_instructions") or "").strip()
                     if resume_only:
+                        if is_succeeded_rework:
+                            raise ValueError("已完成的实例发起返工需要选择至少一个返工目标或重置阶段")
                         chosen_tids = []
                     elif target_ticket_ids is not None:
                         chosen_tids = _resolve_requested_targets(target_ticket_ids, tickets)
                     else:
                         chosen_tids = list(rec_info.get("recommended_targets") or ())
+
+                    if is_succeeded_rework and not chosen_tids:
+                        raise ValueError("已完成的实例没有可返工的目标任务，请选择具体的返工目标")
 
                     if len(chosen_tids) > 1 and not all(bool(tickets_by_id[t].get("reworkable")) for t in chosen_tids):
                         raise ValueError("多目标返工仅支持可返工的 Agent 任务（例如 coder / architect）")
@@ -1393,7 +1424,14 @@ def submit_rework_or_unblock(
                         final_instructions = user_inst or prior_inst
 
                     if chosen_tids and all(bool(tickets_by_id[t].get("reworkable")) for t in chosen_tids):
-                        res = eng.reopen_run(run_id, reason=eff_reason, reset_stage=None, release_waits=True, allow_cancelled=False)
+                        res = eng.reopen_run(
+                            run_id,
+                            reason=eff_reason,
+                            reset_stage=chosen_tids[0] if is_succeeded_rework else None,
+                            release_waits=True,
+                            allow_cancelled=False,
+                            max_rounds_delta=1 if is_succeeded_rework else 0,
+                        )
                         apply_unified_decision(
                             store,
                             run_id=run_id,
@@ -1412,8 +1450,14 @@ def submit_rework_or_unblock(
                         applied_action = "rework"
                     elif chosen_tids:
                         reopen_reason = f"{eff_reason}: {final_instructions}"[:500] if final_instructions else eff_reason
-                        res = eng.reopen_run(run_id, reason=reopen_reason, reset_stage=chosen_tids[0],
-                                             release_waits=True, allow_cancelled=False)
+                        res = eng.reopen_run(
+                            run_id,
+                            reason=reopen_reason,
+                            reset_stage=chosen_tids[0],
+                            release_waits=True,
+                            allow_cancelled=False,
+                            max_rounds_delta=1 if is_succeeded_rework else 0,
+                        )
                         applied_action = "reset_stage"
                     else:
                         reopen_reason = f"{eff_reason}: {final_instructions}"[:500] if final_instructions else eff_reason

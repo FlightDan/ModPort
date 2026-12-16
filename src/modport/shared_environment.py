@@ -663,7 +663,7 @@ def _enable_subreaper() -> None:
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.prctl(36, 1, 0, 0, 0) != 0:
             raise OSError(ctypes.get_errno(), "cannot establish shared command descendant containment")
-    elif os.name != "nt":
+    elif os.name != "nt" and sys.platform != "darwin":
         raise RuntimeError("shared command descendant containment is unavailable on this platform")
 
 

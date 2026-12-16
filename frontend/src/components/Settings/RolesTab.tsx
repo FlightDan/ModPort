@@ -1,4 +1,5 @@
 import { AlertCircle } from 'lucide-react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ModelConfig, ModelSelection, ProviderSpec } from '../../api/types';
 import {
@@ -24,6 +25,7 @@ export function RolesTab({
   onOpenStageOverrides: () => void;
 }) {
   const { t } = useTranslation();
+  const [defaultExpanded, setDefaultExpanded] = useState(false);
 
   const catalog = buildModelCatalog(providers);
   const invalidRefs = findInvalidModelRefs(modelConfig, providers);
@@ -34,10 +36,16 @@ export function RolesTab({
 
   function roleSelection(roleKey: string): ModelSelection {
     if (roleKey === 'default') return modelConfig.default;
-    return modelConfig.roles?.[roleKey] ?? modelConfig.default;
+    const explicit = modelConfig.roles?.[roleKey];
+    if (explicit) return explicit;
+    if (roleKey === 'subagent') return modelConfig.roles?.coder ?? modelConfig.default;
+    if (roleKey === 'contract_review' || roleKey === 'supervisor') {
+      return modelConfig.roles?.planner ?? modelConfig.default;
+    }
+    return modelConfig.default;
   }
 
-  function updateRole(roleKey: string, modelId: string, effort?: string) {
+  function buildUpdatedSelection(roleKey: string, modelId: string, effort?: string): ModelSelection {
     const entry = findCatalogEntry(catalog, modelId);
     const resolvedModel = entry ? entry.id : modelId;
     const allowed = entry?.efforts ?? ['none'];
@@ -45,20 +53,46 @@ export function RolesTab({
     const desiredEffort = effort ?? prev.reasoning_effort;
     const nextEffort =
       desiredEffort && allowed.includes(desiredEffort) ? desiredEffort : allowed[0] || 'none';
-    const candidateFallback = prev.fallback ?? validGlobalFallback;
+    const prevFallback =
+      prev.fallback && isValidSelectionBase(prev.fallback, catalog) ? prev.fallback : null;
+    const candidateFallback = prevFallback ?? validGlobalFallback;
     const keepFallback =
       candidateFallback &&
       !(
         canonicalizeModelId(candidateFallback.model) === canonicalizeModelId(resolvedModel) &&
         candidateFallback.reasoning_effort === nextEffort
       );
-    const nextSel: ModelSelection = {
+    return {
       model: resolvedModel,
       reasoning_effort: nextEffort,
       ...(keepFallback ? { fallback: candidateFallback } : {}),
     };
+  }
+
+  const coderSel = roleSelection('coder');
+  const defaultMatchesCoder =
+    canonicalizeModelId(modelConfig.default.model) === canonicalizeModelId(coderSel.model) &&
+    modelConfig.default.reasoning_effort === coderSel.reasoning_effort;
+  const isDefaultInheriting =
+    !defaultExpanded &&
+    defaultMatchesCoder &&
+    isValidSelectionBase(modelConfig.default, catalog);
+  const stageOverrideCount = Object.keys(modelConfig.stages ?? {}).length;
+
+  function updateRole(roleKey: string, modelId: string, effort?: string) {
+    const nextSel = buildUpdatedSelection(roleKey, modelId, effort);
     if (roleKey === 'default') {
-      onChangeModelConfig({ ...modelConfig, default: nextSel });
+      setDefaultExpanded(true);
+      const nextRoles = modelConfig.roles?.coder
+        ? modelConfig.roles
+        : { ...(modelConfig.roles ?? {}), coder: modelConfig.default };
+      onChangeModelConfig({ ...modelConfig, default: nextSel, roles: nextRoles });
+    } else if (roleKey === 'coder' && isDefaultInheriting) {
+      onChangeModelConfig({
+        ...modelConfig,
+        default: nextSel,
+        roles: { ...(modelConfig.roles ?? {}), coder: nextSel },
+      });
     } else {
       onChangeModelConfig({
         ...modelConfig,
@@ -67,9 +101,40 @@ export function RolesTab({
     }
   }
 
-  const subagentOverridden = Boolean(modelConfig.roles?.subagent);
-  const coderSel = roleSelection('coder');
-  const stageOverrideCount = Object.keys(modelConfig.stages ?? {}).length;
+  function inheritRole(
+    roleKey: 'subagent' | 'default' | 'contract_review' | 'supervisor',
+    syncFrom: 'coder' | 'planner',
+  ) {
+    if (roleKey === 'default') {
+      const sourceSel = roleSelection(syncFrom);
+      const nextSel = buildUpdatedSelection('default', sourceSel.model, sourceSel.reasoning_effort);
+      setDefaultExpanded(false);
+      if (
+        modelConfig.default.model !== nextSel.model ||
+        modelConfig.default.reasoning_effort !== nextSel.reasoning_effort ||
+        modelConfig.default.fallback?.model !== nextSel.fallback?.model ||
+        modelConfig.default.fallback?.reasoning_effort !== nextSel.fallback?.reasoning_effort
+      ) {
+        onChangeModelConfig({ ...modelConfig, default: nextSel });
+      }
+      return;
+    }
+    const nextRoles = { ...(modelConfig.roles ?? {}) };
+    delete nextRoles[roleKey];
+    onChangeModelConfig({ ...modelConfig, roles: nextRoles });
+  }
+
+  function overrideRole(
+    roleKey: 'subagent' | 'default' | 'contract_review' | 'supervisor',
+    syncFrom: 'coder' | 'planner',
+  ) {
+    if (roleKey === 'default') {
+      setDefaultExpanded(true);
+      return;
+    }
+    const sourceSel = roleSelection(syncFrom);
+    updateRole(roleKey, sourceSel.model, sourceSel.reasoning_effort);
+  }
 
   function applyGlobalFallback(modelId: string, effort?: string) {
     const entry = modelId ? findCatalogEntry(catalog, modelId) : undefined;
@@ -158,31 +223,43 @@ export function RolesTab({
     );
   }
 
-  function renderRoleRow(
-    roleKey: 'planner' | 'coder' | 'default' | 'contract_review' | 'supervisor' | 'summary',
-    syncFrom?: 'coder' | 'planner',
-  ) {
+  function renderRoleRow(roleKey: 'planner' | 'coder' | 'summary') {
     const sel = roleSelection(roleKey);
-    const sourceSel = syncFrom ? roleSelection(syncFrom) : null;
-    const explicitSel = roleKey === 'default' ? modelConfig.default : modelConfig.roles?.[roleKey];
-    const isSyncedToSource = Boolean(
-      sourceSel &&
-        explicitSel &&
-        canonicalizeModelId(explicitSel.model) === canonicalizeModelId(sourceSel.model) &&
-        explicitSel.reasoning_effort === sourceSel.reasoning_effort,
-    );
-    const canSyncFromSource = Boolean(
-      sourceSel && isValidSelectionBase(sourceSel, catalog) && !isSyncedToSource,
-    );
-
     return (
       <div
         key={roleKey}
         data-role={roleKey}
         className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_240px_140px] items-center gap-3 py-3.5"
       >
-        <div className={cn('min-w-0', syncFrom && 'flex items-center justify-between gap-3')}>
-          <div className={cn('min-w-0', syncFrom && 'flex-1')}>
+        <div className="min-w-0">
+          <div className="text-[13px] font-semibold text-ink-primary">
+            {t(`settings.roles.${roleKey}`)}
+          </div>
+          <div className="mt-0.5 text-[11.5px] text-ink-muted">
+            {t(`settings.roles.${roleKey}Desc`)}
+          </div>
+        </div>
+        {renderModelAndEffortSelects(roleKey, sel)}
+      </div>
+    );
+  }
+
+  function renderInheritableRoleRow(
+    roleKey: 'subagent' | 'default' | 'contract_review' | 'supervisor',
+    syncFrom: 'coder' | 'planner',
+  ) {
+    const sourceSel = roleSelection(syncFrom);
+    const isInheriting =
+      roleKey === 'default' ? isDefaultInheriting : !modelConfig.roles?.[roleKey];
+
+    if (isInheriting) {
+      return (
+        <div
+          key={roleKey}
+          data-role={roleKey}
+          className="py-3.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="min-w-0">
             <div className="text-[13px] font-semibold text-ink-primary">
               {t(`settings.roles.${roleKey}`)}
             </div>
@@ -190,18 +267,47 @@ export function RolesTab({
               {t(`settings.roles.${roleKey}Desc`)}
             </div>
           </div>
-          {syncFrom && sourceSel && (
-            <Button
-              size="sm"
-              className="shrink-0"
-              disabled={!canSyncFromSource}
-              onClick={() => updateRole(roleKey, sourceSel.model, sourceSel.reasoning_effort)}
-            >
-              {t(syncFrom === 'coder' ? 'settings.sameAsCoder' : 'settings.sameAsPlanner')}
+
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-mono text-[11.5px] text-ink-muted">
+              {t(syncFrom === 'coder' ? 'settings.inheritingCoder' : 'settings.inheritingPlanner', {
+                model: sourceSel.model,
+                effort: sourceSel.reasoning_effort,
+              })}
+            </span>
+            <Button size="sm" onClick={() => overrideRole(roleKey, syncFrom)}>
+              {t('settings.overrideModel')}
             </Button>
-          )}
+          </div>
         </div>
-        {renderModelAndEffortSelects(roleKey, sel)}
+      );
+    }
+
+    return (
+      <div
+        key={roleKey}
+        data-role={roleKey}
+        className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_240px_140px] items-center gap-3 py-3.5"
+      >
+        <div className="min-w-0 flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-semibold text-ink-primary">
+              {t(`settings.roles.${roleKey}`)}
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-ink-muted">
+              {t(`settings.roles.${roleKey}Desc`)}
+            </div>
+          </div>
+          <Button
+            size="sm"
+            className="shrink-0"
+            disabled={roleKey === 'default' && !isValidSelectionBase(sourceSel, catalog)}
+            onClick={() => inheritRole(roleKey, syncFrom)}
+          >
+            {t(syncFrom === 'coder' ? 'settings.sameAsCoder' : 'settings.sameAsPlanner')}
+          </Button>
+        </div>
+        {renderModelAndEffortSelects(roleKey, roleSelection(roleKey))}
       </div>
     );
   }
@@ -262,65 +368,8 @@ export function RolesTab({
         </div>
         <div className="divide-y divide-rule/60">
           {renderRoleRow('coder')}
-
-          {/* Subagent inherit or override */}
-          {!subagentOverridden ? (
-            <div data-role="subagent" className="py-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-ink-primary">
-                  {t('settings.roles.subagent')}
-                </div>
-                <div className="mt-0.5 text-[11.5px] text-ink-muted">
-                  {t('settings.roles.subagentDesc')}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="font-mono text-[11.5px] text-ink-muted">
-                  {t('settings.inheritingCoder', {
-                    model: coderSel.model,
-                    effort: coderSel.reasoning_effort,
-                  })}
-                </span>
-                <Button
-                  size="sm"
-                  onClick={() => updateRole('subagent', coderSel.model, coderSel.reasoning_effort)}
-                >
-                  {t('settings.overrideModel')}
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div
-              data-role="subagent"
-              className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_240px_140px] items-center gap-3 py-3.5"
-            >
-              <div className="min-w-0 flex items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-semibold text-ink-primary">
-                    {t('settings.roles.subagent')}
-                  </div>
-                  <div className="mt-0.5 text-[11.5px] text-ink-muted">
-                    {t('settings.roles.subagentDesc')}
-                  </div>
-                </div>
-                <Button
-                  size="sm"
-                  className="shrink-0"
-                  onClick={() => {
-                    const nextRoles = { ...(modelConfig.roles ?? {}) };
-                    delete nextRoles.subagent;
-                    onChangeModelConfig({ ...modelConfig, roles: nextRoles });
-                  }}
-                >
-                  {t('settings.sameAsCoder')}
-                </Button>
-              </div>
-              {renderModelAndEffortSelects('subagent', roleSelection('subagent'))}
-            </div>
-          )}
-
-          {renderRoleRow('default', 'coder')}
+          {renderInheritableRoleRow('subagent', 'coder')}
+          {renderInheritableRoleRow('default', 'coder')}
         </div>
       </section>
 
@@ -333,8 +382,8 @@ export function RolesTab({
           <span className="text-[11.5px] text-ink-muted">{t('settings.roleGroups.reviewDesc')}</span>
         </div>
         <div className="divide-y divide-rule/60">
-          {renderRoleRow('contract_review', 'planner')}
-          {renderRoleRow('supervisor', 'planner')}
+          {renderInheritableRoleRow('contract_review', 'planner')}
+          {renderInheritableRoleRow('supervisor', 'planner')}
           {renderRoleRow('summary')}
         </div>
       </section>

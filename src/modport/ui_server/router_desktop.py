@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Request, Response
 
 from .http_utils import (
+    MAX_BODY_CHAT,
     MAX_BODY_DEFAULT,
     MAX_BODY_WIKI,
     RequestBodyError,
@@ -34,6 +35,8 @@ from .schemas import (
     JavaInstallStartRequest,
     JavaInstallStartResponse,
     JavaInstallStatus,
+    LocalInstancesRequest,
+    LocalInstancesResponse,
     LocalJavaRequest,
     LocalJavaResponse,
     LocalSourceRequest,
@@ -54,10 +57,14 @@ from .schemas import (
     SetupRequest,
     SetupResponse,
     UsageSummaryResponse,
+    WikiDistillSessionResponse,
+    WikiDistillStartRequest,
     WikiDraftDetail,
     WikiDraftListResponse,
     WikiDraftUpdateRequest,
     WikiExportRequest,
+    WikiJsonSubmitRequest,
+    WikiJsonSubmitResponse,
     WikiSubmitRequest,
     WikiUpdateRequest,
 )
@@ -230,6 +237,16 @@ def build_desktop_router() -> APIRouter:
         return await _dispatch_desktop(request, "POST", "/api/local-java")
 
     @router.post(
+        "/api/local-instances",
+        openapi_extra=openapi_extra_for(
+            request_model=LocalInstancesRequest,
+            response_model=LocalInstancesResponse,
+        ),
+    )
+    async def register_local_instances(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/local-instances")
+
+    @router.post(
         "/api/repository",
         openapi_extra=openapi_extra_for(
             request_model=RepositoryInspectRequest,
@@ -291,6 +308,13 @@ def build_desktop_router() -> APIRouter:
         return await _dispatch_desktop(request, "POST", "/api/setup/java/clear-custom")
 
     @router.post(
+        "/api/setup/instances/clear-custom",
+        openapi_extra=openapi_extra_for(response_model=SetupResponse),
+    )
+    async def clear_custom_instances(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/setup/instances/clear-custom")
+
+    @router.post(
         "/api/runs/{run_id}/chat",
         openapi_extra=openapi_extra_for(
             request_model=ChatRequest,
@@ -298,7 +322,9 @@ def build_desktop_router() -> APIRouter:
         ),
     )
     async def send_chat(request: Request, run_id: str) -> Response:
-        return await _dispatch_desktop(request, "POST", f"/api/runs/{run_id}/chat")
+        return await _dispatch_desktop(
+            request, "POST", f"/api/runs/{run_id}/chat", max_body=MAX_BODY_CHAT
+        )
 
     @router.post(
         "/api/runs/{run_id}/cancel",
@@ -376,6 +402,42 @@ def build_desktop_router() -> APIRouter:
     async def update_wiki_draft(request: Request, draft_id: str) -> Response:
         return await _dispatch_desktop(
             request, "POST", f"/api/wiki/contributions/{draft_id}", max_body=MAX_BODY_WIKI
+        )
+
+    @router.get(
+        "/api/wiki/distill",
+        openapi_extra=openapi_extra_for(response_model=WikiDistillSessionResponse),
+    )
+    async def get_latest_wiki_distill(request: Request) -> Response:
+        return await _dispatch_desktop(request, "GET", "/api/wiki/distill")
+
+    @router.post(
+        "/api/wiki/distill",
+        openapi_extra=openapi_extra_for(
+            request_model=WikiDistillStartRequest,
+            response_model=WikiDistillSessionResponse,
+        ),
+    )
+    async def start_wiki_distill(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/wiki/distill")
+
+    @router.get(
+        "/api/wiki/distill/{session_id}",
+        openapi_extra=openapi_extra_for(response_model=WikiDistillSessionResponse),
+    )
+    async def get_wiki_distill_session(request: Request, session_id: str) -> Response:
+        return await _dispatch_desktop(request, "GET", f"/api/wiki/distill/{session_id}")
+
+    @router.post(
+        "/api/wiki/contributions/{draft_id}/submit-json",
+        openapi_extra=openapi_extra_for(
+            request_model=WikiJsonSubmitRequest,
+            response_model=WikiJsonSubmitResponse,
+        ),
+    )
+    async def submit_wiki_draft_json(request: Request, draft_id: str) -> Response:
+        return await _dispatch_desktop(
+            request, "POST", f"/api/wiki/contributions/{draft_id}/submit-json"
         )
 
     @router.post(

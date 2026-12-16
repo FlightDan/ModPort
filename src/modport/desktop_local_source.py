@@ -72,6 +72,13 @@ def _source_path(path, application_root):
     source = canonical
     if source == application or source in application.parents or application in source.parents:
         raise ValueError('源码目录不能与 ModPort 应用数据目录重叠。')
+    from .desktop_state import read_configured_instances_dir
+
+    configured_inst = read_configured_instances_dir(application)
+    if configured_inst is not None:
+        inst = Path(os.path.abspath(configured_inst))
+        if source == inst or source in inst.parents or inst in source.parents:
+            raise ValueError('源码目录不能与独立实例目录重叠。')
     broad = {Path(source.anchor), Path.home().absolute()}
     if os.name != 'nt':
         broad.update(Path(value) for value in ('/root', '/home', '/tmp', '/var', '/usr', '/etc', '/opt', '/mnt', '/media'))
@@ -127,7 +134,7 @@ def _git_process(cwd, controls, arguments, *, deadline, overrides=()):
     # Resolve before changing cwd so a relative PATH entry cannot select a
     # different executable from the untrusted project folder.
     executable = str(Path(executable).absolute())
-    settings = ('core.hooksPath=' + str(controls / 'no-hooks'), 'core.fsmonitor=false',
+    settings = ('core.longpaths=true', 'core.hooksPath=' + str(controls / 'no-hooks'), 'core.fsmonitor=false',
         'core.autocrlf=false', 'core.safecrlf=false', 'core.attributesFile=' + os.devnull,
         'core.untrackedCache=false', 'core.pager=', 'core.alternateRefsCommand=',
         'commit.gpgsign=false', 'tag.gpgsign=false', 'credential.helper=',
@@ -507,6 +514,13 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
     application = Path(application_root).expanduser().absolute()
     if destination == application or application in destination.parents or destination in application.parents:
         raise ValueError('迁移工作目录不能与 ModPort 应用数据目录重叠。')
+    from .desktop_state import read_configured_instances_dir
+
+    configured_inst = read_configured_instances_dir(application)
+    if configured_inst is not None:
+        inst = Path(configured_inst).expanduser().absolute()
+        if destination == inst or inst in destination.parents or destination in inst.parents:
+            raise ValueError('迁移工作目录不能与独立实例目录重叠。')
     if destination != source and (destination.exists() or destination.is_symlink()):
         raise ValueError('迁移工作目录已经存在；不会覆盖，请重新选择。')
     with tempfile.TemporaryDirectory(prefix='modport-workspace-') as temporary:

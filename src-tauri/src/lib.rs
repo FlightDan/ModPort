@@ -56,6 +56,23 @@ fn record_and_report_startup_error(data_root: Option<&Path>, error: &str) {
             );
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        let summary: String = error.chars().take(1800).collect();
+        let message = format!(
+            "ModPort failed to start:\n\n{summary}\n\nLog saved to:\n{}",
+            log_path.display()
+        );
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay alert \"ModPort Startup Error\" message (item 1 of argv) as critical\nend run",
+                "--",
+                &message,
+            ])
+            .status();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -95,6 +112,7 @@ pub fn run() {
             native::modport_set_language,
             native::modport_select_source_directory,
             native::modport_select_java_directory,
+            native::modport_select_instances_directory,
             native::modport_open_java_download_page,
             native::modport_open_workspace,
             native::modport_open_artifacts,

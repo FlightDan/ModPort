@@ -10,6 +10,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -250,7 +251,7 @@ def _run_mdk_compile_tasks(
     init_path = root / "artifacts" / "harness-wiring" / init_name
     init_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(init_path, init_text.encode("utf-8"))
-    init_arg = str(init_path.resolve()) if os.name == "nt" else f"/modport-wiring/{init_name}"
+    init_arg = str(init_path.resolve()) if (os.name == "nt" or sys.platform == "darwin") else f"/modport-wiring/{init_name}"
     workload = [
         "bash", "/workspace/gradlew", "--no-daemon", "--no-configuration-cache",
         "--init-script", init_arg, *tasks,

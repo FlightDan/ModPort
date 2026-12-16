@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 from .execution_budget import unlimited_budget_from_env
 from .model_policy import (
     CONTEXT_POLICY_ENV,
+    context_model_references,
     context_policy_environment,
     load_model_config,
     validate_model_config,
@@ -33,9 +34,51 @@ _PROVIDER_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
 _PRICE_KEY = re.compile(r"[a-z][a-z0-9_-]{0,47}/[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
 _HOST_RE = re.compile(r"[A-Za-z0-9.:_-]{1,128}\Z")
+_UTC_HM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$|^24:00$")
 REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 _REASONING_EFFORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}\Z")
 _KEY_ENV = re.compile(PROVIDER_KEY_PREFIX + r"(?:[0-9A-F]{2}){1,48}\Z")
+
+
+def _normalize_utc_hm(value: str) -> str:
+    cleaned = value.strip()
+    if not _UTC_HM_RE.fullmatch(cleaned):
+        raise ValueError("Invalid UTC time window (expected HH:MM)")
+    return "00:00" if cleaned == "24:00" else cleaned
+
+
+class _UtcTimeWindowSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start_utc: StrictStr
+    end_utc: StrictStr
+    weekdays: list[StrictInt] = Field(
+        default_factory=lambda: [1, 2, 3, 4, 5, 6, 7],
+        min_length=1,
+        max_length=7,
+    )
+
+    @field_validator("start_utc", "end_utc")
+    @classmethod
+    def _check_hm(cls, v: str) -> str:
+        return _normalize_utc_hm(v)
+
+    @field_validator("weekdays")
+    @classmethod
+    def _check_weekdays(cls, v: list[int]) -> list[int]:
+        if any(day < 1 or day > 7 for day in v):
+            raise ValueError("Invalid UTC off-peak weekday (expected 1..7)")
+        return sorted(set(v))
+
+
+class _ModelOffPeakPriceSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    windows: list[_UtcTimeWindowSpec] = Field(min_length=1, max_length=16)
+    input: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    cache_read: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    cache_write: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    output: float = Field(default=0.0, ge=0.0, le=100_000.0)
 
 
 class _ModelPriceTierSpec(BaseModel):
@@ -56,6 +99,7 @@ class _ModelPriceSpec(BaseModel):
     cache_write: float = Field(default=0.0, ge=0.0, le=100_000.0)
     output: float = Field(default=0.0, ge=0.0, le=100_000.0)
     tiers: list[_ModelPriceTierSpec] = Field(default_factory=list, max_length=16)
+    off_peak: _ModelOffPeakPriceSpec | None = None
 
     @field_validator("tiers")
     @classmethod
@@ -170,6 +214,7 @@ class _ProviderModelSpec(BaseModel):
     context_window: StrictInt = Field(ge=1, le=100_000_000)
     max_output_tokens: StrictInt = Field(ge=1)
     reasoning_efforts: list[StrictStr] = Field(max_length=16)
+    off_peak_pricing: StrictBool = False
 
     @field_validator("id")
     @classmethod
@@ -339,10 +384,20 @@ def _validate_selections(policy: dict[str, Any], providers: list[dict[str, Any]]
 
 
 def _defaults() -> dict[str, Any]:
-    from .opencode_provider import _PROXY_MODELS, managed_provider_config
+    from .opencode_provider import _PROXY_MODELS, managed_provider_config, resolve_model_id
 
+    policy = _validate_policy(load_model_config())
     catalog = managed_provider_config()
-    catalog.setdefault("openai", {"name": "OpenAI", "options": {"baseURL": "https://api.openai.com/v1"}, "models": _PROXY_MODELS})
+    referenced_providers = {
+        resolve_model_id(model_ref).partition("/")[0]
+        for model_ref in context_model_references(policy)
+    }
+    if "openai" in referenced_providers and "openai" not in catalog:
+        catalog["openai"] = {
+            "name": "OpenAI",
+            "options": {"baseURL": "https://api.openai.com/v1"},
+            "models": _PROXY_MODELS,
+        }
     providers = []
     for identifier, settings in catalog.items():
         models = [
@@ -371,7 +426,7 @@ def _defaults() -> dict[str, Any]:
         providers.append(row)
     return {
         "providers": validate_providers(providers, allow_keys=True),
-        "model_config": _validate_policy(load_model_config()),
+        "model_config": policy,
         "unlimited_budget": unlimited_budget_from_env(),
         "billing": default_billing(),
         "preferences": default_preferences(),

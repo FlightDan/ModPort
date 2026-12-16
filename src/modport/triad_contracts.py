@@ -256,7 +256,17 @@ DECISION_SCHEMA = _obj(
         "progress_metric": {"type": ["number", "null"]}, "data": {"type": ["object", "null"]},
     },
 )
-SUPERVISOR_INPUT_SCHEMA = _obj({}, opt={"kind": S_ANY, "ticket_id": S_ANY, "role": S_ANY, "error": {}, "message": S_ANY})
+SUPERVISOR_INPUT_SCHEMA = _obj(
+    {},
+    opt={
+        "kind": S_ANY,
+        "ticket_id": S_ANY,
+        "role": S_ANY,
+        "error": {},
+        "message": S_ANY,
+        "attachments": {"type": "array", "items": {"type": "object"}},
+    },
+)
 
 
 def build_cache_mounts_factory() -> tuple[BuildCacheMount, ...]:

@@ -185,6 +185,21 @@ button:not(:disabled) {
   }
 }
 
+@keyframes foundry-alert-bubble-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.foundry-alert-bubble-in {
+  animation: foundry-alert-bubble-in 220ms var(--ease-out);
+}
+
 @keyframes foundry-pulse-dot {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
@@ -312,6 +327,34 @@ button:not(:disabled) {
 @media (hover: hover) and (pointer: fine) {
   .foundry-popover-item:hover {
     background-color: var(--bg-hover);
+  }
+}
+
+.foundry-composer {
+  box-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.14);
+  transition:
+    border-color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out);
+}
+
+.foundry-composer:focus-within {
+  border-color: var(--accent-patina-rule);
+  box-shadow:
+    0 4px 18px -6px rgba(0, 0, 0, 0.18),
+    0 0 0 1px var(--accent-patina-rule);
+}
+
+.foundry-context-row {
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .foundry-context-row:not([data-active='true']):hover {
+    background-color: var(--bg-bench);
+    border-color: var(--border-strong);
   }
 }
 
@@ -516,6 +559,7 @@ button:not(:disabled) {
   .foundry-btn,
   .foundry-dialog-overlay,
   .foundry-dialog-content,
+  .foundry-alert-bubble-in,
   .status-dot-running,
   .foundry-progress-indeterminate,
   .react-flow__edge-path {
@@ -544,6 +588,10 @@ button:not(:disabled) {
   }
   .foundry-effort-chip:active:not(:disabled) {
     transform: none;
+  }
+  .foundry-composer,
+  .foundry-context-row {
+    transition-duration: 0.01ms !important;
   }
   .foundry-popover-up {
     transform: none;

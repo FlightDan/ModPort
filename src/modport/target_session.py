@@ -70,6 +70,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import re
 from urllib.parse import quote
 
@@ -201,7 +202,7 @@ def command(arguments, environment):
             else:
                 options.extend([option, str(directory)])
     if readonly_ws and not any(v.startswith('-Pmodport.sessionBuildDirectory=') for v in options):
-        fallback_dir = Path('/tmp/modport-session-build') / (scope if scope is not None else 'readonly')
+        fallback_dir = Path(tempfile.gettempdir()) / 'modport-session-build' / (scope if scope is not None else 'readonly')
         fallback_dir.mkdir(parents=True, exist_ok=True)
         options.append('-Pmodport.sessionBuildDirectory=' + str(fallback_dir))
     if environment.get('MODPORT_GRADLE_JDK_PATHS'):

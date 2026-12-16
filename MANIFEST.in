@@ -12,7 +12,7 @@ recursive-include src-tauri *.rs *.toml *.json *.png *.ico *.icns *.md *.lock
 prune src-tauri/target
 prune src-tauri/gen
 include scripts/build_source.py scripts/build_desktop.py scripts/export_openapi.py
-include scripts/lint_repo_invariants.py scripts/run_robustness.py
+include scripts/lint_repo_invariants.py scripts/run_robustness.py scripts/install_linux.sh
 include docs/README.md docs/WORKFLOW.md docs/EVIDENCE_PROTOCOL.md
 include docs/DESKTOP.md docs/BUILDING.md docs/WIKI_KNOWLEDGE.md
 global-exclude *.py[cod] .env .env.* *.pem *.key

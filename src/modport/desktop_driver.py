@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import shutil
 import signal
@@ -179,6 +180,15 @@ class PersistentSupervisor:
             raise RuntimeError((result.stderr or result.stdout or f"{argv[0]} failed")[-3000:].strip())
         return result.stdout
 
+    @staticmethod
+    def _launchd_label(instance_id: str) -> str:
+        return f"io.github.flightdan.modport.{instance_id}"
+
+    @staticmethod
+    def _launchd_domain() -> str:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        return f"gui/{uid}"
+
     def check(self) -> tuple[bool, str]:
         if self.platform == "Linux":
             if not shutil.which("systemctl"):
@@ -196,7 +206,15 @@ class PersistentSupervisor:
                 return True, "Windows Task Scheduler is available; native acceptance pending"
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 return False, str(error)
-        return False, "This desktop package supports Windows and Linux supervision"
+        if self.platform == "Darwin":
+            if not shutil.which("launchctl"):
+                return False, "macOS launchctl is unavailable"
+            try:
+                self._run(["launchctl", "print", self._launchd_domain()])
+                return True, "macOS launchd supervision is available; native acceptance pending"
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                return False, str(error)
+        return False, "This desktop package supports Linux, Windows, and macOS supervision"
 
     def command(self, instance_id: str) -> list[str]:
         self.state.get(instance_id)
@@ -224,6 +242,8 @@ class PersistentSupervisor:
             return {"kind": "systemd", "unit": f"modport-{instance_id}.service", "scope": "user" if self.user else "system"}
         if self.platform == "Windows":
             return {"kind": "task_scheduler", "task": f"ModPort-{instance_id}"}
+        if self.platform == "Darwin":
+            return {"kind": "launchd", "label": self._launchd_label(instance_id), "domain": self._launchd_domain()}
         raise RuntimeError("No durable supervisor for this platform")
 
     def _assert_not_cancelled(self, instance_id: str) -> None:
@@ -407,6 +427,36 @@ class PersistentSupervisor:
             self._run(["schtasks", "/Run", "/TN", task_name])
             value = self._wait_entry(instance_id, requested_at=requested_at)
             result.update({"driver_state": value["state"], "native_acceptance": "pending"})
+        elif self.platform == "Darwin":
+            from .platform_files import atomic_write
+
+            label = result["label"]
+            domain = result["domain"]
+            plist_path = supervision / f"{label}.plist"
+            log_path = str(self.state.run_dir(instance_id) / "desktop-driver.log")
+            plist_doc = {
+                "Label": label,
+                "ProgramArguments": list(argv),
+                "WorkingDirectory": str(self.state.root),
+                "RunAtLoad": True,
+                "StandardOutPath": log_path,
+                "StandardErrorPath": log_path,
+                "ProcessType": "Background",
+                "ThrottleInterval": 30,
+                "KeepAlive": {"SuccessfulExit": False},
+                "EnvironmentVariables": {
+                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                    "LANG": "en_US.UTF-8",
+                },
+            }
+            atomic_write(plist_path, plistlib.dumps(plist_doc, fmt=plistlib.FMT_XML))
+            try:
+                self._run(["launchctl", "bootout", f"{domain}/{label}"])
+            except RuntimeError:
+                pass
+            self._run(["launchctl", "bootstrap", domain, str(plist_path)])
+            value = self._wait_entry(instance_id, requested_at=requested_at)
+            result.update({"driver_state": value["state"], "native_acceptance": "pending"})
         else:
             raise RuntimeError("No durable supervisor for this platform")
         return result
@@ -496,6 +546,23 @@ class PersistentSupervisor:
                     "if ($task.GetInstances(0).Count -gt 0) { $task.Stop(0) }"
                 )
                 self._run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", code])
+        elif self.platform == "Darwin":
+            label = receipt["label"]
+            domain = receipt["domain"]
+            plist_path = self.state.root / "supervision" / f"{label}.plist"
+            if plist_path.exists() or registered.get("label") == label:
+                loaded = True
+                try:
+                    self._run(["launchctl", "print", f"{domain}/{label}"])
+                except RuntimeError:
+                    loaded = False
+                if loaded:
+                    try:
+                        self._run(["launchctl", "bootout", f"{domain}/{label}"])
+                    except RuntimeError as exc:
+                        msg = str(exc).lower()
+                        if "could not find service" not in msg and "no such process" not in msg:
+                            raise
         return {**receipt, "state": "stopped"}
 
     def _driver_stop_facts(self, unit: str) -> dict[str, str]:
@@ -597,6 +664,14 @@ class PersistentSupervisor:
             if (self.state.root / "supervision" / (task + ".xml")).exists() or registered.get("task") == task:
                 try:
                     self._run(["schtasks", "/Change", "/TN", task, "/DISABLE"])
+                except Exception:
+                    pass
+        elif self.platform == "Darwin":
+            label = self._launchd_label(instance_id)
+            domain = self._launchd_domain()
+            if (self.state.root / "supervision" / f"{label}.plist").exists() or registered.get("label") == label:
+                try:
+                    self._run(["launchctl", "bootout", f"{domain}/{label}"])
                 except Exception:
                     pass
 
@@ -1364,7 +1439,7 @@ def supervise_instance(data_root: str | Path, instance_id: str, *, poll_seconds:
 
 
 def _scheduler_exit_code(code: int, *, platform_name: str | None = None) -> int:
-    return 0 if code == 78 and (platform_name or platform.system()) == "Windows" else code
+    return 0 if code == 78 and (platform_name or platform.system()) in {"Windows", "Darwin"} else code
 
 
 def _result_marker(snapshot: Mapping[str, Any]) -> dict[str, Any]:

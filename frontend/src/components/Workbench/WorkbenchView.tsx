@@ -5,12 +5,15 @@ import type { BillingSettings, Capabilities, RunDetail } from '../../api/types';
 import { estimateRunCost, formatDuration, formatMoney, formatTokens } from '../../lib/format';
 import {
   RAIL_PHASES,
+  buildBootstrapNode0Task,
   computePhaseStates,
   defaultActivePhase,
   extractWorkbenchTasks,
+  isBootstrapPhaseVisible,
   isFaultState,
   isTerminalRunStatus,
-  type RailPhaseId,
+  type NormalizedTaskState,
+  type WorkbenchPhaseId,
   type WorkbenchTask,
 } from '../../lib/stageMap';
 import { DeliveryView } from '../Delivery/DeliveryView';
@@ -35,6 +38,7 @@ export function WorkbenchView({
   onContributeWiki,
   onOpenCancel,
   onOpenSupervisor,
+  onStartNewSupervisorChat,
 }: {
   run: RunDetail | null;
   billing: BillingSettings | null | undefined;
@@ -51,21 +55,50 @@ export function WorkbenchView({
   onContributeWiki: () => void;
   onOpenCancel: () => void;
   onOpenSupervisor: (task: WorkbenchTask | null) => void;
+  onStartNewSupervisorChat?: () => void;
 }) {
   const { t } = useTranslation();
   const [viewMode, setViewMode] = useState<'list' | 'dag'>('list');
-  const [selectedPhase, setSelectedPhase] = useState<RailPhaseId | null>(null);
+  const [selectedPhase, setSelectedPhase] = useState<WorkbenchPhaseId | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
-  const tasks = useMemo(() => extractWorkbenchTasks(run), [run]);
-  const phaseStates = useMemo(() => computePhaseStates(run, tasks), [run, tasks]);
-  const autoPhase = useMemo(() => defaultActivePhase(run, phaseStates), [run, phaseStates]);
+  const workflowTasks = useMemo(() => extractWorkbenchTasks(run), [run]);
+  const showBootstrap = useMemo(
+    () => isBootstrapPhaseVisible(run, workflowTasks),
+    [run, workflowTasks],
+  );
+  const node0Task = useMemo(() => {
+    if (!showBootstrap || !run) return null;
+    return buildBootstrapNode0Task(run, {
+      title: t('bootstrapStage.nodeTitle'),
+      objective: t('bootstrapStage.nodeObjective'),
+      fallbackDetail: t('bootstrapStage.waitingOutput'),
+    });
+  }, [run, showBootstrap, t]);
+
+  const tasks = useMemo(
+    () => (showBootstrap && node0Task ? [node0Task] : workflowTasks),
+    [node0Task, showBootstrap, workflowTasks],
+  );
+  const phaseStates = useMemo(() => computePhaseStates(run, workflowTasks), [run, workflowTasks]);
+  const autoPhase = useMemo<WorkbenchPhaseId>(
+    () => (showBootstrap ? 'bootstrap' : defaultActivePhase(run, phaseStates)),
+    [phaseStates, run, showBootstrap],
+  );
 
   // Reset phase selection when switching runs
   useEffect(() => {
     setSelectedPhase(null);
     setSelectedTaskId(null);
   }, [run?.id]);
+
+  // Automatically dismiss Stage 0 selection and step into Stage 1 once Node 0 completes
+  useEffect(() => {
+    if (!showBootstrap && selectedPhase === 'bootstrap') {
+      setSelectedPhase(null);
+      setSelectedTaskId(null);
+    }
+  }, [selectedPhase, showBootstrap]);
 
   // Jump to focused task when coming from Supervisor
   useEffect(() => {
@@ -109,11 +142,20 @@ export function WorkbenchView({
   }
 
   const runStatus = run.status || run.state || 'unknown';
-  const isTerminal = isTerminalRunStatus(runStatus);
+  const isTerminal = isTerminalRunStatus(runStatus) || runStatus === 'abandoned';
   const runTone =
-    runStatus === 'failed' || runStatus === 'blocked' || runStatus === 'interrupted'
+    runStatus === 'failed' ||
+    runStatus === 'blocked' ||
+    runStatus === 'interrupted' ||
+    runStatus === 'abandoned' ||
+    Boolean(showBootstrap && node0Task && isFaultState(node0Task.state))
       ? 'oxide'
-      : runStatus === 'running' || runStatus === 'succeeded'
+      : runStatus === 'running' ||
+          runStatus === 'succeeded' ||
+          runStatus === 'preparing' ||
+          runStatus === 'preparing_workspace' ||
+          runStatus === 'submitting' ||
+          runStatus === 'launching'
         ? 'patina'
         : 'neutral';
 
@@ -148,7 +190,17 @@ export function WorkbenchView({
               {srcVer || '?'} → {tgtVer || '?'}
             </span>
           )}
-          <StatusPill tone={runTone} dot pulse={runStatus === 'running'}>
+          <StatusPill
+            tone={runTone}
+            dot
+            pulse={
+              runStatus === 'running' ||
+              runStatus === 'preparing' ||
+              runStatus === 'preparing_workspace' ||
+              runStatus === 'submitting' ||
+              runStatus === 'launching'
+            }
+          >
             {t(`status.${runStatus}`, { defaultValue: runStatus })}
           </StatusPill>
           {showGameplayBadge && (
@@ -185,7 +237,8 @@ export function WorkbenchView({
               {t('workbench.openArtifacts')}
             </Button>
           ) : (
-            capabilities.rework_run && (
+            capabilities.rework_run &&
+            !showBootstrap && (
               <Button size="sm" onClick={() => onOpenRework(selectedTask)}>
                 {t('workbench.submitRework')}
               </Button>
@@ -210,19 +263,24 @@ export function WorkbenchView({
         </div>
       </header>
 
-      {/* 5-STAGE HORIZONTAL RAIL + VIEW SWITCH */}
+      {/* STAGE HORIZONTAL RAIL (with transient Stage 0 during initialization) + VIEW SWITCH */}
       <nav
         aria-label={t('stages.railAria')}
         className="flex flex-wrap items-center justify-between gap-2 border-b border-rule bg-canvas px-5 shrink-0"
       >
         <div className="flex items-center gap-1 overflow-x-auto">
-          {RAIL_PHASES.map((phase, idx) => {
-            const st = phaseStates[phase];
+          {(showBootstrap ? (['bootstrap', ...RAIL_PHASES] as const) : RAIL_PHASES).map((phase, idx) => {
+            const st: NormalizedTaskState =
+              phase === 'bootstrap' ? (node0Task?.state ?? 'running') : phaseStates[phase];
             const isCurrent = activePhase === phase;
             const fault = isFaultState(st);
             const done = st === 'completed';
             return (
-              <div key={phase} className="flex items-center">
+              <div
+                key={phase}
+                data-stage-phase={phase}
+                className="flex items-center"
+              >
                 {idx > 0 && <span className="mx-1.5 h-[1px] w-4 bg-rule shrink-0" />}
                 <button
                   type="button"
@@ -244,7 +302,9 @@ export function WorkbenchView({
                     <span
                       className={cn(
                         'inline-block h-1.5 w-1.5 rounded-full',
-                        st === 'running' ? 'bg-patina' : 'border border-ink-muted',
+                        st === 'running'
+                          ? 'bg-patina status-dot-running'
+                          : 'border border-ink-muted',
                       )}
                     />
                   )}
@@ -307,8 +367,7 @@ export function WorkbenchView({
           capabilities={capabilities}
           onOpenArtifact={onOpenArtifactViewer}
           onOpenArtifactsFolder={onOpenArtifacts}
-          onOpenSupervisor={() => onOpenSupervisor(null)}
-          onOpenRework={() => onOpenRework(selectedTask)}
+          onStartIssueRework={onStartNewSupervisorChat ?? (() => onOpenSupervisor(null))}
         />
       ) : (
         <div className="flex flex-1 flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">

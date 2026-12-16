@@ -12,8 +12,10 @@ from collections.abc import Sequence
 from email.parser import BytesParser
 import importlib.util
 import json
+import os
 from pathlib import Path, PurePosixPath
 import platform as host_platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -130,6 +132,59 @@ def _uv_command() -> list[str]:
     return [sys.executable, "-m", "uv"]
 
 
+_PLATFORM_SPECS: dict[str, dict[str, object]] = {
+    'windows': {
+        'bundle_dir': 'ModPort-windows-x64',
+        'uv_target': 'x86_64-pc-windows-msvc',
+        'python_archive': 'python-windows.zip',
+        'opencode_archive': 'opencode-windows.zip',
+        'is_macos': False,
+        'rust_target': 'x86_64-pc-windows-msvc',
+    },
+    'linux': {
+        'bundle_dir': 'ModPort-linux-x64',
+        'uv_target': 'x86_64-unknown-linux-gnu',
+        'python_archive': 'python-linux.tar.gz',
+        'opencode_archive': 'opencode-linux.tar.gz',
+        'is_macos': False,
+        'rust_target': 'x86_64-unknown-linux-gnu',
+    },
+    'macos-arm64': {
+        'bundle_dir': 'ModPort-macos-arm64',
+        'uv_target': 'aarch64-apple-darwin',
+        'python_archive': 'python-macos-arm64.tar.gz',
+        'opencode_archive': 'opencode-macos-arm64.tar.gz',
+        'is_macos': True,
+        'rust_target': 'aarch64-apple-darwin',
+    },
+    'macos-x64': {
+        'bundle_dir': 'ModPort-macos-x64',
+        'uv_target': 'x86_64-apple-darwin',
+        'python_archive': 'python-macos-x64.tar.gz',
+        'opencode_archive': 'opencode-macos-x64.tar.gz',
+        'is_macos': True,
+        'rust_target': 'x86_64-apple-darwin',
+    },
+}
+
+
+def _platform_spec(platform: str) -> dict[str, object]:
+    if platform not in _PLATFORM_SPECS:
+        raise ValueError(f'Unsupported desktop target platform: {platform}')
+    return _PLATFORM_SPECS[platform]
+
+
+def _host_platform_key() -> str | None:
+    if sys.platform == 'win32':
+        return 'windows'
+    if sys.platform.startswith('linux'):
+        return 'linux'
+    if sys.platform == 'darwin':
+        mach = host_platform.machine().lower()
+        return 'macos-arm64' if mach in {'arm64', 'aarch64'} else 'macos-x64'
+    return None
+
+
 def _install_runtime_requirements(
     requirements: Sequence[str],
     runtime: Path,
@@ -140,7 +195,7 @@ def _install_runtime_requirements(
 ) -> None:
     if not requirements:
         return
-    host = {"linux": "linux", "win32": "windows"}.get(sys.platform)
+    host = _host_platform_key()
     local_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     python_version = python_version or local_version
     native_arch = platform is None or host_platform.machine().lower() in {"x86_64", "amd64", "aarch64", "arm64"}
@@ -149,7 +204,7 @@ def _install_runtime_requirements(
     if is_native_local:
         install = [sys.executable, "-m", "pip", "install", "--ignore-installed"]
     else:
-        target = {"windows": "x86_64-pc-windows-msvc", "linux": "x86_64-unknown-linux-gnu"}[platform]
+        target = str(_platform_spec(str(platform))["uv_target"])
         install = [*_uv_command(), "pip", "install", "--python-platform", target,
                    "--python-version", python_version]
     if wheelhouse is not None:
@@ -226,6 +281,14 @@ def smoke_backend(python: Path, runtime: Path):
             "assert callable(create_app)",
             'assert Path(fastapi.__file__).resolve().is_relative_to(root)',
             'assert Path(uvicorn.__file__).resolve().is_relative_to(root)',
+        ])
+    if (runtime / "modport" / "tui" / "__init__.py").is_file() and (runtime / "textual").is_dir():
+        checks.extend([
+            "import textual, rich",
+            "from modport.tui.cli import main as _tui_main",
+            "assert callable(_tui_main)",
+            'assert Path(textual.__file__).resolve().is_relative_to(root)',
+            'assert Path(rich.__file__).resolve().is_relative_to(root)',
         ])
     if (runtime / "modport" / "jvm_ast.py").is_file():
         checks.extend([
@@ -313,37 +376,93 @@ def archive_bundle(bundle: Path, platform: str):
     return str(destination)
 
 
-def _install_tauri_shell(platform: str, root: Path, downloads: Path, bundle: Path, tauri_binary: Path | None) -> None:
+def _install_tauri_shell(platform: str, root: Path, downloads: Path, shell_dir: Path, tauri_binary: Path | None) -> None:
+    spec = _platform_spec(platform)
     target_name = 'ModPort.exe' if platform == 'windows' else 'ModPort'
+    shell_dir.mkdir(parents=True, exist_ok=True)
     if tauri_binary is not None:
         source = tauri_binary.expanduser().absolute()
         require_local_path(source, source.parent)
-        copy_file(source, bundle / target_name, root=source.parent)
+        copy_file(source, shell_dir / target_name, root=source.parent)
         if platform != 'windows':
-            (bundle / target_name).chmod(0o755)
+            (shell_dir / target_name).chmod(0o755)
         return
     archive_path = downloads / f'tauri-{platform}.zip'
     if archive_path.is_file():
         with zipfile.ZipFile(archive_path) as archive:
-            archive.extractall(bundle)
+            archive.extractall(shell_dir)
         raw_name = 'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
-        if (bundle / raw_name).is_file() and not (bundle / target_name).exists():
-            (bundle / raw_name).rename(bundle / target_name)
-        if platform != 'windows' and (bundle / target_name).is_file():
-            (bundle / target_name).chmod(0o755)
+        if (shell_dir / raw_name).is_file() and not (shell_dir / target_name).exists():
+            (shell_dir / raw_name).rename(shell_dir / target_name)
+        if platform != 'windows' and (shell_dir / target_name).is_file():
+            (shell_dir / target_name).chmod(0o755)
         return
-    default_bin = root / 'src-tauri' / 'target' / 'release' / (
-        'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
-    )
-    if default_bin.is_file():
-        copy_file(default_bin, bundle / target_name, root=root)
-        if platform != 'windows':
-            (bundle / target_name).chmod(0o755)
-        return
+    raw_name = 'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
+    candidates = [
+        root / 'src-tauri' / 'target' / str(spec['rust_target']) / 'release' / raw_name,
+        root / 'src-tauri' / 'target' / 'release' / raw_name,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            copy_file(candidate, shell_dir / target_name, root=root)
+            if platform != 'windows':
+                (shell_dir / target_name).chmod(0o755)
+            return
     raise FileNotFoundError(
         f'Tauri v2 shell binary missing for {platform}; build src-tauri first, '
         f'pass --tauri-binary PATH, or provide {archive_path}'
     )
+
+
+def _install_tui_launcher(platform: str, bundle: Path) -> None:
+    """Write a portable `modport-tui` launcher sharing the bundled isolated Python runtime."""
+    if platform == 'windows':
+        launcher = bundle / 'modport-tui.cmd'
+        launcher.write_text(
+            '@echo off\r\n'
+            '"%~dp0python\\python.exe" -I -m modport.tui %*\r\n',
+            encoding='utf-8',
+        )
+        return
+    rel_py = (
+        'ModPort.app/Contents/Resources/python/bin/python3'
+        if platform.startswith('macos')
+        else 'python/bin/python3'
+    )
+    launcher = bundle / 'modport-tui'
+    launcher.write_text(
+        '#!/usr/bin/env sh\n'
+        'set -eu\n'
+        'HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+        f'exec "$HERE/{rel_py}" -I -m modport.tui "$@"\n',
+        encoding='utf-8',
+    )
+    launcher.chmod(0o755)
+
+
+def _write_macos_app_metadata(app_bundle: Path, *, root: Path, application_version: str, identifier: str) -> None:
+    contents = app_bundle / 'Contents'
+    resources = contents / 'Resources'
+    resources.mkdir(parents=True, exist_ok=True)
+    icon_src = root / 'src-tauri' / 'icons' / 'icon.icns'
+    if icon_src.is_file():
+        copy_file(icon_src, resources / 'icon.icns', root=root)
+    info_plist = {
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleDisplayName': 'ModPort',
+        'CFBundleExecutable': 'ModPort',
+        'CFBundleIconFile': 'icon.icns',
+        'CFBundleIdentifier': identifier,
+        'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': 'ModPort',
+        'CFBundlePackageType': 'APPL',
+        'CFBundleShortVersionString': application_version,
+        'CFBundleVersion': application_version,
+        'LSMinimumSystemVersion': '11.0',
+        'NSHighResolutionCapable': True,
+        'NSSupportsAutomaticGraphicsSwitching': True,
+    }
+    (contents / 'Info.plist').write_bytes(plistlib.dumps(info_plist, fmt=plistlib.FMT_XML))
 
 
 def assemble(
@@ -356,6 +475,8 @@ def assemble(
     wheelhouse: Path | None = None,
     tauri_binary: Path | None = None,
 ):
+    spec = _platform_spec(platform)
+    is_macos = bool(spec['is_macos'])
     sdk_root = sdk_root.expanduser().absolute()
     if not (sdk_root / 'src' / 'dispatcher_sdk').is_dir():
         raise ValueError('SDK source is missing; place the finalized checkout in '
@@ -371,15 +492,32 @@ def assemble(
                  f'dispatcher_sdk-{sdk_version}-py3-none-any.whl').expanduser().absolute()
     tauri_conf_path = root / 'src-tauri' / 'tauri.conf.json'
     require_local_path(tauri_conf_path, root)
-    application_version = json.loads(tauri_conf_path.read_text(encoding='utf-8'))['version']
+    tauri_conf = json.loads(tauri_conf_path.read_text(encoding='utf-8'))
+    application_version = tauri_conf['version']
+    bundle_identifier = tauri_conf.get('identifier', 'io.github.flightdan.modport')
     downloads = root / 'build' / 'desktop' / 'downloads'
-    bundle = destination / ('ModPort-' + platform + '-x64')
+    bundle = destination / str(spec['bundle_dir'])
     if bundle.exists():
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
-    _install_tauri_shell(platform, root, downloads, bundle, tauri_binary)
-    runtime = bundle / 'runtime'
-    runtime.mkdir()
+    if is_macos:
+        app_bundle = bundle / 'ModPort.app'
+        shell_dir = app_bundle / 'Contents' / 'MacOS'
+        payload_root = app_bundle / 'Contents' / 'Resources'
+        payload_root.mkdir(parents=True, exist_ok=True)
+        _write_macos_app_metadata(
+            app_bundle,
+            root=root,
+            application_version=application_version,
+            identifier=bundle_identifier,
+        )
+    else:
+        shell_dir = bundle
+        payload_root = bundle
+    _install_tauri_shell(platform, root, downloads, shell_dir, tauri_binary)
+    _install_tui_launcher(platform, bundle)
+    runtime = payload_root / 'runtime'
+    runtime.mkdir(parents=True, exist_ok=True)
     copy_source_tree(root, 'src/modport', runtime / 'modport')
     app_requirements = [
         req for req in modport_project.get('dependencies', [])
@@ -402,48 +540,63 @@ def assemble(
         fields.append('Requires-Python: ' + modport_project['requires-python'])
     fields.extend('Requires-Dist: ' + requirement for requirement in modport_project.get('dependencies', []))
     (metadata / 'METADATA').write_text('\n'.join(fields) + '\n', encoding='utf-8')
-    tools = bundle / 'tools'
-    tools.mkdir()
+    tools = payload_root / 'tools'
+    tools.mkdir(parents=True, exist_ok=True)
     has_opencode = False
+    opencode_archive = downloads / str(spec['opencode_archive'])
     if platform == 'windows':
-        win_archive = downloads / 'opencode-windows.zip'
-        if win_archive.is_file():
-            with zipfile.ZipFile(win_archive) as archive:
+        if opencode_archive.is_file():
+            with zipfile.ZipFile(opencode_archive) as archive:
                 archive.extractall(tools)
             has_opencode = True
     else:
-        linux_archive = downloads / 'opencode-linux.tar.gz'
-        if linux_archive.is_file():
-            with tarfile.open(linux_archive) as archive:
+        if opencode_archive.is_file():
+            with tarfile.open(opencode_archive) as archive:
                 archive.extractall(tools, filter='data')
-            (tools / 'opencode').chmod(0o755)
+            if (tools / 'opencode').is_file():
+                (tools / 'opencode').chmod(0o755)
             has_opencode = True
-    licenses = bundle / 'licenses'
-    licenses.mkdir()
+    licenses = payload_root / 'licenses'
+    licenses.mkdir(parents=True, exist_ok=True)
     for name in ('LICENSE', 'NOTICE', 'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md'):
         copy_file(root / name, bundle / name, root=root)
+        if payload_root != bundle:
+            copy_file(root / name, payload_root / name, root=root)
     for name in ('LICENSE', 'NOTICE'):
         copy_file(sdk_root / name, licenses / ('dispatcher-sdk-' + name + '.txt'), root=sdk_root)
     opencode_license = downloads / 'opencode-LICENSE.txt'
     if opencode_license.is_file():
         copy_file(opencode_license, licenses / 'OpenCode-LICENSE.txt', root=root)
+    python_archive = downloads / str(spec['python_archive'])
     if platform == 'windows':
-        python = bundle / 'python'
+        python = payload_root / 'python'
         python.mkdir()
-        with zipfile.ZipFile(downloads / 'python-windows.zip') as archive:
+        with zipfile.ZipFile(python_archive) as archive:
             archive.extractall(python)
         # Embedded Python enables only the bundled source root and stdlib.
         (python / 'python313._pth').write_text('python313.zip\n.\n../runtime\n', encoding='utf-8')
     else:
-        with tarfile.open(downloads / 'python-linux.tar.gz') as archive:
-            archive.extractall(bundle, filter='data')
+        with tarfile.open(python_archive) as archive:
+            archive.extractall(payload_root, filter='data')
         # -I host MCP subprocesses need the bundled SDK without relying on env.
-        site = next((bundle / 'python' / 'lib').glob('python*/site-packages'))
+        site = next((payload_root / 'python' / 'lib').glob('python*/site-packages'))
         (site / 'modport-runtime.pth').write_text('../../../../runtime\n', encoding='utf-8')
-    if (sys.platform, platform) in {("linux", "linux"), ("win32", "windows")}:
-        interpreter = bundle / "python" / ("python.exe" if platform == "windows" else "bin/python3")
+    if _host_platform_key() == platform:
+        interpreter = payload_root / "python" / ("python.exe" if platform == "windows" else "bin/python3")
         smoke_backend(interpreter.absolute(), runtime)
     copy_file(root / 'docs' / 'DESKTOP.md', bundle / '使用说明.md', root=root)
+    if is_macos:
+        (bundle / '首次打开说明-macOS.txt').write_text(
+            'ModPort macOS 测试包首次打开说明\n'
+            '================================\n\n'
+            '本测试包采用 ad-hoc 签名（尚未经过 Apple 公证）。首次解压后如果 macOS 提示\n'
+            '“已损坏，无法打开”或“无法验证开发者”，请在终端进入本目录执行一次：\n\n'
+            '  xattr -cr ModPort.app\n\n'
+            '桌面版（GUI）：直接双击 ModPort.app（或将其拖入 /Applications 使用）。\n'
+            '终端版（TUI）：在本目录终端中直接运行 ./modport-tui（与桌面版共享同一数据目录）。\n'
+            '应用数据默认保存在 ~/.modport，启动日志位于 ~/.modport/logs/startup-error.log。\n',
+            encoding='utf-8',
+        )
     # Supply the exact editable sources and build instructions with the binaries.
     # Do not package local validation records, Run data or an unrelated SDK tree.
     source = bundle / 'source'
@@ -460,20 +613,29 @@ def assemble(
         'The runtime Python modules in `../runtime/` are also supplied as source.\n',
         encoding='utf-8',
     )
-    (bundle / 'build-info.json').write_text(json.dumps({
-        'application_version': application_version, 'workflow_version': workflow_version(root),
-        'modport_version': modport_project['version'], 'sdk_version': sdk_version,
-        'desktop_shell': 'tauri-v2', 'opencode_version': '1.19.6' if has_opencode else None,
-        'agent_runtime': 'DurableAgentRuntime', 'platform': platform,
+    build_info = {
+        'application_version': application_version,
+        'workflow_version': workflow_version(root),
+        'modport_version': modport_project['version'],
+        'sdk_version': sdk_version,
+        'desktop_shell': 'tauri-v2',
+        'opencode_version': '1.19.6' if has_opencode else None,
+        'agent_runtime': 'DurableAgentRuntime',
+        'platform': platform,
         'native_windows_acceptance': 'unverified' if platform == 'windows' else None,
-    }, indent=2) + '\n', encoding='utf-8')
+        'native_macos_acceptance': 'unverified' if is_macos else None,
+    }
+    build_info_text = json.dumps(build_info, indent=2) + '\n'
+    (bundle / 'build-info.json').write_text(build_info_text, encoding='utf-8')
+    if payload_root != bundle:
+        (payload_root / 'build-info.json').write_text(build_info_text, encoding='utf-8')
     archive = archive_bundle(bundle, platform)
     print(archive)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--platform', choices=('linux', 'windows', 'both'), default='both')
+    parser.add_argument('--platform', choices=('linux', 'windows', 'macos-arm64', 'macos-x64', 'both'), default='both')
     parser.add_argument('--sdk-root', type=Path,
                         help='official SDK release source (default: dispatcher-sdk/ in this checkout)')
     parser.add_argument('--sdk-wheel', type=Path,

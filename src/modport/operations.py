@@ -272,6 +272,7 @@ class MigrationOperations:
         parent: MigrationRun | None = None, budget_overrides: Any = None, budget_reason: str | None = None,
         dependency_cache: Any = None, artifact_handoff: str | Path | None = None,
         model_policy: Any = None, deadline_epoch: float | None = None,
+        progress_callback: Any = None,
     ) -> MigrationRun:
         from .skill_runtime import validate_requested_skills
 
@@ -331,10 +332,19 @@ class MigrationOperations:
             from .dependency_cache import validate_dependency_seed_location
             validate_dependency_seed_location(request.dependency_cache, root)
 
+        def _notify(step_id: str, text: str, state: str = "running") -> None:
+            if callable(progress_callback):
+                try:
+                    progress_callback(step_id, text, state)
+                except Exception:
+                    pass
+
         root.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".modport-submit-", dir=root.parent) as tmp_dir:
             tmp_root = Path(tmp_dir)
+            _notify("artifacts", "正在写入迁移规则清单、证据协议与客户端探针支持载荷…", "running")
             refs, handoff_metadata = self._prepare_submission_artifacts(tmp_root, request, artifact_handoff, handoff_manifest, packet, parent)
+            _notify("artifacts", f"已完成 {len(refs)} 项初始规则与探针支持载荷封存", "completed")
             effective_deadline = (
                 float(deadline_epoch)
                 if deadline_epoch is not None
@@ -361,6 +371,7 @@ class MigrationOperations:
             atomic_json(tmp_root / "run.json", header)
             atomic_json(tmp_root / "workflow-definition.json", definition)
             atomic_json(tmp_root / "request.json", request.to_dict())
+            _notify("git_store", "正在初始化 Dispatcher SDK 内部 Git 裸仓库 (git init --bare repo.git) 与状态库…", "running")
             engine = open_modport_workflow_engine(tmp_root, enable_dbos=False)
             try:
                 with engine.store.transaction():
@@ -369,6 +380,7 @@ class MigrationOperations:
                 engine.configure_run_budget(identifier, _budget_spec_from_header(header, now=now, deadline=effective_deadline), now=now)
             finally:
                 engine.close()
+            _notify("git_store", "已完成内部 GitStore 与工作流状态库初始化，正在落盘正式实例目录…", "running")
             with FileLock(root.parent / f".{root.name}.submit.lock"):
                 if root.exists():
                     if not root.is_dir() or any(root.iterdir()):
@@ -376,6 +388,7 @@ class MigrationOperations:
                     root.rmdir()
                 os.rename(tmp_root, root)
                 fsync_path(root.parent)
+            _notify("git_store", "内部 GitStore 裸仓库与正式实例目录已原子提交", "completed")
             state = read_run_snapshot_readonly(root, identifier)
         return MigrationRun(identifier, root, state)
 

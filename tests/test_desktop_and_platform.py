@@ -389,6 +389,8 @@ class DesktopLocalizationTests(unittest.TestCase):
             self.assertEqual(response['roles'][0]['id'], 'default')
             self.assertEqual(response['roles'][0]['label'], 'Default tasks' if locale == 'en' else '默认任务')
             checks = {check['id']: check for check in response['environment']['checks']}
+            self.assertNotIn('sdk', checks)
+            self.assertNotIn('agent_runtime', checks)
             self.assertEqual(checks['supervisor']['detail'], 'systemd persistent service supervision is available' if locale == 'en' else 'systemd 持久服务监督可用')
             self.assertEqual(checks['workspace']['label'], 'Separate instance directories' if locale == 'en' else '独立实例目录')
             self.assertEqual(checks['workspace']['action'], 'prepare_workspace')
@@ -1571,6 +1573,16 @@ class DesktopBudgetSettingsTests(unittest.TestCase):
                                     {"min_context_tokens": 272000, "input": 5.0, "cache_read": 0.5, "cache_write": 5.0, "output": 22.5},
                                     {"min_context_tokens": 128000, "input": 3.5, "cache_read": 0.35, "cache_write": 3.5, "output": 18.0},
                                 ],
+                                "off_peak": {
+                                    "windows": [
+                                        {"start_utc": "14:00", "end_utc": "24:00", "weekdays": [5, 1, 2, 3, 4]},
+                                        {"start_utc": "00:00", "end_utc": "00:00", "weekdays": [7, 6]},
+                                    ],
+                                    "input": 1.25,
+                                    "cache_read": 0.125,
+                                    "cache_write": 1.25,
+                                    "output": 7.5,
+                                },
                             }
                         },
                     },
@@ -1580,6 +1592,13 @@ class DesktopBudgetSettingsTests(unittest.TestCase):
                 self.assertEqual(
                     [t["min_context_tokens"] for t in saved_billing["billing"]["prices"]["openai/gpt-5.4"]["tiers"]],
                     [128000, 272000],
+                )
+                self.assertEqual(
+                    saved_billing["billing"]["prices"]["openai/gpt-5.4"]["off_peak"]["windows"],
+                    [
+                        {"start_utc": "14:00", "end_utc": "00:00", "weekdays": [1, 2, 3, 4, 5]},
+                        {"start_utc": "00:00", "end_utc": "00:00", "weekdays": [6, 7]},
+                    ],
                 )
 
                 saved_prefs = app.request("POST", "/api/preferences", {
@@ -1595,7 +1614,9 @@ class DesktopBudgetSettingsTests(unittest.TestCase):
                 # Preserved across ordinary model settings save and visible in bootstrap.
                 initial = ModelSettingsStore(root).read()
                 clean_providers = [{k: v for k, v in item.items() if k != "api_key_configured"} for item in initial["providers"]]
-                app.request("POST", "/api/model-settings", {"providers": clean_providers, "model_config": initial["model_config"]})
+                clean_providers[0]["models"][0]["off_peak_pricing"] = True
+                saved_ms = app.request("POST", "/api/model-settings", {"providers": clean_providers, "model_config": initial["model_config"]})
+                self.assertTrue(saved_ms["providers"][0]["models"][0]["off_peak_pricing"])
                 boot = app.request("GET", "/api/bootstrap")
                 self.assertEqual(boot["billing"]["currency"], "CNY")
                 self.assertEqual(boot["preferences"]["max_parallel_coders"], 4)
@@ -1615,6 +1636,22 @@ class DesktopBudgetSettingsTests(unittest.TestCase):
                                         {"min_context_tokens": 200000, "input": 5.0, "output": 22.5},
                                         {"min_context_tokens": 200000, "input": 6.0, "output": 25.0},
                                     ],
+                                }
+                            }
+                        }
+                    })
+                with self.assertRaises(ValueError):
+                    app.request("POST", "/api/billing-settings", {
+                        "billing": {
+                            "prices": {
+                                "openai/gpt-5.4": {
+                                    "input": 2.5,
+                                    "output": 15.0,
+                                    "off_peak": {
+                                        "windows": [{"start_utc": "25:00", "end_utc": "00:00", "weekdays": [1]}],
+                                        "input": 1.0,
+                                        "output": 5.0,
+                                    },
                                 }
                             }
                         }
@@ -2162,6 +2199,67 @@ class ProviderProbeErrorDetailTests(unittest.TestCase):
                         }
                     ]
                 )
+
+    def test_packaged_defaults_use_single_provider_and_inherited_role_resolution(self):
+        import modport
+        from modport.agent_runtime import build_spec_with_model_policy
+        from modport.desktop_model_settings import ModelSettingsStore
+        from modport.desktop_service import DesktopApplication
+        from modport.model_policy import resolve_model, resolve_role_selection
+
+        packaged_models = Path(modport.__file__).parent / "rules" / "models.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "packaged-defaults"
+            with patch.dict(os.environ, {"MODPORT_MODEL_CONFIG": str(packaged_models)}, clear=True):
+                store = ModelSettingsStore(root)
+                initial = store.read()
+                self.assertEqual([p["id"] for p in initial["providers"]], ["bailian"])
+                roles = initial["model_config"]["roles"]
+                self.assertNotIn("subagent", roles)
+                self.assertNotIn("contract_review", roles)
+                self.assertNotIn("supervisor", roles)
+                self.assertEqual(initial["model_config"]["default"], roles["coder"])
+
+                clean_providers = [
+                    {k: v for k, v in item.items() if k != "api_key_configured"}
+                    for item in initial["providers"]
+                ]
+                saved = store.save({"providers": clean_providers, "model_config": initial["model_config"]})
+                self.assertEqual([p["id"] for p in saved["providers"]], ["bailian"])
+
+                # Inherited roles dynamically follow planner / coder at runtime and in bootstrap.
+                split_policy = {
+                    "default": {"model": "bailian/deepseek-v4-flash-0731", "reasoning_effort": "low"},
+                    "roles": {
+                        "planner": {"model": "bailian/deepseek-v4-flash-0731", "reasoning_effort": "xhigh"},
+                        "coder": {"model": "bailian/deepseek-v4-flash-0731", "reasoning_effort": "low"},
+                        "summary": {"model": "bailian/deepseek-v4-flash-0731", "reasoning_effort": "medium"},
+                    },
+                    "stages": {},
+                }
+                self.assertEqual(resolve_model(split_policy, "planner"), ("bailian/deepseek-v4-flash-0731", "xhigh"))
+                self.assertEqual(resolve_model(split_policy, "contract_review"), ("bailian/deepseek-v4-flash-0731", "xhigh"))
+                self.assertEqual(resolve_model(split_policy, "code_review"), ("bailian/deepseek-v4-flash-0731", "xhigh"))
+                self.assertEqual(resolve_model(split_policy, "skill_review"), ("bailian/deepseek-v4-flash-0731", "xhigh"))
+                self.assertEqual(resolve_model(split_policy, "supervisor"), ("bailian/deepseek-v4-flash-0731", "xhigh"))
+                self.assertEqual(resolve_model(split_policy, "subagent"), ("bailian/deepseek-v4-flash-0731", "low"))
+                self.assertEqual(resolve_role_selection(split_policy, "supervisor")["reasoning_effort"], "xhigh")
+
+                spec = build_spec_with_model_policy(split_policy)
+                self.assertEqual(spec["agents"]["code_review"]["runtime"]["reasoning"], "xhigh")
+                self.assertEqual(spec["agents"]["skill_review"]["runtime"]["reasoning"], "xhigh")
+                self.assertEqual(spec["agents"]["supervisor"]["runtime"]["reasoning"], "xhigh")
+                self.assertEqual(spec["agents"]["coder"]["runtime"]["reasoning"], "low")
+                self.assertEqual(spec["agents"]["coder"]["runtime"]["compaction_reasoning"], "medium")
+
+                store.save({"providers": clean_providers, "model_config": split_policy})
+                app = DesktopApplication(root, operations=InertOperations(), supervisor=InertSupervisor())
+                with patch.object(app, "environment", return_value={"ready": True, "checks": []}):
+                    boot = app.request("GET", "/api/bootstrap")
+                by_role = {entry["id"]: entry["selection"] for entry in boot["roles"]}
+                self.assertEqual(by_role["contract_review"]["reasoning_effort"], "xhigh")
+                self.assertEqual(by_role["supervisor"]["reasoning_effort"], "xhigh")
+                self.assertEqual(by_role["subagent"]["reasoning_effort"], "low")
 
 
 if __name__ == '__main__':

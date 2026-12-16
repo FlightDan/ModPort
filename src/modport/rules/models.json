@@ -12,19 +12,7 @@
       "model": "bailian/deepseek-v4-flash-0731",
       "reasoning_effort": "xhigh"
     },
-    "supervisor": {
-      "model": "bailian/deepseek-v4-flash-0731",
-      "reasoning_effort": "xhigh"
-    },
-    "contract_review": {
-      "model": "bailian/deepseek-v4-flash-0731",
-      "reasoning_effort": "xhigh"
-    },
     "summary": {
-      "model": "bailian/deepseek-v4-flash-0731",
-      "reasoning_effort": "xhigh"
-    },
-    "subagent": {
       "model": "bailian/deepseek-v4-flash-0731",
       "reasoning_effort": "xhigh"
     }

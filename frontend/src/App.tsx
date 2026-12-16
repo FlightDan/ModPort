@@ -20,7 +20,14 @@ import {
 } from './components/Modals/AllModals';
 import { SettingsView, type SettingsTabId } from './components/Settings/SettingsView';
 import { MobileBar, SidebarRail, TopBanner, type ActiveView } from './components/Shell/SidebarRail';
-import { SupervisorView } from './components/Supervisor/SupervisorView';
+import {
+  DEFAULT_SUPERVISOR_THREAD_ID,
+  SupervisorView,
+  createSupervisorThreadId,
+  normalizeSupervisorThreadId,
+  seedChatAttachmentPreview,
+  type PendingChatImage,
+} from './components/Supervisor/SupervisorView';
 import { ThemeStudioDrawer } from './components/ThemeStudio/ThemeStudioDrawer';
 import { WorkbenchView } from './components/Workbench/WorkbenchView';
 import { applyLocale, type AppLocale } from './i18n';
@@ -78,6 +85,10 @@ export function App() {
   );
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [attachedNodes, setAttachedNodes] = useState<Record<string, string | null>>({});
+  const [attachedImagesMap, setAttachedImagesMap] = useState<Record<string, PendingChatImage[]>>({});
+  const [activeThreads, setActiveThreads] = useState<Record<string, string>>({});
+  const [draftThreads, setDraftThreads] = useState<Record<string, string[]>>({});
+  const [supervisorFocusNonce, setSupervisorFocusNonce] = useState(0);
   const [sendingChat, setSendingChat] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
@@ -95,6 +106,7 @@ export function App() {
   const [artifactError, setArtifactError] = useState<string | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [wikiOpen, setWikiOpen] = useState(false);
+  const [wikiDistillNonce, setWikiDistillNonce] = useState(0);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>(DEFAULT_UPDATE_STATUS);
   const [themeStudioOpen, setThemeStudioOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -353,32 +365,101 @@ export function App() {
     }
   }, [activeRunId, notify, t]);
 
-  const handleContributeWiki = useCallback(async () => {
-    if (!activeRunId) return;
-    try {
-      await api.exportWikiFindings(activeRunId);
-      notify('success', t('modals.wikiExported'));
-      setWikiOpen(true);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : String(err));
+  const handleContributeWiki = useCallback(() => {
+    setWikiOpen(true);
+    if (activeRunId) {
+      setWikiDistillNonce((n) => n + 1);
     }
-  }, [activeRunId, notify, t]);
+  }, [activeRunId]);
+
+  const activeRunLatestThreadId = useMemo(() => {
+    const msgs = activeRun?.messages ?? [];
+    if (msgs.length === 0) return DEFAULT_SUPERVISOR_THREAD_ID;
+    let latestTid = normalizeSupervisorThreadId(msgs[msgs.length - 1]?.thread_id);
+    let latestTs = -1;
+    for (const m of msgs) {
+      const ts = typeof m.created === 'number' ? m.created : 0;
+      if (ts >= latestTs) {
+        latestTs = ts;
+        latestTid = normalizeSupervisorThreadId(m.thread_id);
+      }
+    }
+    return latestTid;
+  }, [activeRun?.messages]);
+
+  const activeThreadIdForRun = useMemo(() => {
+    if (!activeRunId) return DEFAULT_SUPERVISOR_THREAD_ID;
+    return activeThreads[activeRunId] || activeRunLatestThreadId;
+  }, [activeRunId, activeRunLatestThreadId, activeThreads]);
+
+  const activeDraftKey = activeRunId ? `${activeRunId}::${activeThreadIdForRun}` : '';
+
+  const handleStartNewSupervisorChat = useCallback(
+    (runId: string) => {
+      const msgs = activeRun?.id === runId ? activeRun.messages ?? [] : [];
+      const usedThreadIds = new Set(msgs.map((m) => normalizeSupervisorThreadId(m.thread_id)));
+      const existingDrafts = draftThreads[runId] ?? [];
+      const reusableBlank = existingDrafts.find((tid) => !usedThreadIds.has(tid));
+      const targetThreadId =
+        reusableBlank ??
+        (usedThreadIds.size === 0 ? DEFAULT_SUPERVISOR_THREAD_ID : createSupervisorThreadId());
+      if (!reusableBlank && targetThreadId !== DEFAULT_SUPERVISOR_THREAD_ID) {
+        setDraftThreads((prev) => ({
+          ...prev,
+          [runId]: [...(prev[runId] ?? []), targetThreadId],
+        }));
+      }
+      setActiveThreads((prev) => ({ ...prev, [runId]: targetThreadId }));
+      setSupervisorFocusNonce((n) => n + 1);
+      setActiveView('supervisor');
+    },
+    [activeRun?.id, activeRun?.messages, draftThreads],
+  );
 
   const handleSendChat = useCallback(
-    async (content: string) => {
-      if (!activeRunId || sendingChat) return;
+    async (
+      content: string,
+      images?: PendingChatImage[],
+      explicitThreadId?: string,
+    ): Promise<boolean> => {
+      if (!activeRunId || sendingChat) return false;
+      const targetThreadId = normalizeSupervisorThreadId(explicitThreadId ?? activeThreadIdForRun);
       setSendingChat(true);
       try {
-        await api.sendChat(activeRunId, content);
+        const uploads =
+          images && images.length > 0
+            ? images.map((img) => ({
+                name: img.name,
+                mime_type: img.mime_type,
+                data_base64: img.data_base64,
+              }))
+            : undefined;
+        const resp = await api.sendChat(activeRunId, content, uploads, targetThreadId);
+        if (images && images.length > 0 && resp.attachments && resp.attachments.length > 0) {
+          resp.attachments.forEach((att, idx) => {
+            const localImg = images[idx];
+            if (localImg?.preview_url) {
+              seedChatAttachmentPreview(activeRunId, att.id, localImg.preview_url);
+            }
+          });
+        }
+        setDraftThreads((prev) => {
+          const cur = prev[activeRunId];
+          if (!cur || !cur.includes(targetThreadId)) return prev;
+          return { ...prev, [activeRunId]: cur.filter((id) => id !== targetThreadId) };
+        });
+        setActiveThreads((prev) => ({ ...prev, [activeRunId]: targetThreadId }));
         notify('success', t('supervisor.sent'));
         await refreshAll();
+        return true;
       } catch (err) {
         notify('error', err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         setSendingChat(false);
       }
     },
-    [activeRunId, notify, refreshAll, sendingChat, t],
+    [activeRunId, activeThreadIdForRun, notify, refreshAll, sendingChat, t],
   );
 
   const handleCheckUpdates = useCallback(async () => {
@@ -553,9 +634,15 @@ export function App() {
             onOpenCancel={() => setCancelOpen(true)}
             onOpenSupervisor={(task) => {
               if (activeRunId && task) {
-                setAttachedNodes((prev) => ({ ...prev, [activeRunId]: task.id }));
+                const key = `${activeRunId}::${activeThreadIdForRun}`;
+                setAttachedNodes((prev) => ({ ...prev, [key]: task.id }));
               }
               setActiveView('supervisor');
+            }}
+            onStartNewSupervisorChat={() => {
+              if (activeRunId) {
+                handleStartNewSupervisorChat(activeRunId);
+              }
             }}
           />
         )}
@@ -564,15 +651,32 @@ export function App() {
           <SupervisorView
             run={activeRun}
             capabilities={capabilities}
-            draftText={(activeRunId && chatDrafts[activeRunId]) || ''}
-            onChangeDraftText={(text) => {
+            globalModelConfig={bootstrap?.model_config ?? null}
+            activeThreadId={activeRunId ? activeThreadIdForRun : null}
+            draftThreadIds={(activeRunId && draftThreads[activeRunId]) || []}
+            onSelectThread={(tid) => {
               if (!activeRunId) return;
-              setChatDrafts((prev) => ({ ...prev, [activeRunId]: text }));
+              setActiveThreads((prev) => ({ ...prev, [activeRunId]: tid }));
             }}
-            attachedNodeId={(activeRunId && attachedNodes[activeRunId]) || null}
-            onChangeAttachedNodeId={(nodeId) => {
+            onNewThread={() => {
               if (!activeRunId) return;
-              setAttachedNodes((prev) => ({ ...prev, [activeRunId]: nodeId }));
+              handleStartNewSupervisorChat(activeRunId);
+            }}
+            autoFocusNonce={supervisorFocusNonce}
+            draftText={(activeDraftKey && chatDrafts[activeDraftKey]) || ''}
+            onChangeDraftText={(text) => {
+              if (!activeDraftKey) return;
+              setChatDrafts((prev) => ({ ...prev, [activeDraftKey]: text }));
+            }}
+            attachedNodeId={(activeDraftKey && attachedNodes[activeDraftKey]) || null}
+            onChangeAttachedNodeId={(nodeId) => {
+              if (!activeDraftKey) return;
+              setAttachedNodes((prev) => ({ ...prev, [activeDraftKey]: nodeId }));
+            }}
+            attachedImages={(activeDraftKey && attachedImagesMap[activeDraftKey]) || []}
+            onChangeAttachedImages={(imgs) => {
+              if (!activeDraftKey) return;
+              setAttachedImagesMap((prev) => ({ ...prev, [activeDraftKey]: imgs }));
             }}
             sending={sendingChat}
             onSend={handleSendChat}
@@ -583,6 +687,11 @@ export function App() {
               setActiveView('workbench');
             }}
             onOpenArtifact={(name) => void handleOpenArtifact(name)}
+            onOpenModelSettings={() => {
+              setSettingsTab('roles');
+              setActiveView('settings');
+            }}
+            onNotify={notify}
           />
         )}
 
@@ -593,7 +702,10 @@ export function App() {
             draft={launchpadDraft}
             javaInstall={effectiveJavaInstall}
             onUpdateDraft={(patch) => setLaunchpadDraft((prev) => ({ ...prev, ...patch }))}
-            onRunCreated={(newId) => {
+            onRunCreated={(newId, initialRun) => {
+              if (initialRun) {
+                queryClient.setQueryData(['run', newId, locale], initialRun);
+              }
               setLaunchpadDraft(
                 createInitialLaunchpadDraft(bootstrap?.defaults?.default_workspace_mode ?? 'git_worktree'),
               );
@@ -664,7 +776,13 @@ export function App() {
       )}
 
       {capabilities.wiki_contribute && (
-        <WikiModal open={wikiOpen} onOpenChange={setWikiOpen} onNotify={notify} />
+        <WikiModal
+          open={wikiOpen}
+          onOpenChange={setWikiOpen}
+          activeRunId={activeRunId}
+          autoDistillNonce={wikiDistillNonce}
+          onNotify={notify}
+        />
       )}
 
       {themeDrawerNode}

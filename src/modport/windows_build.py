@@ -76,7 +76,7 @@ The source path is navigation/provenance, not an added fingerprint gate.
                 candidate = destination / record['directory']
                 assert_no_reparse(candidate)
                 return candidate
-        name = kind + '-' + uuid4().hex
+        name = kind + '-' + uuid4().hex[:8]
         candidate = destination / name
         def copy(directory, target):
             assert_no_reparse(directory)
@@ -266,7 +266,7 @@ def build_command(root, worktree, args, *, cache_name, java_home=None,
     if timeout_seconds is None:
         deadline = opts.get('deadline_epoch') if isinstance(opts, dict) else None
         timeout_seconds = max(0.05, float(deadline) - time.time()) if isinstance(deadline, (float, int)) else 1800.0
-    private = root / 'toolchains' / 'windows-sandboxes' / uuid4().hex
+    private = root / 'toolchains' / 'windows-sandboxes' / uuid4().hex[:12]
     private.mkdir(parents=True)
     spec = WindowsSandboxSpec(argv, worktree, private, mounts,
         environment=extra_environment, java_home=java_home)

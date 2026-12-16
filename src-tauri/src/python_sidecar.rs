@@ -135,8 +135,18 @@ impl PythonSidecar {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .ok_or_else(|| "Cannot resolve executable directory".to_string())?;
 
-        // Packaged portable layout: <bundle>/runtime/modport + <bundle>/python/...
-        for candidate_root in [&exe_dir, exe_dir.parent().unwrap_or(&exe_dir)] {
+        // Packaged portable layout:
+        // - Linux/Windows: <bundle>/runtime/modport + <bundle>/python/...
+        // - macOS .app bundle: ModPort.app/Contents/Resources/runtime/modport (or Contents/runtime/modport)
+        let mut candidate_roots: Vec<PathBuf> = vec![exe_dir.clone()];
+        if let Some(parent) = exe_dir.parent() {
+            candidate_roots.push(parent.join("Resources"));
+            candidate_roots.push(parent.to_path_buf());
+            if let Some(app_parent) = parent.parent().and_then(|p| p.parent()) {
+                candidate_roots.push(app_parent.to_path_buf());
+            }
+        }
+        for candidate_root in candidate_roots {
             let runtime_modport = candidate_root.join("runtime").join("modport");
             if runtime_modport.is_dir() {
                 let python = if cfg!(windows) {
@@ -147,7 +157,7 @@ impl PythonSidecar {
                 return Ok((
                     python,
                     candidate_root.join("runtime"),
-                    candidate_root.to_path_buf(),
+                    candidate_root,
                     true,
                 ));
             }
@@ -220,15 +230,29 @@ impl PythonSidecar {
 
         if packaged {
             let tools_dir = work_dir.join("tools");
+            let old_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths: Vec<PathBuf> = Vec::new();
             if tools_dir.is_dir() {
-                let old_path = std::env::var_os("PATH").unwrap_or_default();
-                let mut paths = vec![tools_dir.clone()];
-                paths.extend(std::env::split_paths(&old_path));
-                if let Ok(joined) = std::env::join_paths(paths) {
-                    cmd.env("PATH", joined);
-                }
+                paths.push(tools_dir.clone());
                 let oc_name = if cfg!(windows) { "opencode.exe" } else { "opencode" };
-                cmd.env("MODPORT_OPENCODE_BIN", tools_dir.join(oc_name));
+                let oc_path = tools_dir.join(oc_name);
+                if oc_path.is_file() {
+                    cmd.env("MODPORT_OPENCODE_BIN", oc_path);
+                }
+            }
+            paths.extend(std::env::split_paths(&old_path));
+            #[cfg(target_os = "macos")]
+            {
+                // macOS GUI apps launched from Finder receive only /usr/bin:/bin:/usr/sbin:/sbin.
+                for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                    let p = PathBuf::from(extra);
+                    if !paths.iter().any(|existing| existing == &p) {
+                        paths.push(p);
+                    }
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
             }
         }
 
@@ -400,6 +424,129 @@ impl PythonSidecar {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn resolve_windows_short_root(
+        user_profile: Option<&Path>,
+        local_appdata: Option<&Path>,
+        legacy_roaming: &Path,
+    ) -> PathBuf {
+        if let Some(profile) = user_profile {
+            if profile.is_absolute() {
+                return profile.join(".modport");
+            }
+        }
+        if let Some(local) = local_appdata {
+            if local.is_absolute() {
+                return local.join("ModPort");
+            }
+        }
+        legacy_roaming.to_path_buf()
+    }
+
+    /// Copy non-symlink lightweight user settings (API provider configs, UI locale, custom JDK binding)
+    /// and atomically relocate already-downloaded portable JDKs from legacy Windows Roaming AppData
+    /// (`AppData\Roaming\io.github.flightdan.modport`) into the short `%USERPROFILE%\.modport` root.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn migrate_legacy_windows_data_root(legacy_roaming: &Path, short_root: &Path) {
+        if legacy_roaming == short_root {
+            return;
+        }
+        let Ok(legacy_meta) = std::fs::symlink_metadata(legacy_roaming) else {
+            return;
+        };
+        if legacy_meta.file_type().is_symlink() || !legacy_meta.is_dir() {
+            return;
+        }
+        if std::fs::create_dir_all(short_root).is_err() {
+            return;
+        }
+
+        // 1. Copy single JSON config files if absent in short_root
+        for rel in [
+            Path::new("ui-settings.json"),
+            Path::new("instances-config.json"),
+            Path::new("toolchains").join("java-config.json").as_path(),
+        ] {
+            let src = legacy_roaming.join(rel);
+            let dst = short_root.join(rel);
+            if dst.exists() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&src) {
+                if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 256 * 1024 {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(&src, &dst);
+                }
+            }
+        }
+
+        // 2. Copy model-settings directory files (API provider configs & keys) if absent in short_root
+        let legacy_ms = legacy_roaming.join("model-settings");
+        let short_ms = short_root.join("model-settings");
+        if !short_ms.exists() {
+            if let Ok(ms_meta) = std::fs::symlink_metadata(&legacy_ms) {
+                if !ms_meta.file_type().is_symlink() && ms_meta.is_dir() {
+                    if std::fs::create_dir_all(&short_ms).is_ok() {
+                        if let Ok(entries) = std::fs::read_dir(&legacy_ms) {
+                            for entry in entries.flatten() {
+                                let p = entry.path();
+                                if let Ok(fmeta) = std::fs::symlink_metadata(&p) {
+                                    if !fmeta.file_type().is_symlink()
+                                        && fmeta.is_file()
+                                        && fmeta.len() <= 1024 * 1024
+                                    {
+                                        let _ = std::fs::copy(&p, short_ms.join(entry.file_name()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Relocate already-downloaded portable JDKs (`toolchains/jdks/*` -> `jdks/*`) via O(1) same-volume rename
+        let legacy_jdks = legacy_roaming.join("toolchains").join("jdks");
+        if let Ok(jmeta) = std::fs::symlink_metadata(&legacy_jdks) {
+            if !jmeta.file_type().is_symlink() && jmeta.is_dir() {
+                let short_jdks = short_root.join("jdks");
+                if std::fs::create_dir_all(&short_jdks).is_ok() {
+                    if let Ok(entries) = std::fs::read_dir(&legacy_jdks) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            let name_str = name.to_string_lossy();
+                            if name_str.starts_with('.') {
+                                continue;
+                            }
+                            let src_jdk = entry.path();
+                            let dst_jdk = short_jdks.join(&name);
+                            if dst_jdk.exists() {
+                                continue;
+                            }
+                            if let Ok(dmeta) = std::fs::symlink_metadata(&src_jdk) {
+                                if !dmeta.file_type().is_symlink() && dmeta.is_dir() {
+                                    let _ = std::fs::rename(&src_jdk, &dst_jdk);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn resolve_macos_short_root(home: Option<&Path>, app_default: &Path) -> PathBuf {
+        if let Some(h) = home {
+            if h.is_absolute() {
+                return h.join(".modport");
+            }
+        }
+        app_default.to_path_buf()
+    }
+
     pub fn resolve_data_root(app_default: PathBuf) -> Result<PathBuf, String> {
         if let Some(override_root) = std::env::var_os("MODPORT_DESKTOP_DATA_ROOT") {
             let p = PathBuf::from(override_root);
@@ -408,7 +555,27 @@ impl PythonSidecar {
             }
             return Ok(p);
         }
-        Ok(app_default)
+        #[cfg(windows)]
+        {
+            let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            let short_root = Self::resolve_windows_short_root(
+                profile.as_deref(),
+                local.as_deref(),
+                &app_default,
+            );
+            Self::migrate_legacy_windows_data_root(&app_default, &short_root);
+            return Ok(short_root);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            return Ok(Self::resolve_macos_short_root(home.as_deref(), &app_default));
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            Ok(app_default)
+        }
     }
 
     pub fn is_valid_instance_id(id: &str) -> bool {
@@ -418,15 +585,45 @@ impl PythonSidecar {
         id[8..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
-    pub fn artifacts_dir(&self, instance_id: &str) -> Result<PathBuf, String> {
+    pub fn artifacts_dir(&self, instance_id: &str, hinted_dir: Option<&str>) -> Result<PathBuf, String> {
         if !Self::is_valid_instance_id(instance_id) {
             return Err("Invalid instance ID".to_string());
         }
-        let dir = self.data_root.join("instances").join(instance_id).join("artifacts");
-        if !Path::new(&dir).is_dir() {
-            return Err("Artifacts directory is not available yet".to_string());
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(raw) = hinted_dir {
+            let pb = PathBuf::from(raw);
+            if pb.is_absolute()
+                && pb.file_name().and_then(|s| s.to_str()) == Some("artifacts")
+                && pb.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some(instance_id)
+            {
+                candidates.push(pb);
+            }
         }
-        Ok(dir)
+        let cfg_path = self.data_root.join("instances-config.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&cfg_path) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 16384 {
+                if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(inst_dir) = doc.get("instances_dir").and_then(|v| v.as_str()) {
+                            let base = PathBuf::from(inst_dir);
+                            if base.is_absolute() {
+                                candidates.push(base.join(instance_id).join("artifacts"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        candidates.push(self.data_root.join("instances").join(instance_id).join("artifacts"));
+
+        for dir in candidates {
+            if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    return Ok(dir);
+                }
+            }
+        }
+        Err("Artifacts directory is not available yet".to_string())
     }
 }
 
@@ -515,5 +712,54 @@ mod tests {
         sidecar.drain_and_shutdown(Duration::from_secs(5)).await;
         assert_eq!(sidecar.request_exit(), ExitDecision::Proceed);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_short_root_and_legacy_migration_and_custom_artifacts_dir() {
+        let tmp = std::env::temp_dir().join(format!("modport-win-mig-{}", uuid::Uuid::new_v4()));
+        let profile = tmp.join("user-home");
+        let legacy = tmp.join("roaming-io-github-flightdan-modport");
+        std::fs::create_dir_all(legacy.join("model-settings")).unwrap();
+        std::fs::create_dir_all(legacy.join("toolchains").join("jdks").join("temurin-21").join("bin")).unwrap();
+        std::fs::write(legacy.join("ui-settings.json"), r#"{"language":"zh-CN"}"#).unwrap();
+        std::fs::write(legacy.join("model-settings").join("providers.json"), r#"{"ok":true}"#).unwrap();
+        std::fs::write(legacy.join("toolchains").join("jdks").join("temurin-21").join("bin").join("java"), "bin").unwrap();
+
+        let short = PythonSidecar::resolve_windows_short_root(Some(&profile), None, &legacy);
+        assert_eq!(short, profile.join(".modport"));
+        PythonSidecar::migrate_legacy_windows_data_root(&legacy, &short);
+
+        assert!(short.join("ui-settings.json").is_file());
+        assert!(short.join("model-settings").join("providers.json").is_file());
+        assert!(short.join("jdks").join("temurin-21").join("bin").join("java").is_file());
+
+        // Custom instances directory artifacts lookup
+        let custom_inst = tmp.join("short-runs");
+        let inst_id = "desktop-0123456789abcdef0123456789abcdef";
+        let custom_art = custom_inst.join(inst_id).join("artifacts");
+        std::fs::create_dir_all(&custom_art).unwrap();
+        std::fs::write(
+            short.join("instances-config.json"),
+            serde_json::to_string(&serde_json::json!({ "instances_dir": custom_inst })).unwrap(),
+        )
+        .unwrap();
+
+        let sidecar = PythonSidecar::new(short);
+        assert_eq!(sidecar.artifacts_dir(inst_id, None).unwrap(), custom_art);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn macos_short_root_avoids_spaces_in_application_support() {
+        let home = PathBuf::from("/Users/tester");
+        let app_default = PathBuf::from("/Users/tester/Library/Application Support/io.github.flightdan.modport");
+        assert_eq!(
+            PythonSidecar::resolve_macos_short_root(Some(&home), &app_default),
+            PathBuf::from("/Users/tester/.modport")
+        );
+        assert_eq!(
+            PythonSidecar::resolve_macos_short_root(None, &app_default),
+            app_default
+        );
     }
 }

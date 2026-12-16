@@ -14,7 +14,7 @@ from modport import desktop_state, lifecycle
 from modport.desktop_driver import DesktopWatchdog, _publish_worker_terminal
 from modport.desktop_service import DesktopApplication
 from modport.desktop_state import DesktopState, publish_snapshot
-from modport.desktop_supervisor import process_queued_desktop_chat
+from modport.desktop_supervisor import process_ondemand_desktop_chat, process_queued_desktop_chat
 from modport.evidence import atomic_json
 from modport.model_policy import load_model_config
 from modport.native_projection import read_run_snapshot_readonly
@@ -373,3 +373,189 @@ class AtomicDesktopTests(unittest.TestCase):
         self.assertEqual("dead_driver_restarted", resumed_step["reason"])
         self.assertEqual(0, resumed_step["zero_progress_crashes"])
         launch.assert_called_once_with(instance)
+
+    def test_async_create_run_streams_stage0_bootstrap_and_reconciles_orphaned_submitting(self):
+        import time
+        from modport.operations import MigrationOperations
+
+        entered_submit, release_submit = Event(), Event()
+        real_ops = MigrationOperations()
+        real_submit = real_ops.submit
+
+        def gated_submit(request, **kwargs):
+            cb = kwargs.get("progress_callback")
+            if callable(cb):
+                cb("git_store", "正在初始化 Dispatcher SDK 内部 Git 裸仓库 (git init --bare repo.git) 与状态库…", "running")
+            entered_submit.set()
+            self.assertTrue(release_submit.wait(10))
+            return real_submit(request, **kwargs)
+
+        self.app.operations = Mock(wraps=real_ops)
+        self.app.operations.submit.side_effect = gated_submit
+
+        async_body = {**self.body, "operation_id": uuid.uuid4().hex, "async_submit": True}
+        created = self.app.create_run(async_body)
+        instance_id = created["id"]
+        self.assertIn(created["status"], {"preparing", "submitting"})
+
+        self.assertTrue(entered_submit.wait(5))
+        mid_status = self.app.state.status(instance_id)
+        self.assertEqual(mid_status["status"], "submitting")
+        self.assertEqual(mid_status["request"]["source_minecraft"], "1.20.1")
+        self.assertTrue(mid_status["bootstrap"]["active"])
+        log_texts = [entry["text"] for entry in mid_status["bootstrap"]["logs"]]
+        self.assertTrue(any("git init --bare repo.git" in txt for txt in log_texts))
+
+        release_submit.set()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if self.app.state.get(instance_id)["phase"] == "ready":
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.app.state.get(instance_id)["phase"], "ready")
+        self.app.supervisor.launch.assert_called_once()
+
+        # Verify startup reconciliation abandons unlocked orphaned submitting instance without run.json
+        orphan_id = "desktop-" + "e" * 32
+        orphan_op = uuid.uuid4().hex
+        ws_dir = self.base / "orphan-ws"
+        ws_dir.mkdir()
+        self.app.state.begin_creation(
+            orphan_op,
+            "{}",
+            orphan_id,
+            "Orphaned",
+            {"notice": None, "request": self.body, "path": str(ws_dir), "workspace_mode": "direct", "branch": None},
+            ws_dir,
+        )
+        self.app.state.set_phase(orphan_id, "submitting")
+        reconciled = self.app.reconcile_incomplete_creations()
+        self.assertIn(orphan_id, reconciled["abandoned"])
+        self.assertEqual(self.app.state.get(orphan_id)["phase"], "abandoned")
+        orphan_status = self.app.state.status(orphan_id)
+        self.assertFalse(orphan_status["bootstrap"]["active"])
+        self.assertIn("未完成", orphan_status["error"])
+        with self.app.state.transaction() as db:
+            res_cnt = db.execute("SELECT COUNT(*) FROM workspace_reservations WHERE instance=?", (orphan_id,)).fetchone()[0]
+        self.assertEqual(res_cnt, 0)
+
+    def test_post_delivery_ondemand_supervisor_chat_threads_and_rework(self):
+        import time
+
+        store, instance, root, header = self.fixture()
+        eng = open_modport_workflow_engine(root, enable_dbos=False)
+        try:
+            eng.store.register_or_invalidate_ticket(
+                run_id=instance, ticket_id="root/coder[__integrate__]", scope_path="root",
+                role="coder", instance_key="__integrate__", kind="stage", reworkable=True,
+                owner_loop_key="root/dev_loop", input_digest="d1", input_lineage=[], payload={},
+            )
+            eng.store.settle_ticket(
+                run_id=instance, ticket_id="root/coder[__integrate__]", rev=1, role="coder",
+                instance_key="__integrate__", input_digest="d1", input_lineage=[], data={"unit": "__integrate__"},
+                artifacts={}, git_commit=None, session_id=None, invocation_id="inv-coder",
+            )
+            eng.store.register_or_invalidate_ticket(
+                run_id=instance, ticket_id="root/delivery", scope_path="root",
+                role="delivery", instance_key=None, kind="step", reworkable=False,
+                owner_loop_key=None, input_digest="d2", input_lineage=[["root/coder[__integrate__]", 1]], payload={},
+            )
+            eng.store.settle_ticket(
+                run_id=instance, ticket_id="root/delivery", rev=1, role="delivery",
+                instance_key=None, input_digest="d2", input_lineage=[["root/coder[__integrate__]", 1]],
+                data={"status": "passed"}, artifacts={}, git_commit=None, session_id=None, invocation_id="inv-deliv",
+            )
+            eng.store.update_run_status(instance, "succeeded", result={"status": "passed"})
+        finally:
+            eng.close()
+
+        # Publish succeeded snapshot at generation 1, then simulate expired original build deadline for post-delivery chat
+        snap_ok = read_run_snapshot_readonly(root, instance)
+        self.assertTrue(publish_snapshot(header, snap_ok, force=True))
+        expired_header = {**header, "deadline_epoch": time.time() - 3600.0}
+        atomic_json(root / "run.json", expired_header)
+
+        # Thread 1 turn 1 on a succeeded run with expired original deadline
+        msg1 = store.enqueue_message(instance, "打开 GUI 时按钮重叠了", thread_id="t-gui-bug")
+        self.assertEqual("t-gui-bug", msg1["thread_id"])
+        row1 = store.get_message(msg1["id"])
+        self.assertEqual("on_demand", row1["dispatch_mode"])
+
+        # Settling a succeeded snapshot must NOT fail an in-flight on_demand message
+        store.settle_messages(snap_ok, instance_id=instance)
+        self.assertEqual("queued", store.get_message(msg1["id"])["state"])
+
+        captured_calls = []
+
+        def fake_ask(role, payload, **kwargs):
+            captured_calls.append((role, payload, kwargs))
+            return SimpleNamespace(output_text=f"reply-for-{payload['thread_id']}-{len(captured_calls)}")
+
+        fake_app = Mock(ask=Mock(side_effect=fake_ask))
+        self.assertTrue(process_ondemand_desktop_chat(store, instance, message_id=msg1["id"], agent_app=fake_app))
+        self.assertEqual("t-gui-bug", captured_calls[0][1]["thread_id"])
+        self.assertNotIn("thread_history", captured_calls[0][1])
+        self.assertIn("delivery", captured_calls[0][1]["evidence"])
+        # Expired original build deadline detached parent budget while preserving root_run_id
+        self.assertIsNone(captured_calls[0][2]["parent_budget_scope_id"])
+        self.assertFalse(captured_calls[0][2]["charge_parent_call"])
+        self.assertEqual(instance, captured_calls[0][2]["root_run_id"])
+
+        # Thread 1 turn 2 receives thread_history from Thread 1 only
+        msg2 = store.enqueue_message(instance, "能给出具体修改类吗？", thread_id="t-gui-bug")
+        self.assertTrue(process_ondemand_desktop_chat(store, instance, message_id=msg2["id"], agent_app=fake_app))
+        self.assertEqual(1, len(captured_calls[1][1]["thread_history"]))
+        self.assertEqual("打开 GUI 时按钮重叠了", captured_calls[1][1]["thread_history"][0]["user"])
+
+        # Thread 2 starts fresh with ZERO thread_history from Thread 1
+        msg3 = store.enqueue_message(instance, "联机服务端配方不同步", thread_id="t-net-sync")
+        self.assertTrue(process_ondemand_desktop_chat(store, instance, message_id=msg3["id"], agent_app=fake_app))
+        self.assertEqual("t-net-sync", captured_calls[2][1]["thread_id"])
+        self.assertNotIn("thread_history", captured_calls[2][1])
+
+        all_msgs = store.messages(instance)
+        self.assertEqual(6, len(all_msgs))
+        self.assertEqual({"t-gui-bug", "t-net-sync"}, {m["thread_id"] for m in all_msgs})
+
+        # Restore active deadline for post-delivery rework test on succeeded run
+        atomic_json(root / "run.json", {**header, "deadline_epoch": time.time() + 3600.0})
+        sup = Mock()
+        sup.check.return_value = (True, "ok")
+        sup.launch.return_value = {"driver_state": "running"}
+        app = DesktopApplication(store.root, supervisor=sup)
+
+        status_before = app.request("GET", f"/api/runs/{instance}")
+        self.assertTrue(status_before["unblock_action"]["can_unblock"])
+        self.assertEqual("post_delivery_rework", status_before["unblock_action"]["block_kind"])
+        self.assertEqual(["coder[__integrate__]"], status_before["unblock_action"]["recommended_displays"])
+
+        # resume_only is rejected on a succeeded run
+        with self.assertRaisesRegex(ValueError, "至少一个返工目标"):
+            app.request("POST", f"/api/runs/{instance}/rework", {"resume_only": True})
+
+        # Post-delivery rework reopens succeeded run via reset_stage + Decision.rework and updates monotonic projection
+        with patch("modport.platform_runtime.process_identity_state", return_value=False):
+            reworked = app.request(
+                "POST",
+                f"/api/runs/{instance}/rework",
+                {"instructions": "修复 GUI 按钮坐标与高分屏缩放"},
+            )
+        self.assertEqual("running", reworked["status"])
+        sup.launch.assert_called_once()
+
+        eng2 = open_modport_workflow_engine(root, enable_dbos=False)
+        try:
+            self.assertEqual("running", eng2.store.get_run(instance)["status"])
+            self.assertEqual(1, eng2.store.get_reopen_epoch(instance))
+            coder = eng2.store.get_ticket(instance, "root/coder[__integrate__]")
+            delivery = eng2.store.get_ticket(instance, "root/delivery")
+            self.assertEqual("pending", coder["state"])
+            self.assertIn("修复 GUI 按钮坐标", coder["rework_feedback"]["instructions"])
+            self.assertEqual("invalidated", delivery["state"])
+        finally:
+            eng2.close()
+
+        # Cancelled run still rejects enqueue_message and fails queued on_demand messages
+        lifecycle.cancel_run(root, instance, reason="user_cancelled")
+        with self.assertRaisesRegex(ValueError, "已结束"):
+            store.enqueue_message(instance, "after cancel", thread_id="t-after-cancel")

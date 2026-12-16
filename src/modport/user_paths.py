@@ -18,8 +18,10 @@ def data_root() -> Path:
         return configured_path(override)
     home = Path.home()
     if sys.platform == "win32":
-        local = os.environ.get("LOCALAPPDATA")
-        return configured_path(local or home / "AppData" / "Local") / "ModPort"
+        profile = os.environ.get("USERPROFILE")
+        if profile:
+            return configured_path(profile) / ".modport"
+        return home / ".modport"
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "ModPort"
     xdg = os.environ.get("XDG_DATA_HOME")

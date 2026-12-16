@@ -1,12 +1,14 @@
-import { Check, ChevronRight } from 'lucide-react';
+import { Check, ChevronRight, Terminal, X } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { BillingSettings, RunDetail } from '../../api/types';
-import { estimateRunCost, formatMoney, formatPercent, formatTokens } from '../../lib/format';
+import type { BillingSettings, BootstrapStep, RunDetail } from '../../api/types';
+import { estimateRunCost, formatClock, formatMoney, formatPercent, formatTokens } from '../../lib/format';
 import {
+  BOOTSTRAP_NODE0_ID,
   RAIL_PHASES,
   isFaultState,
   type RailPhaseId,
+  type WorkbenchPhaseId,
   type WorkbenchTask,
 } from '../../lib/stageMap';
 import { cn } from '../ui/Primitives';
@@ -21,7 +23,7 @@ export function TaskListPane({
 }: {
   run: RunDetail;
   billing: BillingSettings | null | undefined;
-  activePhase: RailPhaseId;
+  activePhase: WorkbenchPhaseId;
   tasks: WorkbenchTask[];
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
@@ -29,7 +31,10 @@ export function TaskListPane({
   const { t } = useTranslation();
   const [priorOpen, setPriorOpen] = useState(true);
 
-  const activePhaseIndex = RAIL_PHASES.indexOf(activePhase);
+  const isBootstrapPhase = activePhase === 'bootstrap';
+  const activePhaseIndex = isBootstrapPhase
+    ? -1
+    : RAIL_PHASES.indexOf(activePhase as RailPhaseId);
   const currentTasks = tasks
     .filter((tk) => tk.phase === activePhase)
     .sort((a, b) => {
@@ -38,9 +43,15 @@ export function TaskListPane({
       return rank(a.state) - rank(b.state);
     });
 
-  const priorCompleted = tasks.filter(
-    (tk) => RAIL_PHASES.indexOf(tk.phase) < activePhaseIndex && tk.state === 'completed',
-  );
+  const priorCompleted =
+    activePhaseIndex <= 0
+      ? []
+      : tasks.filter(
+          (tk) =>
+            tk.phase !== 'bootstrap' &&
+            RAIL_PHASES.indexOf(tk.phase as RailPhaseId) < activePhaseIndex &&
+            tk.state === 'completed',
+        );
 
   const runningCount = currentTasks.filter((tk) => tk.state === 'running').length;
   const blockedCount = currentTasks.filter((tk) => isFaultState(tk.state)).length;
@@ -55,9 +66,16 @@ export function TaskListPane({
     <div className="flex flex-1 flex-col min-w-0 min-h-[360px] lg:min-h-0">
       <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3 min-h-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-[14px] font-semibold text-ink-primary">
-            {t(`stages.title.${activePhase}`)}
-          </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-[14px] font-semibold text-ink-primary">
+              {t(`stages.title.${activePhase}`)}
+            </h2>
+            {isBootstrapPhase && (
+              <span className="rounded-[4px] border border-patina-rule bg-patina-tint px-2 py-0.5 text-[11px] font-medium text-patina">
+                {t('bootstrapStage.autoDismissBadge')}
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-3 text-[11.5px] font-medium tabular-nums">
             {runningCount > 0 && (
               <span className="text-patina">{t('workbench.runningCount', { count: runningCount })}</span>
@@ -139,30 +157,140 @@ export function TaskListPane({
                     </span>
                   </div>
 
-                  {task.detail && (
-                    <p
-                      className={cn(
-                        'mt-1.5 text-[12px] leading-relaxed line-clamp-2 break-words',
-                        fault ? 'text-ink-primary/90' : 'text-ink-secondary',
-                      )}
-                    >
-                      {task.detail}
-                    </p>
-                  )}
+                  {task.id === BOOTSTRAP_NODE0_ID ? (
+                    <div className="mt-3 flex flex-col gap-3">
+                      {/* 5-step Stage 0 initialization checklist */}
+                      <div className="rounded-[5px] border border-rule bg-canvas/85 px-3 py-2.5 flex flex-col gap-2">
+                        <div className="text-[11px] font-medium text-ink-muted">
+                          {t('bootstrapStage.stepsHeading')}
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          {(
+                            (run.bootstrap?.steps && run.bootstrap.steps.length > 0
+                              ? run.bootstrap.steps
+                              : ([
+                                  { id: 'validate', state: 'completed' },
+                                  { id: 'workspace', state: 'running' },
+                                  { id: 'artifacts', state: 'pending' },
+                                  { id: 'git_store', state: 'pending' },
+                                  { id: 'driver', state: 'pending' },
+                                ] as BootstrapStep[]))
+                          ).map((st) => {
+                            const stDone = st.state === 'completed';
+                            const stRun = st.state === 'running';
+                            const stFail = st.state === 'failed';
+                            return (
+                              <div
+                                key={st.id}
+                                className="flex items-start justify-between gap-3 text-[12px]"
+                              >
+                                <div className="flex items-start gap-2 min-w-0">
+                                  <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                                    {stFail ? (
+                                      <X className="h-3.5 w-3.5 text-oxide" />
+                                    ) : stDone ? (
+                                      <Check className="h-3.5 w-3.5 text-patina" />
+                                    ) : stRun ? (
+                                      <span className="h-1.5 w-1.5 rounded-full bg-patina status-dot-running" />
+                                    ) : (
+                                      <span className="h-1.5 w-1.5 rounded-full border border-ink-muted" />
+                                    )}
+                                  </span>
+                                  <div className="flex flex-col min-w-0">
+                                    <span
+                                      className={cn(
+                                        'leading-snug',
+                                        stFail
+                                          ? 'text-oxide font-medium'
+                                          : stRun
+                                            ? 'text-ink-primary font-medium'
+                                            : stDone
+                                              ? 'text-ink-secondary'
+                                              : 'text-ink-muted',
+                                      )}
+                                    >
+                                      {t(`bootstrapStage.steps.${st.id}`, { defaultValue: st.id })}
+                                    </span>
+                                    {st.detail && (
+                                      <span className="mt-0.5 font-mono text-[11px] text-ink-muted break-words">
+                                        {st.detail}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
 
-                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-ink-muted">
-                    <span>id: {task.id}</span>
-                    <span>stage: {task.stageId}</span>
-                    {task.errorCode && (
-                      <span className="text-oxide">{t('workbench.errorCode', { code: task.errorCode })}</span>
-                    )}
-                    {task.attempts > 1 && (
-                      <span>{t('workbench.attemptBadge', { count: task.attempts })}</span>
-                    )}
-                    {running && task.activeAgents > 0 && (
-                      <span>{t('workbench.agentsCount', { count: task.activeAgents })}</span>
-                    )}
-                  </div>
+                      {/* Live monospace Git & workspace preparation output console */}
+                      <div
+                        data-testid="node0-bootstrap-console"
+                        className="rounded-[5px] border border-rule bg-canvas px-3 py-2.5 font-mono text-[11.5px]"
+                      >
+                        <div className="mb-1.5 flex items-center gap-1.5 text-[11px] text-ink-muted">
+                          <Terminal className="h-3 w-3 text-patina shrink-0" />
+                          <span>{t('bootstrapStage.consoleHeading')}</span>
+                        </div>
+                        <div className="flex max-h-[180px] flex-col gap-1 overflow-y-auto leading-relaxed">
+                          {run.bootstrap?.logs && run.bootstrap.logs.length > 0 ? (
+                            run.bootstrap.logs.map((entry) => (
+                              <div
+                                key={entry.seq}
+                                className={cn(
+                                  'break-words',
+                                  entry.level === 'error'
+                                    ? 'text-oxide'
+                                    : entry.level === 'warning'
+                                      ? 'text-brass'
+                                      : entry.level === 'success'
+                                        ? 'text-patina'
+                                        : 'text-ink-secondary',
+                                )}
+                              >
+                                <span className="mr-2 text-ink-muted tabular-nums">
+                                  [{formatClock(entry.timestamp)}]
+                                </span>
+                                <span>{entry.text}</span>
+                              </div>
+                            ))
+                          ) : (
+                            <div className="text-ink-muted">
+                              {task.detail || t('bootstrapStage.waitingOutput')}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {task.detail && (
+                        <p
+                          className={cn(
+                            'mt-1.5 text-[12px] leading-relaxed line-clamp-2 break-words',
+                            fault ? 'text-ink-primary/90' : 'text-ink-secondary',
+                          )}
+                        >
+                          {task.detail}
+                        </p>
+                      )}
+
+                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-ink-muted">
+                        <span>id: {task.id}</span>
+                        <span>stage: {task.stageId}</span>
+                        {task.errorCode && (
+                          <span className="text-oxide">{t('workbench.errorCode', { code: task.errorCode })}</span>
+                        )}
+                        {task.attempts > 1 && (
+                          <span>{t('workbench.attemptBadge', { count: task.attempts })}</span>
+                        )}
+                        {running && task.activeAgents > 0 && (
+                          <span>{t('workbench.agentsCount', { count: task.activeAgents })}</span>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </button>
               );
             })}

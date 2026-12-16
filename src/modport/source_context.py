@@ -108,10 +108,10 @@ def _tools(java_version, *, source_storage_root=None):
                 if major >= required_major:
                     java_homes.append((major, home))
     if not java_homes:
-        managed_candidates = [storage / 'toolchains/jdks']
+        managed_candidates = [storage / 'jdks', storage / 'toolchains/jdks']
         data_root_env = os.environ.get('MODPORT_DATA_ROOT')
         if data_root_env and source_storage_root is None:
-            managed_candidates.append(Path(data_root_env) / 'toolchains/jdks')
+            managed_candidates.extend([Path(data_root_env) / 'jdks', Path(data_root_env) / 'toolchains/jdks'])
         for raw_managed in managed_candidates:
             try:
                 managed_jdks = _safe_path(raw_managed)

@@ -163,12 +163,14 @@ class UnifiedUiServerTests(unittest.TestCase):
             "/api/cache/prune",
             "/api/local-source",
             "/api/local-java",
+            "/api/local-instances",
             "/api/repository",
             "/api/setup",
             "/api/setup/java",
             "/api/setup/java/start",
             "/api/setup/java/cancel",
             "/api/setup/java/clear-custom",
+            "/api/setup/instances/clear-custom",
             "/api/runs/{run_id}/chat",
             "/api/runs/{run_id}/cancel",
             "/api/github/status",
@@ -229,10 +231,12 @@ class UnifiedUiServerTests(unittest.TestCase):
             self.assertEqual(wclient.post("/api/runs/demo/cancel", json={"confirmed": True}).status_code, 405)
             self.assertEqual(wclient.post("/api/local-source", json={"path": "/tmp"}).status_code, 405)
             self.assertEqual(wclient.post("/api/local-java", json={"path": "/tmp"}).status_code, 405)
+            self.assertEqual(wclient.post("/api/local-instances", json={"path": "/tmp"}).status_code, 405)
             self.assertEqual(wclient.get("/api/setup/java").status_code, 404)
             self.assertEqual(wclient.post("/api/setup/java/start", json={"scope": "modport"}).status_code, 405)
             self.assertEqual(wclient.post("/api/setup/java/cancel", json={}).status_code, 405)
             self.assertEqual(wclient.post("/api/setup/java/clear-custom", json={}).status_code, 405)
+            self.assertEqual(wclient.post("/api/setup/instances/clear-custom", json={}).status_code, 405)
 
     def test_desktop_run_projection_artifact_and_sse_streaming(self) -> None:
         run_id = self._create_sample_run("Foundry Demo")
@@ -498,12 +502,64 @@ class UnifiedUiServerTests(unittest.TestCase):
                             ],
                         },
                     },
+                    {
+                        "id": "minimax/minimax-m3.1-flash",
+                        "pricing": {
+                            "prompt": "0.000000075",
+                            "completion": "0.0000003",
+                            "input_cache_read": "0.0000000075",
+                            "overrides": [
+                                {
+                                    "utc_start": 1500,
+                                    "utc_end": 100,
+                                    "prompt": "0.000000075",
+                                    "completion": "0.0000003",
+                                    "input_cache_read": "0.0000000075",
+                                },
+                                {
+                                    "utc_start": 100,
+                                    "utc_end": 1500,
+                                    "prompt": "0.00000015",
+                                    "completion": "0.0000006",
+                                    "input_cache_read": "0.000000015",
+                                },
+                            ],
+                        },
+                    },
                 ]
             }
         ).encode("utf-8")
         litellm_payload = json.dumps(
             {
                 "sample_spec": {"input_cost_per_token": 0.1},
+                "dashscope/deepseek-v4-flash-0731": {
+                    "input_cost_per_token": 4.4e-7,
+                    "output_cost_per_token": 1.32e-6,
+                    "cache_read_input_token_cost": 4.4e-8,
+                    "off_peak_pricing": {
+                        "hours_utc": "14:00-00:00",
+                        "input_cost_per_token": 2.2e-7,
+                        "output_cost_per_token": 6.6e-7,
+                        "cache_read_input_token_cost": 2.2e-8,
+                    },
+                },
+                "deepseek/deepseek-v4-flash": {
+                    "input_cost_per_token": 3e-7,
+                    "output_cost_per_token": 1.2e-6,
+                    "cache_read_input_token_cost": 6e-9,
+                    "off_peak_pricing": {
+                        "input_cost_per_token": 1.5e-7,
+                        "output_cost_per_token": 6e-7,
+                        "cache_read_input_token_cost": 3e-9,
+                        "windows": [
+                            {
+                                "hours_utc": ["00:00-01:00", "10:00-00:00"],
+                                "weekdays": [1, 2, 3, 4, 5],
+                            },
+                            {"hours_utc": "00:00-00:00", "weekdays": [6, 7]},
+                        ],
+                    },
+                },
                 "custom-litellm-model": {
                     "input_cost_per_token": 1.5e-6,
                     "output_cost_per_token": 6.0e-6,
@@ -755,6 +811,67 @@ class UnifiedUiServerTests(unittest.TestCase):
         self.assertEqual(offline["prices"]["openai/gpt-5.4"]["tiers"][0]["min_context_tokens"], 272000)
         self.assertEqual(offline["prices"]["openai/gpt-5.4"]["tiers"][0]["input"], 5.0)
 
+        # UTC off-peak lookup when enabled per model (LiteLLM single/multi-window + OpenRouter peak/off-peak split)
+        off_peak_res = fetch_model_prices(
+            [
+                {
+                    "key": "bailian/deepseek-v4-flash-0731",
+                    "provider_id": "bailian",
+                    "model_id": "deepseek-v4-flash-0731",
+                    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "off_peak_pricing": True,
+                },
+                {
+                    "key": "deepseek/deepseek-v4-flash",
+                    "provider_id": "deepseek",
+                    "model_id": "deepseek-v4-flash",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "off_peak_pricing": True,
+                },
+                {
+                    "key": "openrouter/minimax/minimax-m3.1-flash",
+                    "provider_id": "openrouter",
+                    "model_id": "minimax/minimax-m3.1-flash",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "off_peak_pricing": True,
+                },
+            ],
+            fetcher=_fake_fetcher,
+        )
+        # When off_peak_pricing=True, LiteLLM off-peak entry wins over models.dev flat entry
+        self.assertEqual(off_peak_res["matched_sources"]["bailian/deepseek-v4-flash-0731"], "litellm")
+        self.assertEqual(
+            off_peak_res["prices"]["bailian/deepseek-v4-flash-0731"]["off_peak"],
+            {
+                "windows": [{"start_utc": "14:00", "end_utc": "00:00", "weekdays": [1, 2, 3, 4, 5, 6, 7]}],
+                "input": 0.22,
+                "cache_read": 0.022,
+                "cache_write": 0.0,
+                "output": 0.66,
+            },
+        )
+        self.assertEqual(
+            off_peak_res["prices"]["deepseek/deepseek-v4-flash"]["off_peak"]["windows"],
+            [
+                {"start_utc": "00:00", "end_utc": "01:00", "weekdays": [1, 2, 3, 4, 5]},
+                {"start_utc": "10:00", "end_utc": "00:00", "weekdays": [1, 2, 3, 4, 5]},
+                {"start_utc": "00:00", "end_utc": "00:00", "weekdays": [6, 7]},
+            ],
+        )
+        # OpenRouter separates peak base (0.15 / 0.6) from off-peak (0.075 / 0.3, 15:00-01:00 UTC)
+        self.assertEqual(off_peak_res["prices"]["openrouter/minimax/minimax-m3.1-flash"]["input"], 0.15)
+        self.assertEqual(off_peak_res["prices"]["openrouter/minimax/minimax-m3.1-flash"]["output"], 0.6)
+        self.assertEqual(
+            off_peak_res["prices"]["openrouter/minimax/minimax-m3.1-flash"]["off_peak"],
+            {
+                "windows": [{"start_utc": "15:00", "end_utc": "01:00", "weekdays": [1, 2, 3, 4, 5, 6, 7]}],
+                "input": 0.075,
+                "cache_read": 0.0075,
+                "cache_write": 0.0,
+                "output": 0.3,
+            },
+        )
+
         # Desktop FastAPI route wiring + web isolation
         desktop_app = create_app(
             mode="desktop",
@@ -766,6 +883,55 @@ class UnifiedUiServerTests(unittest.TestCase):
             from modport.model_pricing import clear_pricing_cache
 
             clear_pricing_cache()
+
+    def test_custom_instances_directory_preserves_existing_runs_and_isolates_new_runs(self) -> None:
+        from modport.desktop_state import managed_state
+
+        legacy_run_id = self._create_sample_run("Legacy Instance")
+        legacy_dir = self.application.state.run_dir(legacy_run_id)
+        self.assertEqual(legacy_dir.parent.resolve(), (self.application.state.root / "instances").resolve())
+
+        custom_dir = self.application.state.root.parent / "short-mp-runs"
+        desktop_app = create_app(
+            mode="desktop",
+            application=self.application,
+            token=self.token,
+            expected_host="testserver",
+        )
+        headers = {"Authorization": f"Bearer {self.token}", "Accept-Language": "zh-CN"}
+        with TestClient(desktop_app) as dclient:
+            # Broad system/home root rejected
+            bad_resp = dclient.post("/api/local-instances", headers=headers, json={"path": str(Path.home())})
+            self.assertEqual(bad_resp.status_code, 400)
+
+            ok_resp = dclient.post("/api/local-instances", headers=headers, json={"path": str(custom_dir)})
+            self.assertEqual(ok_resp.status_code, 200)
+            payload = ok_resp.json()
+            self.assertEqual(payload["source"], "custom")
+            self.assertEqual(Path(payload["instances_dir"]).resolve(), custom_dir.resolve())
+            ws_chk = next(c for c in payload["environment"]["checks"] if c["id"] == "workspace")
+            self.assertEqual(ws_chk["source"], "custom")
+            self.assertIn("自定义", ws_chk["detail"])
+
+            # New run goes into custom instances directory; legacy run remains accessible in original directory
+            new_run_id = self._create_sample_run("Short Path Instance")
+            new_dir = self.application.state.run_dir(new_run_id)
+            self.assertEqual(new_dir.parent.resolve(), custom_dir.resolve())
+            self.assertEqual(self.application.state.run_dir(legacy_run_id).resolve(), legacy_dir.resolve())
+            self.assertIsNotNone(managed_state({"run_dir": str(new_dir), "run_id": new_run_id}))
+            self.assertIsNotNone(managed_state({"run_dir": str(legacy_dir), "run_id": legacy_run_id}))
+
+            # Detail response includes artifacts_dir for desktop opener
+            detail_resp = dclient.get(f"/api/runs/{new_run_id}", headers=headers)
+            self.assertEqual(detail_resp.status_code, 200)
+            self.assertEqual(Path(detail_resp.json()["artifacts_dir"]).resolve(), (new_dir / "artifacts").resolve())
+
+            # Reset to default restores default directory for future runs while preserving custom run lookup
+            reset_resp = dclient.post("/api/setup/instances/clear-custom", headers=headers, json={})
+            self.assertEqual(reset_resp.status_code, 200)
+            ws_reset = next(c for c in reset_resp.json()["environment"]["checks"] if c["id"] == "workspace")
+            self.assertEqual(ws_reset["source"], "default")
+            self.assertEqual(self.application.state.run_dir(new_run_id).resolve(), new_dir.resolve())
             with TestClient(desktop_app) as dclient:
                 resp = dclient.post(
                     "/api/billing-settings/fetch-prices",
@@ -786,6 +952,55 @@ class UnifiedUiServerTests(unittest.TestCase):
                 self.assertEqual(body["matched_count"], 1)
                 self.assertEqual(body["prices"]["bailian/deepseek-v4-flash-0731"]["output"], 1.32)
             clear_pricing_cache()
+
+    def test_custom_instances_directory_preserves_existing_runs_and_isolates_new_runs(self) -> None:
+        from modport.desktop_state import managed_state
+
+        legacy_run_id = self._create_sample_run("Legacy Instance")
+        legacy_dir = self.application.state.run_dir(legacy_run_id)
+        self.assertEqual(legacy_dir.parent.resolve(), (self.application.state.root / "instances").resolve())
+
+        custom_dir = self.application.state.root.parent / "short-mp-runs"
+        desktop_app = create_app(
+            mode="desktop",
+            application=self.application,
+            token=self.token,
+            expected_host="testserver",
+        )
+        headers = {"Authorization": f"Bearer {self.token}", "Accept-Language": "zh-CN"}
+        with TestClient(desktop_app) as dclient:
+            # Broad system/home root rejected
+            bad_resp = dclient.post("/api/local-instances", headers=headers, json={"path": str(Path.home())})
+            self.assertEqual(bad_resp.status_code, 400)
+
+            ok_resp = dclient.post("/api/local-instances", headers=headers, json={"path": str(custom_dir)})
+            self.assertEqual(ok_resp.status_code, 200)
+            payload = ok_resp.json()
+            self.assertEqual(payload["source"], "custom")
+            self.assertEqual(Path(payload["instances_dir"]).resolve(), custom_dir.resolve())
+            ws_chk = next(c for c in payload["environment"]["checks"] if c["id"] == "workspace")
+            self.assertEqual(ws_chk["source"], "custom")
+            self.assertIn("自定义", ws_chk["detail"])
+
+            # New run goes into custom instances directory; legacy run remains accessible in original directory
+            new_run_id = self._create_sample_run("Short Path Instance")
+            new_dir = self.application.state.run_dir(new_run_id)
+            self.assertEqual(new_dir.parent.resolve(), custom_dir.resolve())
+            self.assertEqual(self.application.state.run_dir(legacy_run_id).resolve(), legacy_dir.resolve())
+            self.assertIsNotNone(managed_state({"run_dir": str(new_dir), "run_id": new_run_id}))
+            self.assertIsNotNone(managed_state({"run_dir": str(legacy_dir), "run_id": legacy_run_id}))
+
+            # Detail response includes artifacts_dir for desktop opener
+            detail_resp = dclient.get(f"/api/runs/{new_run_id}", headers=headers)
+            self.assertEqual(detail_resp.status_code, 200)
+            self.assertEqual(Path(detail_resp.json()["artifacts_dir"]).resolve(), (new_dir / "artifacts").resolve())
+
+            # Reset to default restores default directory for future runs while preserving custom run lookup
+            reset_resp = dclient.post("/api/setup/instances/clear-custom", headers=headers, json={})
+            self.assertEqual(reset_resp.status_code, 200)
+            ws_reset = next(c for c in reset_resp.json()["environment"]["checks"] if c["id"] == "workspace")
+            self.assertEqual(ws_reset["source"], "default")
+            self.assertEqual(self.application.state.run_dir(new_run_id).resolve(), new_dir.resolve())
 
 
 if __name__ == "__main__":

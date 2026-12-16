@@ -1,4 +1,10 @@
-import type { BillingSettings, ModelPriceSpec, RunDetail, UsageSummaryResponse } from '../api/types';
+import type {
+  BillingSettings,
+  ModelPriceSpec,
+  RunDetail,
+  UsageSummaryResponse,
+  UtcTimeWindowSpec,
+} from '../api/types';
 
 export const USD_TO_CNY = 7.25;
 
@@ -123,6 +129,57 @@ export function lookupPrice(
   return null;
 }
 
+const UTC_HM_RE = /^([01]\d|2[0-3]):([0-5]\d)$|^24:00$/;
+
+export function parseUtcMinutes(hm: string | null | undefined): number | null {
+  if (typeof hm !== 'string') return null;
+  const trimmed = hm.trim();
+  if (!UTC_HM_RE.test(trimmed)) return null;
+  if (trimmed === '24:00') return 0;
+  const [hStr, mStr] = trimmed.split(':');
+  return Number(hStr) * 60 + Number(mStr);
+}
+
+export function isUtcTimeInOffPeak(
+  windows: readonly UtcTimeWindowSpec[] | undefined,
+  epochSeconds: number | null | undefined,
+): boolean {
+  if (!windows || windows.length === 0) return false;
+  if (typeof epochSeconds !== 'number' || !Number.isFinite(epochSeconds) || epochSeconds <= 0) {
+    return false;
+  }
+  const d = new Date(epochSeconds * 1000);
+  const minuteOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const isoWeekday = d.getUTCDay() === 0 ? 7 : d.getUTCDay();
+  const prevIsoWeekday = isoWeekday === 1 ? 7 : isoWeekday - 1;
+
+  for (const win of windows) {
+    const startMin = parseUtcMinutes(win.start_utc);
+    const endMin = parseUtcMinutes(win.end_utc);
+    if (startMin === null || endMin === null) continue;
+    const days = win.weekdays && win.weekdays.length > 0 ? win.weekdays : [1, 2, 3, 4, 5, 6, 7];
+    if (startMin === endMin) {
+      if (days.includes(isoWeekday)) return true;
+    } else if (startMin < endMin) {
+      if (days.includes(isoWeekday) && minuteOfDay >= startMin && minuteOfDay < endMin) {
+        return true;
+      }
+    } else if (endMin === 0) {
+      if (days.includes(isoWeekday) && minuteOfDay >= startMin) {
+        return true;
+      }
+    } else {
+      if (
+        (days.includes(isoWeekday) && minuteOfDay >= startMin) ||
+        (days.includes(prevIsoWeekday) && minuteOfDay < endMin)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export interface ResolvedPriceRate {
   input: number;
   cache_read: number;
@@ -133,7 +190,19 @@ export interface ResolvedPriceRate {
 export function resolvePriceForContext(
   price: ModelPriceSpec,
   contextTokens?: number | null,
+  timestampSeconds?: number | null,
 ): ResolvedPriceRate {
+  if (
+    price.off_peak &&
+    isUtcTimeInOffPeak(price.off_peak.windows, timestampSeconds)
+  ) {
+    return {
+      input: price.off_peak.input ?? 0,
+      cache_read: price.off_peak.cache_read ?? 0,
+      cache_write: price.off_peak.cache_write ?? 0,
+      output: price.off_peak.output ?? 0,
+    };
+  }
   let active: ResolvedPriceRate = {
     input: price.input ?? 0,
     cache_read: price.cache_read ?? 0,
@@ -182,7 +251,13 @@ export function estimateRunCost(run: RunDetail | null | undefined, billing: Bill
   const roleTurns = (run.token_by_role ?? []).reduce((acc, r) => acc + (r.model_turns ?? 0), 0);
   const modelTurns = (bd.model_turns ?? 0) > 0 ? (bd.model_turns ?? 0) : roleTurns;
   const avgContext = modelTurns > 0 && totalIn > 0 ? totalIn / modelTurns : null;
-  const rate = resolvePriceForContext(price, avgContext);
+  const createdAt = typeof run.created_at === 'number' && Number.isFinite(run.created_at) ? run.created_at : null;
+  const updatedAt = typeof run.updated_at === 'number' && Number.isFinite(run.updated_at) ? run.updated_at : null;
+  const refTimestamp =
+    createdAt != null && updatedAt != null && updatedAt >= createdAt
+      ? (createdAt + updatedAt) / 2
+      : (createdAt ?? updatedAt);
+  const rate = resolvePriceForContext(price, avgContext, refTimestamp);
   const totalUsd =
     (inTok / 1_000_000) * rate.input +
     (cacheRead / 1_000_000) * rate.cache_read +
@@ -196,10 +271,37 @@ export function estimateUsageSummaryCost(
   usage: UsageSummaryResponse | null | undefined,
   billing: BillingSettings | null | undefined,
 ): CostEstimate {
-  if (!usage?.by_model || !billing?.prices) return { totalUsd: null, cacheSavedUsd: null };
+  if (!usage || !billing?.prices) return { totalUsd: null, cacheSavedUsd: null };
   let totalUsd = 0;
   let savedUsd = 0;
   let pricedAny = false;
+
+  if (Array.isArray(usage.by_run) && usage.by_run.length > 0) {
+    for (const runBucket of usage.by_run) {
+      const price = lookupPrice(runBucket.model, billing.prices);
+      if (!price) continue;
+      pricedAny = true;
+      const inTok = runBucket.input_tokens ?? 0;
+      const cacheRead = runBucket.cache_read_input_tokens ?? 0;
+      const cacheWrite = runBucket.cache_creation_input_tokens ?? 0;
+      const outTok = runBucket.output_tokens ?? 0;
+      const totalIn = inTok + cacheRead + cacheWrite;
+      const turns = runBucket.model_turns ?? 0;
+      const avgContext = turns > 0 && totalIn > 0 ? totalIn / turns : null;
+      const rate = resolvePriceForContext(price, avgContext, runBucket.created_at ?? null);
+      totalUsd +=
+        (inTok / 1_000_000) * rate.input +
+        (cacheRead / 1_000_000) * rate.cache_read +
+        (cacheWrite / 1_000_000) * rate.cache_write +
+        (outTok / 1_000_000) * rate.output;
+      if (cacheRead > 0 && rate.input > rate.cache_read) {
+        savedUsd += (cacheRead / 1_000_000) * (rate.input - rate.cache_read);
+      }
+    }
+    return pricedAny ? { totalUsd, cacheSavedUsd: savedUsd } : { totalUsd: null, cacheSavedUsd: null };
+  }
+
+  if (!usage.by_model) return { totalUsd: null, cacheSavedUsd: null };
   for (const [modelId, bucket] of Object.entries(usage.by_model)) {
     const price = lookupPrice(modelId, billing.prices);
     if (!price) continue;
@@ -211,7 +313,7 @@ export function estimateUsageSummaryCost(
     const totalIn = inTok + cacheRead + cacheWrite;
     const turns = bucket.model_turns ?? 0;
     const avgContext = turns > 0 && totalIn > 0 ? totalIn / turns : null;
-    const rate = resolvePriceForContext(price, avgContext);
+    const rate = resolvePriceForContext(price, avgContext, null);
     totalUsd +=
       (inTok / 1_000_000) * rate.input +
       (cacheRead / 1_000_000) * rate.cache_read +

@@ -32,7 +32,8 @@ PyPI wheels under their respective upstream permissive terms: `pydantic` (MIT),
 `click` (BSD-3-Clause), `httpx` (BSD-3-Clause), `packaging` (Apache-2.0 OR
 BSD-2-Clause), `psutil` (BSD-3-Clause), `tree-sitter` (MIT),
 `tree-sitter-java` (MIT), `tree-sitter-kotlin` (MIT), `fastapi` (MIT),
-`uvicorn` (BSD-3-Clause), and `tomli` (MIT, on Python < 3.11).
+`uvicorn` (BSD-3-Clause), `textual` (MIT), `rich` (MIT), and `tomli` (MIT, on
+Python < 3.11).
 
 ## Frontend and desktop shell
 

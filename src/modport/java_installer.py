@@ -264,6 +264,13 @@ def _system_jdk_roots(environ: Mapping[str, str], eff_home: Path) -> list[Path]:
             eff_home / "Library" / "Java" / "JavaVirtualMachines",
         ):
             roots.extend(_iter_children_dirs(jvm_base))
+        for brew_opt in (Path("/opt/homebrew/opt"), Path("/usr/local/opt")):
+            if brew_opt.is_dir():
+                for child in _iter_children_dirs(brew_opt):
+                    if child.name == "openjdk" or child.name.startswith("openjdk@"):
+                        jdk_bundle = child / "libexec" / "openjdk.jdk"
+                        if jdk_bundle.is_dir():
+                            roots.append(jdk_bundle)
     else:
         roots.extend(_iter_children_dirs(Path("/usr/lib/jvm")))
         roots.extend(_iter_children_dirs(Path("/usr/java")))
@@ -278,6 +285,8 @@ def _system_jdk_roots(environ: Mapping[str, str], eff_home: Path) -> list[Path]:
 
 def managed_jdks_dir(data_root: Path) -> Path:
     """Return the ModPort-owned directory storing private portable JDKs."""
+    if sys.platform == "win32":
+        return Path(data_root) / "jdks"
     return Path(data_root) / "toolchains" / "jdks"
 
 
@@ -329,6 +338,7 @@ def _probe_java_executable_version(java_home: Path, *, expected_major: int | Non
                 clean_env[win_key] = os.environ[win_key]
     proc = subprocess.run(
         [str(exe_path), "-version"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=30,
@@ -448,30 +458,44 @@ def list_java_runtimes(
 
     config_data_roots: list[Path] = []
     managed_roots: list[Path] = []
+    def _add_root(root_cand: Path) -> None:
+        if root_cand not in config_data_roots:
+            config_data_roots.append(root_cand)
+        for cand_jdks in (managed_jdks_dir(root_cand), root_cand / "jdks", root_cand / "toolchains" / "jdks"):
+            if cand_jdks not in managed_roots:
+                managed_roots.append(cand_jdks)
+
     if data_root is not None:
         dr = Path(data_root)
-        config_data_roots.append(dr)
-        managed_roots.append(managed_jdks_dir(dr))
+        _add_root(dr)
         if dr.parent.name in {"instances", "runs"}:
-            config_data_roots.append(dr.parent.parent)
-            managed_roots.append(managed_jdks_dir(dr.parent.parent))
+            _add_root(dr.parent.parent)
+        marker = dr / "desktop-instance.json"
+        if marker.is_file() and not marker.is_symlink():
+            try:
+                marker_doc = json.loads(marker.read_text(encoding="utf-8"))
+                app_root = marker_doc.get("application_root") if isinstance(marker_doc, dict) else None
+                if isinstance(app_root, str) and app_root.strip():
+                    _add_root(Path(app_root.strip()))
+            except (OSError, ValueError):
+                pass
     if include_system_dirs:
         try:
             from .user_paths import data_root as resolve_user_data_root
 
-            udr = resolve_user_data_root()
-            config_data_roots.append(udr)
-            managed_roots.append(managed_jdks_dir(udr))
+            _add_root(resolve_user_data_root())
         except Exception:
             pass
         try:
             from .shared_environment import storage_root
 
-            sr = storage_root()
-            config_data_roots.append(sr)
-            managed_roots.append(managed_jdks_dir(sr))
+            _add_root(storage_root())
         except Exception:
             pass
+        if sys.platform == "win32":
+            roaming = eff_env.get("APPDATA", "").strip()
+            if roaming:
+                _add_root(Path(roaming) / "io.github.flightdan.modport")
 
     custom_homes: list[Path] = []
     for cdr in config_data_roots:
@@ -1765,7 +1789,8 @@ def install_java_runtime(
     _emit_stage("checking")
 
     if scope == "modport":
-        jdks_root = _ensure_safe_jdks_root(root_path, ("toolchains", "jdks"))
+        rel_parts = ("jdks",) if sys.platform == "win32" else ("toolchains", "jdks")
+        jdks_root = _ensure_safe_jdks_root(root_path, rel_parts)
     else:
         jdks_root = _ensure_safe_jdks_root(eff_home, (".jdks",))
 

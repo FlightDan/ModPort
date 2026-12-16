@@ -38,7 +38,7 @@ from .desktop_local_source import inspect_local_source, prepare_local_workspace,
 from .desktop_state import DesktopState, INSTANCE_ID, read_json, publish_snapshot_safely
 from .execution_budget import unlimited_budget_from_env
 from .platform_files import FileLock
-from .model_policy import validate_model_config, resolve_model_selection, ROLE_STAGES
+from .model_policy import validate_model_config, resolve_model_selection, resolve_role_selection, ROLE_STAGES
 from .models import Budget, MigrationRequest
 from .workflow import WORKFLOW_VERSION, AGENT_STAGES, REVIEW_STAGES
 from .user_paths import configured_path
@@ -526,6 +526,14 @@ class RemoteMonitorController:
         self._port = 8740
         self._token: str | None = None
 
+    def set_instances_root(self, instances_root: Path) -> None:
+        with self._lock:
+            self._instances_root = instances_root
+            if self._server is not None:
+                store = getattr(self._server, "store", None)
+                if store is not None and hasattr(store, "root"):
+                    store.root = instances_root
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             enabled = self._server is not None
@@ -941,11 +949,42 @@ class DesktopApplication:
         self._repository_cache = {}
         self._repository_lock = threading.Lock()
         self._local_sources = {}
+        self._creation_threads_lock = threading.Lock()
+        self._active_creation_threads: dict[str, threading.Thread] = {}
+        self._chat_threads_lock = threading.Lock()
+        self._active_chat_threads: dict[str, threading.Thread] = {}
         self.remote_monitor = RemoteMonitorController(self.state.instances)
         self.java_installer = JavaInstallController(self.state.root)
         from .wiki_contributions import ContributionStore, GitHubContributor
+        from .wiki_distill import WikiDistillManager
         self.wiki_contributions = ContributionStore(self.state.root)
+        self.wiki_distill = WikiDistillManager(self.state.root, self.wiki_contributions)
         self.github = GitHubContributor(self.state.root)
+
+    def _spawn_ondemand_chat(self, instance_id: str, message_id: str) -> None:
+        from .desktop_supervisor import process_ondemand_desktop_chat
+
+        def _worker() -> None:
+            try:
+                process_ondemand_desktop_chat(
+                    self.state,
+                    instance_id,
+                    message_id=message_id,
+                    model_settings=self.model_settings,
+                )
+            finally:
+                with self._chat_threads_lock:
+                    if self._active_chat_threads.get(message_id) is threading.current_thread():
+                        self._active_chat_threads.pop(message_id, None)
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"modport-chat-{message_id[:12]}",
+            daemon=True,
+        )
+        with self._chat_threads_lock:
+            self._active_chat_threads[message_id] = thread
+        thread.start()
 
     def _cache_summary(self) -> dict[str, Any]:
         cache_dir = self.state.root / "cache"
@@ -997,12 +1036,7 @@ class DesktopApplication:
         return {"removed_files": removed, "freed_bytes": freed_bytes, "cache_summary": self._cache_summary()}
 
     def environment(self):
-        from .sdk_compat import SDK_VERSION, sdk_release
         checks = [{'id': 'python', 'label': 'Python 3.10+', 'ready': sys.version_info >= (3, 10), 'detail': sys.version.split()[0]}]
-        try:
-            checks.append({'id': 'sdk', 'label': 'Dispatcher SDK', 'ready': True, 'detail': sdk_release()})
-        except (ValueError, RuntimeError) as error:
-            checks.append({'id': 'sdk', 'label': 'Dispatcher SDK', 'ready': False, 'detail': str(error)})
         git_found = shutil.which('git')
         checks.append({
             'id': 'git',
@@ -1031,7 +1065,6 @@ class DesktopApplication:
                 'secondary_action': 'install_java_global',
                 'secondary_action_label': t('安装到全局'),
             })
-        checks.append({'id': 'agent_runtime', 'label': t('内嵌 Agent 运行时'), 'ready': any(c['id'] == 'sdk' and c['ready'] for c in checks), 'detail': f'DurableAgentRuntime (dispatcher-sdk {SDK_VERSION})'})
         if platform.system() == 'Linux':
             sandbox = shutil.which('bwrap')
             checks.append({'id': 'sandbox', 'label': t('项目代码隔离执行'), 'ready': bool(sandbox), 'detail': sandbox or t('需要 bubblewrap；项目代码只能在无凭据沙箱中执行。')})
@@ -1039,9 +1072,31 @@ class DesktopApplication:
             checks.append({'id': 'xvfb', 'label': t('客户端无头显示'), 'ready': bool(xvfb), 'optional': True, 'detail': xvfb or t('未检测到 Xvfb（完整客户端冒烟探针需要；仅编译校验可不安装）。')})
         elif platform.system() == 'Windows':
             checks.append({'id': 'sandbox', 'label': t('Windows AppContainer 沙箱'), 'ready': sys.getwindowsversion().major >= 10, 'detail': t('执行前会验证原生隔离和清理能力；Windows 真实主机验收尚未完成。')})
+        elif platform.system() == 'Darwin':
+            sandbox = shutil.which('sandbox-exec') or ('/usr/bin/sandbox-exec' if Path('/usr/bin/sandbox-exec').is_file() else None)
+            checks.append({
+                'id': 'sandbox',
+                'label': t('macOS Seatbelt 沙箱'),
+                'ready': bool(sandbox),
+                'detail': (
+                    t('{path} · 执行前会验证原生隔离和清理能力；macOS 真实主机验收尚未完成。', path=sandbox)
+                    if sandbox
+                    else t('需要 macOS sandbox-exec；项目代码只能在无凭据沙箱中执行。')
+                ),
+            })
         ready, detail = self.supervisor.check()
         checks.append({'id': 'supervisor', 'label': t('持久执行监督器'), 'ready': ready, 'detail': owned_display(detail)})
-        checks.append({'id': 'workspace', 'label': t('独立实例目录'), 'ready': True, 'detail': str(self.state.instances), 'action': 'prepare_workspace', 'action_label': t('准备工作目录')})
+        ws_custom = self.state.instances_source == 'custom'
+        ws_detail = f"{self.state.instances} ({t('自定义')})" if ws_custom else str(self.state.instances)
+        checks.append({
+            'id': 'workspace',
+            'label': t('独立实例目录'),
+            'ready': True,
+            'detail': ws_detail,
+            'source': self.state.instances_source,
+            'action': 'prepare_workspace',
+            'action_label': t('准备工作目录'),
+        })
         return {
             'ready': all(check['ready'] for check in checks if not check.get('optional')),
             'checks': checks,
@@ -1057,7 +1112,7 @@ class DesktopApplication:
         roles = [{'id': 'default', 'label': t('默认任务'), 'group': 'author', 'target': 'default', 'selection': config['default']}]
         names = {'planner': t('规划'), 'coder': t('代码编写'), 'supervisor': t('监督'), 'contract_review': t('需求审查'), 'summary': t('上下文整理'), 'subagent': t('子任务')}
         for identifier in ROLE_STAGES:
-            roles.append({'id': identifier, 'label': names.get(identifier, stage_label(identifier)), 'group': 'review' if identifier in {'supervisor', 'contract_review'} else 'author', 'target': 'role', 'selection': resolve_model_selection(config, 'subagent') if identifier == 'subagent' else config['roles'].get(identifier, config['default'])})
+            roles.append({'id': identifier, 'label': names.get(identifier, stage_label(identifier)), 'group': 'review' if identifier in {'supervisor', 'contract_review'} else 'author', 'target': 'role', 'selection': resolve_role_selection(config, identifier)})
         owned = set().union(*ROLE_STAGES.values())
         for stage in sorted(AGENT_STAGES - owned):
             roles.append({'id': 'stage:' + stage, 'stage': stage, 'label': stage_label(stage), 'group': 'review' if stage in REVIEW_STAGES else 'author', 'target': 'stage', 'selection': resolve_model_selection(config, stage)})
@@ -1106,9 +1161,12 @@ class DesktopApplication:
         return False
 
     def create_run(self, body):
-        allowed = {'operation_id', 'project_name', 'source_mode', 'local_source_token', 'source_repository', 'source_revision', 'source_minecraft', 'target_minecraft', 'source_loader', 'target_loader', 'source_loader_version', 'target_loader_version', 'max_seconds', 'max_tokens', 'unlimited_budget', 'model_config', 'max_parallel_coders', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed', 'validation_scope', 'workflow_mode', 'start_stage'}
+        allowed = {'operation_id', 'project_name', 'source_mode', 'local_source_token', 'source_repository', 'source_revision', 'source_minecraft', 'target_minecraft', 'source_loader', 'target_loader', 'source_loader_version', 'target_loader_version', 'max_seconds', 'max_tokens', 'unlimited_budget', 'model_config', 'max_parallel_coders', 'local_workspace_mode', 'local_branch_name', 'direct_workspace_confirmed', 'validation_scope', 'workflow_mode', 'start_stage', 'async_submit'}
         if set(body) - allowed:
             raise ValueError(t('不支持的项目参数：{fields}', fields=', '.join(sorted(set(body) - allowed))))
+        async_submit = body.get('async_submit', False)
+        if type(async_submit) is not bool:
+            raise ValueError(t('async_submit 须为布尔值。'))
         name = body.get('project_name')
         if not isinstance(name, str) or not name.strip() or len(name) > 120 or any(ord(c) < 32 for c in name):
             raise ValueError(t('项目名称须包含 1–120 个字符。'))
@@ -1140,7 +1198,8 @@ class DesktopApplication:
             params['unlimited_budget'] = True
             params['max_seconds'] = None
             params['max_tokens'] = None
-        params.pop('operation_id')
+        params.pop('operation_id', None)
+        params.pop('async_submit', None)
         if params['source_mode'] == 'remote':
             host, owner, repository = repository_address(body.get('source_repository'))
             params.update(source_repository=f'https://{host}/{owner}/{repository}.git',
@@ -1148,12 +1207,125 @@ class DesktopApplication:
         for key in ('target_loader_version', 'source_loader_version'):
             params[key] = params.get(key) or None
         encoded = json.dumps(params, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if async_submit:
+            op = self.state.creation(op_id, encoded)
+            if op is None:
+                with FileLock(self.state.root / f'create-{op_id}.lock'):
+                    op = self.state.creation(op_id, encoded)
+                    if op is None:
+                        op = self._prepare_creation(body, op_id, encoded, unlimited=unlimited)
+            instance = op['instance']
+            record = self.state.get(instance)
+            if record['phase'] in {'preparing', 'preparing_workspace', 'submitting', 'launching'}:
+                self._spawn_async_creation(op_id, encoded)
+            status = self.state.status(instance)
+            return {key: status[key] for key in ('id', 'project_name', 'status')}
         # This lock has one owner per logical action, including after a service restart.
         with FileLock(self.state.root / f'create-{op_id}.lock'):
             op = self.state.creation(op_id, encoded)
             if op is None:
                 op = self._prepare_creation(body, op_id, encoded, unlimited=unlimited)
             return self._finish_creation(op)
+
+    def _spawn_async_creation(self, op_id: str, encoded: str) -> None:
+        with self._creation_threads_lock:
+            existing = self._active_creation_threads.get(op_id)
+            if existing is not None and existing.is_alive():
+                return
+
+            def _worker() -> None:
+                try:
+                    with FileLock(self.state.root / f'create-{op_id}.lock'):
+                        op = self.state.creation(op_id, encoded)
+                        if op is not None:
+                            self._finish_creation(op)
+                except Exception:
+                    # _finish_creation persists launch_error & bootstrap failure details.
+                    pass
+                finally:
+                    with self._creation_threads_lock:
+                        if self._active_creation_threads.get(op_id) is threading.current_thread():
+                            self._active_creation_threads.pop(op_id, None)
+
+            worker = threading.Thread(
+                target=_worker,
+                name=f'modport-create-{op_id[:12]}',
+                daemon=True,
+            )
+            self._active_creation_threads[op_id] = worker
+            worker.start()
+
+    def reconcile_incomplete_creations(self) -> dict[str, list[str]]:
+        """Heal orphaned `preparing`/`submitting`/`launching` instances left behind by a prior service exit."""
+        from .atomic_resource import hold_flock
+
+        abandoned: list[str] = []
+        resumed: list[str] = []
+        with self.state.transaction() as db:
+            rows = db.execute(
+                "SELECT i.id, i.phase, i.desired_state, c.operation_id, c.request_json, c.plan_json "
+                "FROM instances i "
+                "LEFT JOIN create_operations c ON c.instance = i.id "
+                "WHERE i.phase IN ('preparing', 'preparing_workspace', 'submitting', 'launching')"
+            ).fetchall()
+
+        for row in rows:
+            instance = str(row['id'])
+            op_id = str(row['operation_id']) if row['operation_id'] else None
+            root = self.state.run_dir(instance)
+            if op_id:
+                with hold_flock(self.state.root / f'create-{op_id}.lock', blocking=False) as creator_idle:
+                    if not creator_idle:
+                        continue
+                    has_run_json = (root / 'run.json').is_file()
+                    if not has_run_json:
+                        if self.state.abandon_preparation(instance):
+                            msg = '上次运行期间项目初始化未完成（服务已重启），请重新创建项目。'
+                            self.state.record_bootstrap_event(
+                                instance,
+                                'git_store' if row['phase'] == 'submitting' else 'workspace',
+                                msg,
+                                state='failed',
+                                level='error',
+                                phase='abandoned',
+                                error=msg,
+                                active=False,
+                                persist=True,
+                                launch_error=msg,
+                            )
+                            abandoned.append(instance)
+                    elif row['desired_state'] != 'stopped' and row['request_json'] and row['plan_json']:
+                        try:
+                            self._finish_creation(
+                                {
+                                    'operation_id': op_id,
+                                    'request_json': row['request_json'],
+                                    'instance': instance,
+                                    'plan_json': row['plan_json'],
+                                }
+                            )
+                            resumed.append(instance)
+                        except Exception:
+                            pass
+            else:
+                if not (root / 'run.json').is_file() and self.state.abandon_preparation(instance):
+                    abandoned.append(instance)
+
+        # Clean up stale .modport-submit-* temporary directories when no creation lock is active.
+        if self.state.instances.is_dir() and not self.state.instances.is_symlink():
+            with self._creation_threads_lock:
+                any_live_thread = any(th.is_alive() for th in self._active_creation_threads.values())
+            if not any_live_thread:
+                cutoff = time.time() - 300
+                for child in list(self.state.instances.glob('.modport-submit-*')):
+                    if child.is_symlink():
+                        continue
+                    try:
+                        if child.stat().st_mtime < cutoff:
+                            shutil.rmtree(child, ignore_errors=True)
+                    except OSError:
+                        pass
+        return {'abandoned': abandoned, 'resumed': resumed}
 
     def _prepare_creation(self, body, op_id, encoded, *, unlimited=False):
         name = body['project_name'].strip()
@@ -1233,6 +1405,7 @@ class DesktopApplication:
         return self.state.creation(op_id, encoded)
 
     def _finish_creation(self, op):
+        import inspect
         from .operations import MigrationOperations
 
         instance = op['instance']
@@ -1243,6 +1416,18 @@ class DesktopApplication:
         if phase == 'preparing_workspace':
             # This operation lock proves the preparer exited. No SDK Run has been submitted yet.
             self.state.abandon_preparation(instance)
+            self.state.record_bootstrap_event(
+                instance,
+                'workspace',
+                '工作区准备已中断；请使用新的创建操作。',
+                state='failed',
+                level='error',
+                phase='abandoned',
+                error='工作区准备已中断；请使用新的创建操作。',
+                active=False,
+                persist=True,
+                launch_error='工作区准备已中断；请使用新的创建操作。',
+            )
             phase = 'abandoned'
         if phase == 'abandoned':
             raise RuntimeError(t('工作区准备已中断；请使用新的创建操作。'))
@@ -1250,15 +1435,57 @@ class DesktopApplication:
             details = None
             if plan['path']:
                 self.state.set_phase(instance, 'preparing_workspace')
+                mode_label = plan.get('workspace_mode') or 'copy'
+                if mode_label == 'git_worktree':
+                    ws_start_msg = f"正在基于本地仓库创建独立 Git 工作树与分支 ({plan.get('branch') or 'auto'})…"
+                elif mode_label == 'copy':
+                    ws_start_msg = '正在复制本地源码快照至独立隔离目录…'
+                else:
+                    ws_start_msg = '正在校验并锁定本地直接开发目录…'
+                self.state.record_bootstrap_event(
+                    instance, 'workspace', ws_start_msg, state='running', level='info', phase='preparing_workspace'
+                )
                 try:
                     details = prepare_local_workspace(plan['path'], application_root=self.state.root,
                         snapshot_id=instance, mode=plan['workspace_mode'], branch=plan['branch'],
                         **({'destination': plan['destination']} if plan['workspace_mode'] != 'direct' else {}))
                     self.state.reserve_workspace(instance, details['workspace']['path'])
                 except Exception as error:
+                    err_str = str(error)
                     self.state.abandon_preparation(instance)
-                    raise RuntimeError(str(error)) from error
-            marker = json.loads(record['marker_json'])
+                    self.state.record_bootstrap_event(
+                        instance,
+                        'workspace',
+                        f'准备本地工作区失败：{err_str}',
+                        state='failed',
+                        level='error',
+                        phase='abandoned',
+                        error=err_str,
+                        active=False,
+                        persist=True,
+                        launch_error=err_str,
+                    )
+                    raise RuntimeError(err_str) from error
+                self.state.record_bootstrap_event(
+                    instance,
+                    'workspace',
+                    f"本地源码工作区就绪：包含 {details['file_count']} 个文件，已排除 {details['excluded_count']} 项",
+                    state='completed',
+                    level='success',
+                    phase='submitting',
+                )
+            else:
+                req_dict = plan.get('request') or {}
+                rev_label = req_dict.get('source_revision') or '默认分支'
+                self.state.record_bootstrap_event(
+                    instance,
+                    'workspace',
+                    f"已确认远程 Git 仓库源：{req_dict.get('source_repository')}（版本：{rev_label}）",
+                    state='completed',
+                    level='success',
+                    phase='submitting',
+                )
+            marker = json.loads(self.state.get(instance)['marker_json'] or '{}')
             if details:
                 notices = [plan['notice'], f"本地源码快照包含 {details['file_count']} 个文件，已排除 {details['excluded_count']} 项。", *details['warnings']]
                 marker.update(source_identity_notice='\n'.join(n for n in notices if n), source_details=details)
@@ -1266,34 +1493,98 @@ class DesktopApplication:
                 db.execute("UPDATE instances SET phase='submitting', marker_json=? WHERE id=?", (json.dumps(marker), instance))
             phase = 'submitting'
         record = self.state.get(instance)
-        marker = json.loads(record['marker_json'])
+        marker = json.loads(record['marker_json'] or '{}')
         if phase == 'submitting':
             if not (root / 'run.json').is_file():
                 if self.state.get(instance)['desired_state'] == 'stopped':
                     self.state.abandon_preparation(instance)
+                    self.state.record_bootstrap_event(
+                        instance,
+                        'artifacts',
+                        '用户已取消项目初始化。',
+                        state='failed',
+                        level='warning',
+                        phase='abandoned',
+                        error='工作区准备已中断；请使用新的创建操作。',
+                        active=False,
+                        persist=True,
+                        launch_error='工作区准备已中断；请使用新的创建操作。',
+                    )
                     raise RuntimeError(t('工作区准备已中断；请使用新的创建操作。'))
                 request = MigrationRequest.from_mapping(plan['request'])
-                details = marker['source_details']
+                details = marker.get('source_details')
                 if details:
                     request = replace(request, source_repository=details['source_repository'],
                                       source_revision=details['source_revision'], source_snapshot=details['source_snapshot'],
                                       local_workspace=details['workspace'])
                 operations = self.operations or MigrationOperations()
+
+                def _on_submit_progress(step_id: str, msg_text: str, st: str = 'running') -> None:
+                    self.state.record_bootstrap_event(
+                        instance,
+                        step_id,
+                        msg_text,
+                        state=st,
+                        level='success' if st == 'completed' else 'info',
+                        phase='submitting',
+                    )
+
+                submit_kwargs: dict[str, Any] = {
+                    'run_dir': root,
+                    'run_id': instance,
+                    'model_policy': plan['selected'],
+                }
                 try:
-                    run = operations.submit(request, run_dir=root, run_id=instance, model_policy=plan['selected'])
-                except Exception:
+                    sig_params = inspect.signature(operations.submit).parameters
+                    if 'progress_callback' in sig_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                    ):
+                        submit_kwargs['progress_callback'] = _on_submit_progress
+                    else:
+                        _on_submit_progress('artifacts', '正在封装初始迁移清单与规则载荷…', 'completed')
+                        _on_submit_progress('git_store', '正在初始化内部 GitStore 与工作流状态库…', 'running')
+                except (TypeError, ValueError):
+                    pass
+
+                try:
+                    run = operations.submit(request, **submit_kwargs)
+                    if 'progress_callback' not in submit_kwargs:
+                        _on_submit_progress('git_store', '内部 GitStore 与实例目录已就绪', 'completed')
+                except Exception as error:
+                    err_str = str(error)
                     if not (root / 'run.json').is_file():
                         self.state.abandon_preparation(instance)
+                    self.state.record_bootstrap_event(
+                        instance,
+                        'git_store',
+                        f'初始化内部 Git 仓库与提交工作流失败：{err_str}',
+                        state='failed',
+                        level='error',
+                        phase='abandoned' if not (root / 'run.json').is_file() else 'submitting',
+                        error=err_str,
+                        active=False,
+                        persist=True,
+                        launch_error=err_str,
+                    )
                     raise
             else:
                 from .native_projection import read_run_snapshot_readonly
                 run = None
-            self.state.register(instance, plan['name'], source_identity_notice=marker['source_identity_notice'],
-                                source_details=marker['source_details'])
+            self.state.register(instance, plan['name'], source_identity_notice=marker.get('source_identity_notice'),
+                                source_details=marker.get('source_details'))
             header = read_json(root / 'run.json')
             snapshot = run.snapshot if run else read_run_snapshot_readonly(root, instance)
             publish_snapshot_safely(header, snapshot, force=True)
             self.state.set_phase(instance, 'launching')
+            self.state.record_bootstrap_event(
+                instance,
+                'driver',
+                '正在启动后台持久工作流驱动进程 (PersistentSupervisor)…',
+                state='running',
+                level='info',
+                phase='launching',
+                persist=True,
+            )
             phase = 'launching'
         if phase == 'launching':
             with FileLock(self.state.root / f'control-{instance}.lock'):
@@ -1310,11 +1601,32 @@ class DesktopApplication:
                         environment = {**self.model_settings.runtime_environment(), 'MODPORT_DATA_ROOT': str(self.state.root)}
                         self.supervisor.launch(instance, environment=environment)
                     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-                        self.state.update_launch(instance, error='持久监督器启动失败：' + str(error))
+                        err_msg = '持久监督器启动失败：' + str(error)
+                        self.state.update_launch(instance, error=err_msg)
+                        self.state.record_bootstrap_event(
+                            instance,
+                            'driver',
+                            err_msg,
+                            state='failed',
+                            level='error',
+                            phase='launching',
+                            error=err_msg,
+                            active=False,
+                            persist=True,
+                        )
                         raise RuntimeError(t('实例 {instance_id} 已保存，但持久驱动未能启动：{detail}', instance_id=instance, detail=error)) from error
                     with self.state.transaction() as db:
                         db.execute("UPDATE instances SET phase='ready',launch_error=NULL WHERE id=? AND control_rev=?",
                                    (instance, record['control_rev']))
+                    self.state.record_bootstrap_event(
+                        instance,
+                        'driver',
+                        '持久工作流驱动已就绪，正在装载阶段 1（环境准备）首个任务节点…',
+                        state='completed',
+                        level='success',
+                        phase='ready',
+                        persist=True,
+                    )
         status = self.state.status(instance)
         return {key: status[key] for key in ('id', 'project_name', 'status')}
 
@@ -1327,11 +1639,10 @@ class DesktopApplication:
         if mirror not in {'auto', 'tuna', 'adoptium'}:
             raise ValueError(t('不支持的 Java 安装参数。'))
         if action == 'prepare_workspace':
-            for name in ['instances', 'supervision', 'cache']:
-                path = self.state.root / name
+            for path in (self.state.instances, self.state.root / 'instances', self.state.root / 'supervision', self.state.root / 'cache'):
                 if path.is_symlink():
                     raise ValueError(t('工作目录不能是符号链接。'))
-                path.mkdir(exist_ok=True, mode=0o700)
+                path.mkdir(parents=True, exist_ok=True, mode=0o700)
             return {'message': t('工作目录已准备。'), 'environment': self.environment()}
         if action in {'install_java_modport', 'install_java_global'}:
             from .java_installer import install_java_runtime
@@ -1395,6 +1706,47 @@ class DesktopApplication:
             'environment': self.environment(),
         }
 
+    def configure_local_instances(self, body):
+        if not isinstance(body, dict) or set(body) != {'path'} or not isinstance(body.get('path'), str):
+            raise ValueError(t('不支持的独立实例目录参数。'))
+        from .desktop_state import configure_local_instances_dir, validate_instances_directory
+
+        try:
+            candidate = validate_instances_directory(body['path'], application_root=self.state.root)
+        except ValueError as error:
+            raw = str(error)
+            if 'system folder' in raw or 'drive root' in raw:
+                raise ValueError(t('不能将系统目录、磁盘根目录或用户主目录直接设为独立实例目录，请在其下新建独立文件夹（如 D:\\ModPort）。')) from error
+            if 'symbolic links' in raw or 'reparse' in raw.lower():
+                raise ValueError(t('独立实例目录不能包含符号链接或目录联接。')) from error
+            if 'not a directory' in raw:
+                raise ValueError(t('所选目录不存在或不是有效目录。')) from error
+            raise ValueError(raw) from error
+
+        with self.state.transaction() as db:
+            for row in db.execute('SELECT path FROM workspace_reservations'):
+                ws = Path(row['path']).resolve()
+                if candidate == ws or candidate in ws.parents or ws in candidate.parents:
+                    raise ValueError(t('所选独立实例目录与现有迁移开发区重叠，请选择独立空目录。'))
+
+        resolved, source = configure_local_instances_dir(self.state.root, candidate)
+        self.state.refresh_instances_dir()
+        self.remote_monitor.set_instances_root(self.state.instances)
+        detail = f"{resolved} ({t('自定义')})" if source == 'custom' else str(resolved)
+        msg = (
+            t('已切换独立实例目录（新建迁移项目将保存在此目录）：{detail}', detail=str(resolved))
+            if source == 'custom'
+            else t('已恢复默认独立实例目录：{detail}', detail=str(resolved))
+        )
+        return {
+            'cancelled': False,
+            'instances_dir': str(resolved),
+            'source': source,
+            'detail': detail,
+            'message': msg,
+            'environment': self.environment(),
+        }
+
     def request(self, method, path, body=None):
         if method not in {'GET', 'POST'} or not isinstance(path, str) or '?' in path or '#' in path or '%' in path:
             raise ValueError(t('Unsupported application request'))
@@ -1412,10 +1764,25 @@ class DesktopApplication:
                     raise ValueError('GitHub login cancellation does not accept parameters')
                 return self.github.cancel_login()
             raise KeyError(path)
+        if path == '/api/wiki/distill' and method == 'GET':
+            return self.wiki_distill.latest_session()
+        if path == '/api/wiki/distill' and method == 'POST':
+            if not isinstance(body, dict) or not ({'instance_id'} <= set(body)) or (set(body) - {'instance_id', 'force_restart'}):
+                raise ValueError('Wiki distillation requires an instance ID')
+            instance_id = body['instance_id']
+            self.state.status(instance_id)
+            return self.wiki_distill.start_session(
+                instance_id,
+                self.state.run_dir(instance_id),
+                force_restart=bool(body.get('force_restart', False)),
+            )
+        distill_match = re.fullmatch(r'/api/wiki/distill/([a-f0-9-]{8,64})', path)
+        if distill_match and method == 'GET':
+            return self.wiki_distill.get_session(distill_match.group(1))
         if path == '/api/wiki/contributions' and method == 'GET':
             # List previews rather than duplicating every research body and file
             # payload; the renderer loads the selected draft through its ID route.
-            keys = ('id', 'title', 'kind', 'source', 'target', 'status', 'pr_url')
+            keys = ('id', 'title', 'kind', 'source', 'target', 'status', 'pr_url', 'schema_version', 'receipt_id', 'submission_mode')
             return {'drafts': [{key: draft[key] for key in keys if key in draft}
                               for draft in self.wiki_contributions.list_drafts()]}
         if path == '/api/wiki/export' and method == 'POST':
@@ -1430,13 +1797,20 @@ class DesktopApplication:
                 raise ValueError('Wiki update accepts only a knowledge revision')
             from .wiki_knowledge import refresh_cache
             return refresh_cache(revision=body.get('revision'), cache_root=self.state.root / 'wiki-cache')
-        contribution = re.fullmatch(r'/api/wiki/contributions/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(/submit)?', path)
+        contribution = re.fullmatch(r'/api/wiki/contributions/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(/submit|/submit-json)?', path)
         if contribution:
             draft_id, action = contribution.groups()
-            if action and method == 'POST':
+            if action == '/submit' and method == 'POST':
                 if not isinstance(body, dict) or set(body) != {'expected_login'}:
                     raise ValueError('Contribution submission requires the displayed GitHub account')
                 return self.github.submit(draft_id, expected_login=body['expected_login'])
+            if action == '/submit-json' and method == 'POST':
+                if body not in (None, {}) and (not isinstance(body, dict) or (set(body) - {'worker_url'})):
+                    raise ValueError('Pure JSON contribution submission accepts only an optional worker_url')
+                return self.wiki_contributions.submit_pure_json(
+                    draft_id,
+                    worker_url=(body or {}).get('worker_url') if isinstance(body, dict) else None,
+                )
             if not action and method == 'GET':
                 return self.wiki_contributions.read(draft_id)
             if not action and method == 'POST':
@@ -1496,6 +1870,7 @@ class DesktopApplication:
                             'provider_id': p['id'],
                             'model_id': m['id'],
                             'base_url': p.get('base_url'),
+                            'off_peak_pricing': bool(m.get('off_peak_pricing', False)),
                         }
                         for p in saved.get('providers', [])
                         for m in p.get('models', [])
@@ -1512,6 +1887,7 @@ class DesktopApplication:
                             'provider_id': str(entry.get('provider_id') or ''),
                             'model_id': str(entry.get('model_id') or ''),
                             'base_url': str(entry.get('base_url') or '') or None,
+                            'off_peak_pricing': bool(entry.get('off_peak_pricing', False)),
                         })
                 return fetch_model_prices(lookup_items, force_refresh=bool(body.get('force_refresh', False)))
             if path == '/api/preferences':
@@ -1552,6 +1928,21 @@ class DesktopApplication:
             if path == '/api/local-java':
                 # Native main process only: excluded from the renderer's API allowlist.
                 return self.configure_local_java(body)
+            if path == '/api/local-instances':
+                # Native main process only: excluded from the renderer's API allowlist.
+                return self.configure_local_instances(body)
+            if path == '/api/setup/instances/clear-custom':
+                if body:
+                    raise ValueError(t('不支持的独立实例目录参数。'))
+                from .desktop_state import clear_configured_instances_dir
+
+                clear_configured_instances_dir(self.state.root)
+                self.state.refresh_instances_dir()
+                self.remote_monitor.set_instances_root(self.state.instances)
+                return {
+                    'message': t('已恢复默认独立实例目录：{detail}', detail=str(self.state.instances)),
+                    'environment': self.environment(),
+                }
             if path == '/api/setup/java/start':
                 allowed_java = {'scope', 'mirror', 'replace_active'}
                 if set(body) - allowed_java or 'scope' not in body:
@@ -1605,6 +1996,9 @@ class DesktopApplication:
         artifact_match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})/artifact/([A-Za-z0-9_.-]{1,120})', path)
         if artifact_match and method == 'GET':
             return self.state.read_run_artifact(artifact_match.group(1), artifact_match.group(2))
+        attachment_match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})/chat-attachments/([a-f0-9]{32})', path)
+        if attachment_match and method == 'GET':
+            return self.state.read_chat_attachment(attachment_match.group(1), attachment_match.group(2))
         match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})(?:/(chat|cancel|rework))?', path)
         if not match:
             raise KeyError(t('Unknown application endpoint'))
@@ -1612,8 +2006,24 @@ class DesktopApplication:
         self.state.get(instance_id)
         if method == 'GET' and action is None:
             return localize_run_display(self.state.status(instance_id))
-        if method == 'POST' and action == 'chat' and set(body) == {'message'}:
-            return self.state.enqueue_message(instance_id, body['message'])
+        if method == 'POST' and action == 'chat':
+            allowed_chat = {'message', 'images', 'thread_id', 'model_override'}
+            if not set(body) <= allowed_chat or not (set(body) & {'message', 'images'}):
+                raise ValueError(t('Unsupported lifecycle request'))
+            raw_message = body.get('message', '')
+            if raw_message is None:
+                raw_message = ''
+            result = self.state.enqueue_message(
+                instance_id,
+                raw_message,
+                images=body.get('images'),
+                thread_id=body.get('thread_id'),
+                model_override=body.get('model_override'),
+            )
+            queued_row = self.state.get_message(result['id'])
+            if queued_row and queued_row.get('dispatch_mode') == 'on_demand':
+                self._spawn_ondemand_chat(instance_id, result['id'])
+            return result
         if method == 'POST' and action == 'rework':
             allowed = {'target_ticket_ids', 'instructions', 'resume_only', 'operation_id'}
             if set(body) - allowed:

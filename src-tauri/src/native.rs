@@ -24,6 +24,21 @@ impl LanguageStore {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn parse_macos_apple_languages(raw: &str) -> Option<String> {
+        for line in raw.lines() {
+            let trimmed = line.trim().trim_end_matches(',').trim();
+            if trimmed.is_empty() || trimmed == "(" || trimmed == ")" {
+                continue;
+            }
+            let unquoted = trimmed.trim_matches('"').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+        None
+    }
+
     fn system_default_locale() -> String {
         #[cfg(windows)]
         {
@@ -38,6 +53,32 @@ impl LanguageStore {
                 let decoded = String::from_utf16_lossy(slice);
                 if !decoded.trim().is_empty() {
                     return decoded;
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+            {
+                if output.status.success() {
+                    if let Some(lang) = Self::parse_macos_apple_languages(
+                        &String::from_utf8_lossy(&output.stdout),
+                    ) {
+                        return lang;
+                    }
+                }
+            }
+            if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+            {
+                if output.status.success() {
+                    let decoded = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !decoded.is_empty() {
+                        return decoded;
+                    }
                 }
             }
         }
@@ -196,6 +237,36 @@ pub async fn modport_select_java_directory(
     .await
 }
 
+#[tauri::command]
+pub async fn modport_select_instances_directory(
+    app: AppHandle,
+    sidecar: State<'_, Arc<PythonSidecar>>,
+    lang_store: State<'_, LanguageStore>,
+    language: Option<String>,
+) -> Result<Value, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let picked = rx.await.map_err(|_| "Folder selection cancelled".to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(json!({ "cancelled": true }));
+    };
+    let path_buf = file_path
+        .into_path()
+        .map_err(|_| "Selected folder path is not a local filesystem directory".to_string())?;
+    let lang = language.unwrap_or_else(|| lang_store.get());
+    forward_to_sidecar(
+        &sidecar,
+        "POST",
+        "/api/local-instances",
+        Some(json!({ "path": path_buf.to_string_lossy() })),
+        &lang,
+        true,
+    )
+    .await
+}
+
 pub fn java_download_url_for_mirror(mirror: Option<&str>) -> &'static str {
     match mirror.unwrap_or("adoptium") {
         "tuna" => "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/21/jdk/",
@@ -259,7 +330,7 @@ pub async fn modport_open_artifacts(
     if !PythonSidecar::is_valid_instance_id(&instance_id) {
         return Err("Invalid instance ID".to_string());
     }
-    let _ = forward_to_sidecar(
+    let run = forward_to_sidecar(
         &sidecar,
         "GET",
         &format!("/api/runs/{instance_id}"),
@@ -268,7 +339,8 @@ pub async fn modport_open_artifacts(
         false,
     )
     .await?;
-    let artifacts = sidecar.artifacts_dir(&instance_id)?;
+    let hinted = run.get("artifacts_dir").and_then(|v| v.as_str());
+    let artifacts = sidecar.artifacts_dir(&instance_id, hinted)?;
     app.opener()
         .open_path(artifacts.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| format!("Could not open artifacts directory: {e}"))?;
@@ -336,6 +408,16 @@ mod tests {
         assert_eq!(LanguageStore::normalize("zh"), "zh-CN");
         assert_eq!(LanguageStore::normalize("en-US"), "en");
         assert_eq!(LanguageStore::normalize("fr-FR"), "en");
+        assert_eq!(
+            LanguageStore::parse_macos_apple_languages("(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n"),
+            Some("zh-Hans-CN".to_string())
+        );
+        assert_eq!(
+            LanguageStore::normalize(
+                &LanguageStore::parse_macos_apple_languages("(\n    \"zh-Hans-CN\"\n)").unwrap()
+            ),
+            "zh-CN"
+        );
 
         #[cfg(unix)]
         {

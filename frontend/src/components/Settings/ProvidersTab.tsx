@@ -12,7 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { api } from '../../api/client';
 import type { ProviderModelSpec, ProviderSpec } from '../../api/types';
 import { formatInteger } from '../../lib/format';
-import { Button, Input, Select, StatusPill, cn } from '../ui/Primitives';
+import { Button, Input, Select, StatusPill, Switch, cn } from '../ui/Primitives';
 
 interface ProbeFeedback {
   ok: boolean;
@@ -23,17 +23,16 @@ const ARM_CONFIRM_TIMEOUT_MS = 4000;
 const MAX_VISIBLE_MODEL_RESULTS = 150;
 const REASONING_EFFORT_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}$/;
 
-const CONTEXT_WINDOW_PRESETS: ReadonlyArray<{ label: string; value: number }> = [
-  { label: '32K', value: 32_000 },
-  { label: '64K', value: 64_000 },
-  { label: '128K', value: 128_000 },
-  { label: '200K', value: 200_000 },
-  { label: '256K', value: 256_000 },
-  { label: '272K', value: 272_000 },
-  { label: '400K', value: 400_000 },
-  { label: '1M', value: 1_000_000 },
-  { label: '1.05M', value: 1_050_000 },
-  { label: '2M', value: 2_000_000 },
+interface ContextWindowPreset {
+  label: string;
+  value: number;
+  maxOutput: number;
+}
+
+const CONTEXT_WINDOW_PRESETS: ReadonlyArray<ContextWindowPreset> = [
+  { label: '100K', value: 100_000, maxOutput: 16_000 },
+  { label: '272K', value: 272_000, maxOutput: 32_000 },
+  { label: '1M', value: 1_000_000, maxOutput: 128_000 },
 ];
 
 const REASONING_EFFORT_PRESETS = [
@@ -510,9 +509,11 @@ function ModelIdCombobox({
 function ContextWindowCombobox({
   value,
   onChange,
+  onSelectPreset,
 }: {
   value: number;
   onChange: (next: number) => void;
+  onSelectPreset: (preset: ContextWindowPreset) => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -525,9 +526,9 @@ function ContextWindowCombobox({
     anchorRef,
     popoverRef,
     onClose: close,
-    minWidth: 196,
-    maxWidth: 224,
-    estimatedHeight: 340,
+    minWidth: 236,
+    maxWidth: 280,
+    estimatedHeight: 152,
   });
 
   return (
@@ -573,7 +574,11 @@ function ContextWindowCombobox({
             <div className="border-b border-rule bg-canvas/60 px-2.5 py-1.5 text-[10.5px] font-medium text-ink-muted">
               {t('settings.contextWindowPresetsTitle')}
             </div>
-            <div role="listbox" className="max-h-[312px] overflow-y-auto py-1">
+            <div
+              role="listbox"
+              aria-label={t('settings.contextWindowPresetsTitle')}
+              className="max-h-[312px] overflow-y-auto py-1"
+            >
               {CONTEXT_WINDOW_PRESETS.map((preset) => {
                 const isSelected = value === preset.value;
                 return (
@@ -583,11 +588,11 @@ function ContextWindowCombobox({
                     role="option"
                     aria-selected={isSelected}
                     onClick={() => {
-                      onChange(preset.value);
+                      onSelectPreset(preset);
                       setOpen(false);
                     }}
                     className={cn(
-                      'flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left font-mono text-[11.5px] hover:bg-hover transition-colors',
+                      'flex w-full items-center justify-between gap-3 px-2.5 py-1.5 text-left font-mono text-[11.5px] hover:bg-hover transition-colors',
                       isSelected ? 'text-patina font-semibold bg-patina-tint/60' : 'text-ink-primary',
                     )}
                   >
@@ -601,7 +606,9 @@ function ContextWindowCombobox({
                       <span>{preset.label}</span>
                     </span>
                     <span className="text-[11px] text-ink-muted tabular-nums">
-                      {formatInteger(preset.value)}
+                      {t('settings.contextWindowPresetOutput', {
+                        maxOutput: formatInteger(preset.maxOutput),
+                      })}
                     </span>
                   </button>
                 );
@@ -918,11 +925,22 @@ export function ProvidersTab({
 
   function addModel(pIdx: number) {
     const p = providers[pIdx];
+    const previousModel = p.models[p.models.length - 1];
+    const inheritedEfforts =
+      previousModel && previousModel.reasoning_efforts.length > 0
+        ? [...previousModel.reasoning_efforts]
+        : ['none'];
+    const existingIds = new Set(p.models.map((m) => m.id));
+    let seq = p.models.length + 1;
+    while (existingIds.has(`custom-model-${seq}`)) {
+      seq += 1;
+    }
     const nextModel: ProviderModelSpec = {
-      id: `custom-model-${p.models.length + 1}`,
-      context_window: 128000,
-      max_output_tokens: 16384,
-      reasoning_efforts: ['none'],
+      id: `custom-model-${seq}`,
+      context_window: 272_000,
+      max_output_tokens: 32_000,
+      reasoning_efforts: inheritedEfforts,
+      off_peak_pricing: false,
     };
     updateProvider(pIdx, { models: [...p.models, nextModel] });
     setEditingModel({ pIdx, mIdx: p.models.length });
@@ -1088,8 +1106,15 @@ export function ProvidersTab({
                       className="flex items-center justify-between gap-4 rounded-[4px] border border-rule bg-canvas px-3 py-1.5 text-[12px] min-w-[240px]"
                     >
                       <span className="font-mono font-medium text-ink-primary">{m.id}</span>
-                      <span className="font-mono text-[11px] text-ink-muted">
-                        {(m.context_window / 1000).toFixed(1)}k ctx
+                      <span className="inline-flex items-center gap-1.5">
+                        {m.off_peak_pricing && (
+                          <span className="rounded-[3px] border border-brass-rule bg-brass-tint px-1.5 py-0 font-mono text-[10px] text-brass">
+                            {t('settings.offPeakTag')}
+                          </span>
+                        )}
+                        <span className="font-mono text-[11px] text-ink-muted">
+                          {(m.context_window / 1000).toFixed(1)}k ctx
+                        </span>
                       </span>
                     </div>
                   ))}
@@ -1163,6 +1188,9 @@ export function ProvidersTab({
                           <th className="py-2 pr-3 font-medium">{t('settings.contextWindow')}</th>
                           <th className="py-2 pr-3 font-medium">{t('settings.maxOutput')}</th>
                           <th className="py-2 pr-3 font-medium">{t('settings.reasoningEfforts')}</th>
+                          <th className="py-2 pr-3 font-medium whitespace-nowrap">
+                            {t('settings.offPeakColumn')}
+                          </th>
                           <th className="py-2 text-right font-medium">{t('settings.actions')}</th>
                         </tr>
                       </thead>
@@ -1189,6 +1217,12 @@ export function ProvidersTab({
                                     onChange={(nextCtx) =>
                                       updateModel(pIdx, mIdx, { context_window: nextCtx })
                                     }
+                                    onSelectPreset={(preset) =>
+                                      updateModel(pIdx, mIdx, {
+                                        context_window: preset.value,
+                                        max_output_tokens: preset.maxOutput,
+                                      })
+                                    }
                                   />
                                 </td>
                                 <td className="py-2 pr-2 align-middle">
@@ -1213,6 +1247,27 @@ export function ProvidersTab({
                                     }
                                   />
                                 </td>
+                                <td className="py-2 pr-3 align-middle whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-2">
+                                    <Switch
+                                      checked={Boolean(m.off_peak_pricing)}
+                                      onCheckedChange={(checked) =>
+                                        updateModel(pIdx, mIdx, { off_peak_pricing: checked })
+                                      }
+                                      aria-label={t('settings.offPeakToggleAria', { model: m.id })}
+                                    />
+                                    <span
+                                      className={cn(
+                                        'text-[11px]',
+                                        m.off_peak_pricing ? 'font-medium text-brass' : 'text-ink-muted',
+                                      )}
+                                    >
+                                      {m.off_peak_pricing
+                                        ? t('settings.offPeakEnabled')
+                                        : t('settings.offPeakDisabled')}
+                                    </span>
+                                  </div>
+                                </td>
                                 <td className="py-2 text-right align-middle whitespace-nowrap">
                                   <Button size="sm" variant="primary" onClick={() => setEditingModel(null)}>
                                     {t('app.done')}
@@ -1232,6 +1287,27 @@ export function ProvidersTab({
                               </td>
                               <td className="py-2.5 pr-3 font-mono text-ink-secondary">
                                 {m.reasoning_efforts.join(', ') || 'none'}
+                              </td>
+                              <td className="py-2.5 pr-3 align-middle whitespace-nowrap">
+                                <div className="inline-flex items-center gap-2">
+                                  <Switch
+                                    checked={Boolean(m.off_peak_pricing)}
+                                    onCheckedChange={(checked) =>
+                                      updateModel(pIdx, mIdx, { off_peak_pricing: checked })
+                                    }
+                                    aria-label={t('settings.offPeakToggleAria', { model: m.id })}
+                                  />
+                                  <span
+                                    className={cn(
+                                      'text-[11px]',
+                                      m.off_peak_pricing ? 'font-medium text-brass' : 'text-ink-muted',
+                                    )}
+                                  >
+                                    {m.off_peak_pricing
+                                      ? t('settings.offPeakEnabled')
+                                      : t('settings.offPeakDisabled')}
+                                  </span>
+                                </div>
                               </td>
                               <td className="py-2.5 text-right whitespace-nowrap">
                                 <div className="inline-flex items-center gap-1.5">

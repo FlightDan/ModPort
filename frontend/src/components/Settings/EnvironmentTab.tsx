@@ -239,6 +239,33 @@ export function EnvironmentTab({
     }
   }
 
+  async function handleSelectInstancesDir() {
+    setJavaRequestBusy(true);
+    try {
+      const selected = await getBridge().selectInstancesDirectory();
+      if (selected.cancelled) return;
+      onNotify('success', selected.message);
+      await onRefreshBootstrap();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setJavaRequestBusy(false);
+    }
+  }
+
+  async function handleClearCustomInstancesDir() {
+    setJavaRequestBusy(true);
+    try {
+      const res = await api.clearCustomInstances();
+      onNotify('info', res.message);
+      await onRefreshBootstrap();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setJavaRequestBusy(false);
+    }
+  }
+
   async function handleOpenManualDownload(mirror?: 'tuna' | 'adoptium') {
     try {
       await getBridge().openJavaDownloadPage(mirror);
@@ -367,8 +394,10 @@ export function EnvironmentTab({
           <div className="divide-y divide-rule/60">
             {checks.map((chk) => {
               const isJavaRow = chk.id === 'java';
+              const isWorkspaceRow = chk.id === 'workspace';
               const isJavaInstalling = isJavaRow && isJavaActive;
               const isCustomJava = isJavaRow && chk.ready && chk.source === 'custom';
+              const isCustomWorkspace = isWorkspaceRow && chk.source === 'custom';
               const javaPct =
                 isJavaInstalling &&
                 typeof effectiveJavaInstall?.percent === 'number' &&
@@ -395,14 +424,38 @@ export function EnvironmentTab({
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {chk.action === 'prepare_workspace' && (
-                        <Button
-                          size="sm"
-                          disabled={checkingEnv}
-                          onClick={() => void handleSetupAction('prepare_workspace')}
-                        >
-                          {chk.action_label || t('settings.prepareWorkspace')}
-                        </Button>
+                      {isWorkspaceRow && capabilities.local_folder_picker ? (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={checkingEnv}
+                            onClick={() => void handleSelectInstancesDir()}
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            {t('settings.changeInstancesDir')}
+                          </Button>
+                          {isCustomWorkspace && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={checkingEnv}
+                              onClick={() => void handleClearCustomInstancesDir()}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              {t('settings.resetInstancesDir')}
+                            </Button>
+                          )}
+                        </>
+                      ) : (
+                        chk.action === 'prepare_workspace' && (
+                          <Button
+                            size="sm"
+                            disabled={checkingEnv}
+                            onClick={() => void handleSetupAction('prepare_workspace')}
+                          >
+                            {chk.action_label || t('settings.prepareWorkspace')}
+                          </Button>
+                        )
                       )}
 
                       {isJavaRow && chk.ready && capabilities.local_folder_picker && !isJavaInstalling && (

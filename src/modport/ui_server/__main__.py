@@ -2,14 +2,62 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 from pathlib import Path
 import sys
 import threading
+from typing import Callable
 
 import click
 
 from .app import UvicornServerHandle, create_app
+
+
+def _detach_parent_liveness_pipe() -> Callable[[], None]:
+    """Move parent-liveness stdin pipe off fd 0 / STD_INPUT_HANDLE so child processes never inherit it."""
+    try:
+        in_fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        def _fallback_wait() -> None:
+            while sys.stdin.buffer.read(4096):
+                pass
+
+        return _fallback_wait
+
+    parent_fd = os.dup(in_fd)
+    os.set_inheritable(parent_fd, False)
+    null_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(null_fd, in_fd)
+    finally:
+        os.close(null_fd)
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(in_fd))
+        except Exception:
+            pass
+
+    def _wait_for_parent_close() -> None:
+        try:
+            while True:
+                chunk = os.read(parent_fd, 4096)
+                if not chunk:
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+
+    return _wait_for_parent_close
 
 
 @click.command(
@@ -43,9 +91,16 @@ def _cli(
         if not root.is_absolute():
             raise click.UsageError("--data-root must be absolute")
         token = sys.stdin.readline(129).strip()
+        wait_parent_eof = _detach_parent_liveness_pipe()
         from ..desktop_service import DesktopApplication
 
         application = DesktopApplication(root)
+        if callable(getattr(application, "reconcile_incomplete_creations", None)):
+            threading.Thread(
+                target=application.reconcile_incomplete_creations,
+                name="ui-server-startup-reconcile",
+                daemon=True,
+            ).start()
         app = create_app(
             mode="desktop",
             application=application,
@@ -73,8 +128,7 @@ def _cli(
             on_close=_cleanup,
         ) as server:
             def _close_with_parent() -> None:
-                while sys.stdin.buffer.read(4096):
-                    pass
+                wait_parent_eof()
                 server.shutdown()
 
             threading.Thread(

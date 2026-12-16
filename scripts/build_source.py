@@ -23,6 +23,9 @@ PROJECT_FILES = (
     'docs/README.md', 'docs/WORKFLOW.md', 'docs/EVIDENCE_PROTOCOL.md',
     'docs/DESKTOP.md', 'docs/BUILDING.md', 'docs/WIKI_KNOWLEDGE.md',
 )
+OPTIONAL_PROJECT_FILES = (
+    'scripts/install_linux.sh',
+)
 SOURCE_SUFFIXES = {
     '.py', '.md', '.json', '.js', '.cjs', '.mjs', '.css', '.html', '.ts', '.tsx', '.jsx',
     '.sh', '.java', '.typed', '.woff', '.woff2', '.svg', '.rs', '.toml', '.ico', '.icns', '.png',
@@ -71,6 +74,10 @@ def copy_project_sources(root: Path, destination: Path):
     """Copy current editable source, tests, frontend, Tauri shell and reusable docs, not local state."""
     for name in PROJECT_FILES:
         copy_file(root / name, destination / name, root=root)
+    for name in OPTIONAL_PROJECT_FILES:
+        candidate = root / name
+        if candidate.exists() or candidate.is_symlink():
+            copy_file(candidate, destination / name, root=root)
     for name in ('src/modport', 'tests', 'frontend', 'src-tauri'):
         copy_source_tree(root, name, destination / name)
 

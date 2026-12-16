@@ -359,6 +359,26 @@ def _sandboxed_build_command(
     if eff_operation is not None or environment is not None:
         environment = normalize_sandbox_environment(eff_operation, environment)
         args = wrap_headless_display(args, environment=environment)
+    if sys.platform == "darwin":
+        from .macos_build import build_command as _macos_build_command
+
+        return _macos_build_command(
+            root,
+            workspace,
+            args,
+            cache_name=cache_name,
+            java_home=java_home,
+            environment=environment,
+            readonly_workspace=readonly_workspace,
+            gradle_ro_cache=gradle_ro_cache,
+            operation=eff_operation,
+            timeout_seconds=timeout_seconds,
+            writable_workspace_paths=writable_workspace_paths,
+            artifact_runtime_directory=artifact_runtime_directory,
+            artifact_init_script=artifact_init_script,
+            runtime_selection=validated_sel,
+            _defer_shared_lease=_defer_shared_lease,
+        )
     external = prepare_external_build(
         root,
         workspace,
@@ -553,7 +573,7 @@ def _forge_baseline_init(root: Path, *, cache_name: str = "gradle-cache") -> str
     init_path = root / "artifacts" / "harness-wiring" / "modport-forge-baseline.init.gradle"
     init_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(init_path, FORGE_BASELINE_INIT.encode("utf-8"))
-    return str(init_path.resolve()) if os.name == "nt" else "/modport-wiring/modport-forge-baseline.init.gradle"
+    return str(init_path.resolve()) if (os.name == "nt" or sys.platform == "darwin") else "/modport-wiring/modport-forge-baseline.init.gradle"
 
 
 def _java_version_output_matches(version_output: str, required_java: str) -> bool:
@@ -822,12 +842,15 @@ def _is_valid_materialized_mdk(mdk: Path, *, require_git: bool = False) -> bool:
         return False
     if has_git:
         try:
+            run_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
             res = subprocess.run(
                 ["git", "-C", str(mdk), "rev-parse", "--verify", "HEAD^{commit}"],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=15,
+                **run_extra,
             )
             return res.returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -947,7 +970,7 @@ def ensure_locked_mdk_materialized(
             staging = staging_root / "mdk"
             try:
                 cloned = _exec(
-                    ["git", "clone", "--depth", "1", mdk_repo, str(staging)],
+                    ["git", "-c", "core.longpaths=true", "clone", "--depth", "1", mdk_repo, str(staging)],
                     cwd=root,
                     log=logs_dir / "mdk-materialize-clone.log",
                     timeout=300,
@@ -1393,7 +1416,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
                 cloned = False
                 for repo_url in clone_candidates:
                     if _exec(
-                        ["git", "clone", "--depth", "1", repo_url, str(stage_mdk)],
+                        ["git", "-c", "core.longpaths=true", "clone", "--depth", "1", repo_url, str(stage_mdk)],
                         cwd=root,
                         log=root / "logs" / "mdk-clone.log",
                         timeout=600,

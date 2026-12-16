@@ -1,14 +1,8 @@
-import * as Checkbox from '@radix-ui/react-checkbox';
-import { Check, FolderOpen } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { AlertTriangle, FolderOpen, MessageSquarePlus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Capabilities, DeliveryGate, RunDetail } from '../../api/types';
 import { formatBytes } from '../../lib/format';
-import {
-  DEFAULT_SELF_CHECK_KEYS,
-  loadSelfCheckState,
-  toggleSelfCheckItem,
-} from '../../lib/selfCheck';
+import { DEFAULT_SELF_CHECK_KEYS } from '../../lib/selfCheck';
 import { Button, StatusPill, cn } from '../ui/Primitives';
 
 function gateTone(status: DeliveryGate['status']): 'patina' | 'oxide' | 'brass' | 'neutral' {
@@ -23,15 +17,13 @@ export function DeliveryView({
   capabilities,
   onOpenArtifact,
   onOpenArtifactsFolder,
-  onOpenSupervisor,
-  onOpenRework,
+  onStartIssueRework,
 }: {
   run: RunDetail;
   capabilities: Capabilities;
   onOpenArtifact: (filename: string) => void;
   onOpenArtifactsFolder: () => void;
-  onOpenSupervisor: () => void;
-  onOpenRework: () => void;
+  onStartIssueRework: () => void;
 }) {
   const { t } = useTranslation();
   const delivery = run.delivery;
@@ -40,24 +32,10 @@ export function DeliveryView({
   const totalCount = delivery?.total_gates ?? (gates.length || 3);
   const allPassed = Boolean(delivery?.all_hard_gates_passed);
 
-  const checkKeys =
+  const uncoveredKeys =
     delivery?.pending_verification && delivery.pending_verification.length > 0
       ? delivery.pending_verification
       : [...DEFAULT_SELF_CHECK_KEYS];
-
-  const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>(() =>
-    loadSelfCheckState(run.id),
-  );
-
-  useEffect(() => {
-    setCheckedMap(loadSelfCheckState(run.id));
-  }, [run.id]);
-
-  const checkedCount = checkKeys.filter((k) => checkedMap[k]).length;
-
-  function handleToggle(key: string) {
-    setCheckedMap(toggleSelfCheckItem(run.id, key));
-  }
 
   return (
     <div className="flex-1 overflow-y-auto min-h-0">
@@ -201,91 +179,67 @@ export function DeliveryView({
           )}
         </section>
 
-        {/* RIGHT COLUMN: Honest In-Game Verification Boundary (Dashed Warm Brass) */}
-        <section className="flex flex-col justify-between gap-5 p-6 bg-canvas border-t border-dashed border-brass-rule xl:border-t-0 xl:border-l">
-          <div className="flex flex-col gap-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-[15px] font-semibold text-brass">
-                  {t('delivery.honestTitle')}
+        {/* RIGHT COLUMN: Unified Manual Playtest Warning + Uncovered Scope + Single Rework Entry */}
+        <section className="flex flex-col gap-4 p-6 bg-canvas border-t border-rule xl:border-t-0 xl:border-l">
+          <div
+            role="note"
+            className="rounded-[6px] border border-brass-rule bg-brass-tint/75 p-4 flex flex-col gap-3.5"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 text-brass shrink-0" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <h2 className="text-[13.5px] font-semibold text-brass leading-snug">
+                  {t('delivery.manualWarningTitle')}
                 </h2>
-                <p className="mt-1 text-[12px] text-ink-secondary leading-relaxed">
-                  {t('delivery.honestDesc')}
+                <p className="mt-1.5 text-[12.5px] text-ink-primary leading-relaxed">
+                  {t('delivery.manualWarningBody')}
                 </p>
               </div>
-              <StatusPill tone="brass" className="tabular-nums">
-                {t('delivery.selfCheckCount', { checked: checkedCount, total: checkKeys.length })}
-              </StatusPill>
             </div>
 
-            <div className="flex flex-col gap-3">
-              {checkKeys.map((key) => {
-                const isChecked = Boolean(checkedMap[key]);
-                const title = t(`delivery.checks.${key}.title`, { defaultValue: key });
-                const desc = t(`delivery.checks.${key}.desc`, { defaultValue: '' });
-                return (
-                  <label
-                    key={key}
-                    className={cn(
-                      'flex items-start gap-3 rounded-[6px] border p-3.5 cursor-pointer transition-colors duration-150',
-                      isChecked
-                        ? 'border-patina-rule bg-patina-tint/75'
-                        : 'border-rule bg-bench hover:border-brass-rule',
-                    )}
-                  >
-                    <Checkbox.Root
-                      checked={isChecked}
-                      onCheckedChange={() => handleToggle(key)}
-                      className={cn(
-                        'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] border transition-colors',
-                        isChecked
-                          ? 'border-patina bg-patina text-patina-ink'
-                          : 'border-rule-strong bg-canvas',
-                      )}
-                    >
-                      <Checkbox.Indicator>
-                        <Check className="h-3 w-3 stroke-[3]" />
-                      </Checkbox.Indicator>
-                    </Checkbox.Root>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[13px] font-semibold text-ink-primary">{title}</span>
-                        <span
-                          className={cn(
-                            'text-[11px] font-medium shrink-0',
-                            isChecked ? 'text-patina' : 'text-brass',
-                          )}
-                        >
-                          {isChecked ? t('delivery.checkedLocal') : t('delivery.pendingInGame')}
-                        </span>
+            <div className="border-t border-brass-rule/50 pt-3.5 flex flex-col gap-2.5">
+              <h3 className="text-[11.5px] font-medium text-brass">
+                {t('delivery.uncoveredHeading')}
+              </h3>
+              <ul className="flex flex-col gap-2.5">
+                {uncoveredKeys.map((key) => {
+                  const fallbackLabel = key.startsWith('probe:') ? key.slice('probe:'.length) : key;
+                  const title = t(`delivery.checks.${key}.title`, { defaultValue: fallbackLabel });
+                  const desc = t(`delivery.checks.${key}.desc`, { defaultValue: '' });
+                  return (
+                    <li key={key} className="flex items-start gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className="mt-[6px] h-1.5 w-1.5 rounded-full bg-brass shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[12.5px] font-medium text-ink-primary leading-snug">
+                          {title}
+                        </div>
+                        {desc && (
+                          <p className="mt-0.5 text-[12px] text-ink-secondary leading-relaxed">
+                            {desc}
+                          </p>
+                        )}
                       </div>
-                      {desc && (
-                        <p className="mt-1 text-[12px] text-ink-secondary leading-relaxed">{desc}</p>
-                      )}
-                    </div>
-                  </label>
-                );
-              })}
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           </div>
 
-          <div className="flex flex-col gap-3 pt-4 border-t border-dashed border-brass-rule/70">
-            <div className="rounded-[4px] border border-dashed border-brass-rule bg-brass-tint/60 p-3 text-[11.5px] text-ink-secondary leading-relaxed">
-              {t('delivery.honestNote')}
-            </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {capabilities.view_messages && (
-                <Button size="sm" onClick={onOpenSupervisor}>
-                  {t('delivery.reviewInSession')}
-                </Button>
-              )}
-              {capabilities.rework_run && (
-                <Button size="sm" variant="default" onClick={onOpenRework} className="border-brass-rule text-ink-primary hover:border-brass">
-                  {t('delivery.foundIssueRework')}
-                </Button>
-              )}
-            </div>
-          </div>
+          {(capabilities.chat_supervisor || capabilities.view_messages) && (
+            <Button
+              size="md"
+              variant="default"
+              onClick={onStartIssueRework}
+              className="w-full justify-center border-brass-rule text-ink-primary hover:border-brass"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-brass" />
+              {t('delivery.reportIssueRework')}
+            </Button>
+          )}
         </section>
       </div>
     </div>

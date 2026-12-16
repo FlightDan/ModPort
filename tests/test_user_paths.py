@@ -62,9 +62,10 @@ class UserPathsTests(unittest.TestCase):
         with patch("modport.user_paths.sys.platform", "darwin"):
             self.assertEqual(user_paths.data_root(), self.home / "Library" / "Application Support" / "ModPort")
         with patch("modport.user_paths.sys.platform", "win32"):
-            self.assertEqual(user_paths.data_root(), self.home / "AppData" / "Local" / "ModPort")
-            os.environ["LOCALAPPDATA"] = str(self.root / "local-app-data")
-            self.assertEqual(user_paths.data_root(), self.root / "local-app-data" / "ModPort")
+            self.assertEqual(user_paths.data_root(), self.home / ".modport")
+            os.environ["USERPROFILE"] = str(self.root / "win-profile")
+            self.assertEqual(user_paths.data_root(), self.root / "win-profile" / ".modport")
+            os.environ.pop("USERPROFILE", None)
         self.assertFalse(self.home.exists(), "resolving defaults must not create directories")
 
     def test_shared_data_override_and_individual_override_precedence(self):

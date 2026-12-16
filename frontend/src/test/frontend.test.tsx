@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../api/client';
@@ -13,19 +13,30 @@ import type {
   PreferencesSettings,
   ProviderSpec,
   RemoteMonitorStatus,
+  RunDetail,
   UpdateStatus,
 } from '../api/types';
-import { StageOverridesModal } from '../components/Modals/AllModals';
+import { DeliveryView } from '../components/Delivery/DeliveryView';
+import { LaunchpadView } from '../components/Launchpad/LaunchpadView';
+import { ReworkModal, StageOverridesModal, WikiModal } from '../components/Modals/AllModals';
 import { BillingTab } from '../components/Settings/BillingTab';
 import { EnvironmentTab } from '../components/Settings/EnvironmentTab';
 import { ProvidersTab } from '../components/Settings/ProvidersTab';
 import { RolesTab } from '../components/Settings/RolesTab';
 import { SettingsView } from '../components/Settings/SettingsView';
 import { SidebarRail } from '../components/Shell/SidebarRail';
+import {
+  SupervisorView,
+  clearChatAttachmentPreviewCache,
+  seedChatAttachmentPreview,
+  type PendingChatImage,
+} from '../components/Supervisor/SupervisorView';
+import { WorkbenchView } from '../components/Workbench/WorkbenchView';
 import '../i18n';
 import enLocale from '../i18n/locales/en.json';
 import zhLocale from '../i18n/locales/zh-CN.json';
 import { buildDagLayout } from '../lib/dagLayout';
+import { createInitialLaunchpadDraft } from '../lib/draftStore';
 import {
   findActiveFallback,
   findInvalidModelRefs,
@@ -39,6 +50,7 @@ import {
   formatDuration,
   formatMoney,
   formatTokens,
+  isUtcTimeInOffPeak,
   resolvePriceForContext,
   safeContributionUrl,
 } from '../lib/format';
@@ -252,6 +264,91 @@ describe('formatters and cost estimation', () => {
       billing,
     );
     expect(highCtxLedger.totalUsd).toBeCloseTo(7.75, 4);
+  });
+
+  it('matches UTC off-peak windows across same-day, midnight-end, cross-midnight, and weekend schedules', () => {
+    const utcSec = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+
+    // 14:00-00:00 UTC weekdays only (ends at midnight, does NOT spill into Saturday 00:00)
+    const weekdayEve = [{ start_utc: '14:00', end_utc: '00:00', weekdays: [1, 2, 3, 4, 5] }];
+    expect(isUtcTimeInOffPeak(weekdayEve, utcSec('2026-12-18T13:59:00Z'))).toBe(false); // Fri 13:59
+    expect(isUtcTimeInOffPeak(weekdayEve, utcSec('2026-12-18T14:00:00Z'))).toBe(true);  // Fri 14:00
+    expect(isUtcTimeInOffPeak(weekdayEve, utcSec('2026-12-18T23:59:00Z'))).toBe(true);  // Fri 23:59
+    expect(isUtcTimeInOffPeak(weekdayEve, utcSec('2026-12-19T00:00:00Z'))).toBe(false); // Sat 00:00
+
+    // 15:00-01:00 UTC crossing midnight on weekdays -> covers Sat 00:30, stops at Sat 01:00
+    const crossMidnight = [{ start_utc: '15:00', end_utc: '01:00', weekdays: [1, 2, 3, 4, 5] }];
+    expect(isUtcTimeInOffPeak(crossMidnight, utcSec('2026-12-18T15:00:00Z'))).toBe(true);  // Fri 15:00
+    expect(isUtcTimeInOffPeak(crossMidnight, utcSec('2026-12-19T00:30:00Z'))).toBe(true);  // Sat 00:30
+    expect(isUtcTimeInOffPeak(crossMidnight, utcSec('2026-12-19T01:00:00Z'))).toBe(false); // Sat 01:00
+
+    // Weekend all-day (00:00-00:00 Sat/Sun)
+    const weekendAllDay = [{ start_utc: '00:00', end_utc: '00:00', weekdays: [6, 7] }];
+    expect(isUtcTimeInOffPeak(weekendAllDay, utcSec('2026-12-19T12:00:00Z'))).toBe(true);  // Sat noon
+    expect(isUtcTimeInOffPeak(weekendAllDay, utcSec('2026-12-21T00:00:00Z'))).toBe(false); // Mon 00:00
+
+    const billing: BillingSettings = {
+      currency: 'USD',
+      soft_alert_usd: 15,
+      default_max_hours: 4,
+      default_max_tokens: 5_000_000,
+      prices: {
+        'deepseek/deepseek-v4-flash': {
+          input: 0.3,
+          cache_read: 0.006,
+          cache_write: 0.0,
+          output: 1.2,
+          off_peak: {
+            windows: [{ start_utc: '14:00', end_utc: '00:00', weekdays: [1, 2, 3, 4, 5, 6, 7] }],
+            input: 0.15,
+            cache_read: 0.003,
+            cache_write: 0.0,
+            output: 0.6,
+          },
+        },
+      },
+    };
+
+    // Per-run ledger pricing uses each run's UTC timestamp (1 peak run + 1 off-peak run)
+    const mixedLedger = estimateUsageSummaryCost(
+      {
+        days: 7,
+        total_tokens: 4_000_000,
+        input_tokens: 2_000_000,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        total_input_tokens: 2_000_000,
+        output_tokens: 2_000_000,
+        reasoning_tokens: 0,
+        runs_counted: 2,
+        runs_incomplete: 0,
+        by_model: {},
+        by_run: [
+          {
+            model: 'deepseek/deepseek-v4-flash',
+            created_at: utcSec('2026-12-18T03:00:00Z'), // Peak: 0.3 + 1.2 = 1.5
+            input_tokens: 1_000_000,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+            model_turns: 4,
+          },
+          {
+            model: 'deepseek/deepseek-v4-flash',
+            created_at: utcSec('2026-12-18T16:00:00Z'), // Off-peak: 0.15 + 0.6 = 0.75
+            input_tokens: 1_000_000,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+            model_turns: 4,
+          },
+        ],
+      },
+      billing,
+    );
+    expect(mixedLedger.totalUsd).toBeCloseTo(2.25, 4);
   });
 
   it('enforces strict GitHub allowlist on contribution URLs', () => {
@@ -568,6 +665,105 @@ describe('EnvironmentTab Java install options and reuse display', () => {
     fireEvent.click(screen.getByRole('button', { name: '恢复自动检测' }));
     await waitFor(() => {
       expect(clearCustomSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('allows changing and resetting the separate instances directory via native folder picker', async () => {
+    const selectInstancesSpy = vi.spyOn(getBridge(), 'selectInstancesDirectory').mockResolvedValue({
+      cancelled: false,
+      instances_dir: '/mnt/short-mp',
+      source: 'custom',
+      detail: '/mnt/short-mp (自定义)',
+      message: '已切换独立实例目录（新建迁移项目将保存在此目录）：/mnt/short-mp',
+      environment: { ready: true, checks: [] },
+    });
+    const clearInstancesSpy = vi.spyOn(api, 'clearCustomInstances').mockResolvedValue({
+      message: '已恢复默认独立实例目录',
+      environment: { ready: true, checks: [] },
+    });
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    const wsBootstrap: BootstrapResponse = {
+      ...makeBootstrap(true),
+      environment: {
+        ready: true,
+        checks: [
+          {
+            id: 'workspace',
+            label: '独立实例目录',
+            ready: true,
+            detail: '/tmp/modport/instances',
+            source: 'default',
+            action: 'prepare_workspace',
+            action_label: '准备工作目录',
+          },
+        ],
+      },
+    };
+
+    const { rerender } = render(
+      <EnvironmentTab
+        bootstrap={wsBootstrap}
+        capabilities={baseCaps}
+        preferences={basePrefs}
+        remoteMonitor={baseRemote}
+        updateStatus={baseUpdate}
+        locale="zh-CN"
+        onChangePreferences={() => {}}
+        onChangeRemoteMonitor={() => {}}
+        onRefreshBootstrap={onRefresh}
+        onSetLocale={() => {}}
+        onCheckUpdates={async () => {}}
+        onNotify={onNotify}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: '准备工作目录' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '更改实例目录' }));
+    await waitFor(() => {
+      expect(selectInstancesSpy).toHaveBeenCalledTimes(1);
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    const customWsBootstrap: BootstrapResponse = {
+      ...wsBootstrap,
+      environment: {
+        ready: true,
+        checks: [
+          {
+            id: 'workspace',
+            label: '独立实例目录',
+            ready: true,
+            detail: '/mnt/short-mp (自定义)',
+            source: 'custom',
+            action: 'prepare_workspace',
+            action_label: '准备工作目录',
+          },
+        ],
+      },
+    };
+
+    rerender(
+      <EnvironmentTab
+        bootstrap={customWsBootstrap}
+        capabilities={baseCaps}
+        preferences={basePrefs}
+        remoteMonitor={baseRemote}
+        updateStatus={baseUpdate}
+        locale="zh-CN"
+        onChangePreferences={() => {}}
+        onChangeRemoteMonitor={() => {}}
+        onRefreshBootstrap={onRefresh}
+        onSetLocale={() => {}}
+        onCheckUpdates={async () => {}}
+        onNotify={onNotify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认目录' }));
+    await waitFor(() => {
+      expect(clearInstancesSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1195,23 +1391,96 @@ describe('ProvidersTab interactive controls (two-click remove, /models read & se
     expect(screen.getByLabelText('模型 ID')).toHaveValue('claude-sonnet-4-6');
   });
 
-  it('provides common context window tier presets dropdown while preserving direct numeric entry', () => {
+  it('provides only 100K/272K/1M context presets linked with max output while preserving direct numeric entry', () => {
     render(<Harness />);
     fireEvent.click(screen.getByRole('button', { name: '编辑' }));
 
     const ctxInput = screen.getByLabelText('上下文窗口 · Tokens');
+    const maxOutputInput = screen.getByLabelText('最大输出 · Tokens');
     expect(ctxInput).toHaveValue(200000);
+    expect(maxOutputInput).toHaveValue(32768);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择常见上下文窗口档位' }));
+    const listbox = screen.getByRole('listbox', { name: '常见上下文档位 · 联动最大输出' });
+    const options = within(listbox).getAllByRole('option');
+    expect(options).toHaveLength(3);
+    expect(options.map((el) => el.textContent)).toEqual([
+      '100K最大输出 16,000',
+      '272K最大输出 32,000',
+      '1M最大输出 128,000',
+    ]);
+
+    fireEvent.click(screen.getByRole('option', { name: /100K/ }));
+    expect(ctxInput).toHaveValue(100000);
+    expect(maxOutputInput).toHaveValue(16000);
 
     fireEvent.click(screen.getByRole('button', { name: '选择常见上下文窗口档位' }));
     fireEvent.click(screen.getByRole('option', { name: /272K/ }));
     expect(ctxInput).toHaveValue(272000);
+    expect(maxOutputInput).toHaveValue(32000);
 
     fireEvent.click(screen.getByRole('button', { name: '选择常见上下文窗口档位' }));
     fireEvent.click(screen.getByRole('option', { name: /^1M/ }));
     expect(ctxInput).toHaveValue(1000000);
+    expect(maxOutputInput).toHaveValue(128000);
 
+    // Direct numeric entry remains independent
     fireEvent.change(ctxInput, { target: { value: '131072' } });
     expect(ctxInput).toHaveValue(131072);
+    expect(maxOutputInput).toHaveValue(128000);
+
+    fireEvent.change(maxOutputInput, { target: { value: '64000' } });
+    expect(maxOutputInput).toHaveValue(64000);
+  });
+
+  it('inherits reasoning efforts from the model directly above when adding a model under a connection', () => {
+    const initial = makeProviders();
+    initial[0].models = [
+      {
+        id: 'gpt-5.4',
+        context_window: 272_000,
+        max_output_tokens: 32_000,
+        reasoning_efforts: ['low', 'medium', 'high', 'budget_16k'],
+      },
+    ];
+    render(<Harness initial={initial} />);
+
+    // Add second model -> inherits ['low', 'medium', 'high', 'budget_16k'] from model above
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }));
+    expect(screen.getByLabelText('模型 ID')).toHaveValue('custom-model-2');
+    expect(screen.getByLabelText('上下文窗口 · Tokens')).toHaveValue(272000);
+    expect(screen.getByLabelText('最大输出 · Tokens')).toHaveValue(32000);
+    expect(screen.getByRole('button', { name: 'None' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: 'Low' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Medium' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'High' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '移除 budget_16k' })).toBeInTheDocument();
+
+    // Mutate second model's reasoning efforts without affecting first model
+    fireEvent.click(screen.getByRole('button', { name: 'Low' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Max' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    expect(screen.getByText('low, medium, high, budget_16k')).toBeInTheDocument();
+    expect(screen.getByText('medium, high, max, budget_16k')).toBeInTheDocument();
+
+    // Add third model -> inherits from the second model directly above it
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }));
+    expect(screen.getByLabelText('模型 ID')).toHaveValue('custom-model-3');
+    expect(screen.getByRole('button', { name: 'Low' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: 'Medium' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'High' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Max' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '移除 budget_16k' })).toBeInTheDocument();
+
+    // Clear all reasoning efforts on third model -> fourth model falls back to ['none']
+    fireEvent.click(screen.getByRole('button', { name: 'Medium' }));
+    fireEvent.click(screen.getByRole('button', { name: 'High' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Max' }));
+    fireEvent.click(screen.getByRole('button', { name: '移除 budget_16k' }));
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }));
+    expect(screen.getByLabelText('模型 ID')).toHaveValue('custom-model-4');
+    expect(screen.getByRole('button', { name: 'None' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'High' })).toHaveAttribute('aria-pressed', 'false');
   });
 
   it('toggles reasoning effort buttons and morphs the custom icon into an inline input for custom values', () => {
@@ -1401,6 +1670,116 @@ describe('BillingTab layout order and context-tiered catalog pricing', () => {
     fireEvent.click(removeButtons[0]);
     expect(currentBilling.prices?.['openai/gpt-5.4']?.tiers).toEqual([]);
   });
+
+  it('toggles UTC off-peak pricing per model in ProvidersTab and configures UTC windows in BillingTab', async () => {
+    let currentProviders: ProviderSpec[] = [
+      {
+        id: 'bailian',
+        name: '阿里云百炼',
+        api_type: 'openai-compatible',
+        base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        models: [
+          {
+            id: 'deepseek-v4-flash-0731',
+            context_window: 131_072,
+            max_output_tokens: 16_384,
+            reasoning_efforts: ['none'],
+            off_peak_pricing: false,
+          },
+        ],
+      },
+    ];
+
+    const providersRender = render(
+      <ProvidersTab
+        providers={currentProviders}
+        onChangeProviders={(next) => {
+          currentProviders = next;
+        }}
+        onNotify={() => {}}
+      />,
+    );
+
+    const toggle = screen.getByRole('switch', { name: '为 deepseek-v4-flash-0731 启用 UTC 闲时不同价' });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(toggle);
+    expect(currentProviders[0].models[0].off_peak_pricing).toBe(true);
+    providersRender.unmount();
+
+    let currentBilling: BillingSettings = {
+      currency: 'USD',
+      soft_alert_usd: 15,
+      default_max_hours: 4,
+      default_max_tokens: 5_000_000,
+      prices: {},
+    };
+    const fetchSpy = vi.spyOn(api, 'fetchModelPrices').mockResolvedValue({
+      prices: {
+        'bailian/deepseek-v4-flash-0731': {
+          input: 0.44,
+          cache_read: 0.044,
+          cache_write: 0.0,
+          output: 1.32,
+          off_peak: {
+            windows: [{ start_utc: '14:00', end_utc: '00:00', weekdays: [1, 2, 3, 4, 5, 6, 7] }],
+            input: 0.22,
+            cache_read: 0.022,
+            cache_write: 0.0,
+            output: 0.66,
+          },
+        },
+      },
+      matched_sources: { 'bailian/deepseek-v4-flash-0731': 'litellm' },
+      sources: ['models.dev', 'openrouter', 'litellm'],
+      matched_count: 1,
+      unmatched_models: [],
+      errors: [],
+    });
+
+    const { container, rerender } = render(
+      <BillingTab
+        providers={currentProviders}
+        billing={currentBilling}
+        unlimitedBudget={false}
+        usageSummary={null}
+        onChangeBilling={(next) => {
+          currentBilling = next;
+        }}
+        onChangeUnlimited={() => {}}
+        onNotify={() => {}}
+      />,
+    );
+
+    expect(container.querySelector('tr[data-off-peak-row="bailian/deepseek-v4-flash-0731"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /从公开 API 查询单价/ }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          models: [expect.objectContaining({ key: 'bailian/deepseek-v4-flash-0731', off_peak_pricing: true })],
+        }),
+      );
+    });
+    expect(currentBilling.prices?.['bailian/deepseek-v4-flash-0731']?.off_peak?.input).toBe(0.22);
+
+    rerender(
+      <BillingTab
+        providers={currentProviders}
+        billing={currentBilling}
+        unlimitedBudget={false}
+        usageSummary={null}
+        onChangeBilling={(next) => {
+          currentBilling = next;
+        }}
+        onChangeUnlimited={() => {}}
+        onNotify={() => {}}
+      />,
+    );
+
+    const startInput = screen.getByLabelText('deepseek-v4-flash-0731 UTC 闲时开始时间') as HTMLInputElement;
+    expect(startInput.value).toBe('14:00');
+    fireEvent.click(screen.getByRole('button', { name: /添加时段/ }));
+    expect(currentBilling.prices?.['bailian/deepseek-v4-flash-0731']?.off_peak?.windows).toHaveLength(2);
+  });
 });
 
 describe('RolesTab role labels and quick-sync shortcuts', () => {
@@ -1458,7 +1837,7 @@ describe('RolesTab role labels and quick-sync shortcuts', () => {
     );
   }
 
-  it('uses 默认 fallback 模型 and supports 同主编码 / 同架构规划 quick actions', () => {
+  it('uses 默认 fallback 模型 and supports 同主编码 / 同架构规划 live inheritance', () => {
     const initial: ModelConfig = {
       default: { model: 'bailian/deepseek-v4.1-flash', reasoning_effort: 'none' },
       roles: {
@@ -1472,7 +1851,21 @@ describe('RolesTab role labels and quick-sync shortcuts', () => {
       stages: {},
     };
 
-    const { container } = render(<RolesHarness initial={initial} />);
+    let latestCfg: ModelConfig = initial;
+    function TrackedRolesHarness() {
+      const [cfg, setCfg] = useState<ModelConfig>(initial);
+      latestCfg = cfg;
+      return (
+        <RolesTab
+          providers={providers}
+          modelConfig={cfg}
+          onChangeModelConfig={setCfg}
+          onOpenStageOverrides={() => {}}
+        />
+      );
+    }
+
+    const { container } = render(<TrackedRolesHarness />);
 
     expect(screen.getByText('默认 fallback 模型')).toBeInTheDocument();
     expect(screen.queryByText('默认兜底模型')).toBeNull();
@@ -1489,26 +1882,1077 @@ describe('RolesTab role labels and quick-sync shortcuts', () => {
     fireEvent.click(subagentBtn);
     expect(rowOf('subagent').textContent).toContain('沿用主编码配置：openai/gpt-6.1-terra · high');
     expect(buttonOf('subagent')?.textContent?.trim()).toBe('单独指定模型');
+    expect(latestCfg.roles?.subagent).toBeUndefined();
 
-    // Default fallback row syncs to coder on click and disables once matched
+    // Default fallback row switches into live inheritance on click, and re-expanding keeps 同主编码 clickable
     const defaultBtn = buttonOf('default')!;
     expect(defaultBtn.textContent?.trim()).toBe('同主编码');
     expect(defaultBtn).not.toBeDisabled();
     fireEvent.click(defaultBtn);
-    expect(selectsOf('default').map((s) => s.value)).toEqual(['openai/gpt-6.1-terra', 'high']);
-    expect(buttonOf('default')).toBeDisabled();
+    expect(rowOf('default').textContent).toContain('沿用主编码配置：openai/gpt-6.1-terra · high');
+    expect(buttonOf('default')?.textContent?.trim()).toBe('单独指定模型');
+    expect(latestCfg.default).toEqual({ model: 'openai/gpt-6.1-terra', reasoning_effort: 'high' });
 
-    // Contract review and supervisor sync to planner on click and disable once matched
+    // Expanding default via 单独指定模型 keeps 同主编码 clickable even when values match coder
+    fireEvent.click(buttonOf('default')!);
+    expect(selectsOf('default').map((s) => s.value)).toEqual(['openai/gpt-6.1-terra', 'high']);
+    expect(buttonOf('default')?.textContent?.trim()).toBe('同主编码');
+    expect(buttonOf('default')).not.toBeDisabled();
+    fireEvent.click(buttonOf('default')!);
+    expect(rowOf('default').textContent).toContain('沿用主编码配置：openai/gpt-6.1-terra · high');
+
+    // Updating coder live-updates both subagent and inherited default
+    fireEvent.change(selectsOf('coder')[0], { target: { value: 'openai/gpt-6.2-sol' } });
+    expect(rowOf('subagent').textContent).toContain('沿用主编码配置：openai/gpt-6.2-sol · high');
+    expect(rowOf('default').textContent).toContain('沿用主编码配置：openai/gpt-6.2-sol · high');
+    expect(latestCfg.default).toEqual({ model: 'openai/gpt-6.2-sol', reasoning_effort: 'high' });
+
+    // Contract review and supervisor switch into live inheritance from planner on click
     for (const role of ['contract_review', 'supervisor'] as const) {
       const btn = buttonOf(role)!;
       expect(btn.textContent?.trim()).toBe('同架构规划');
       expect(btn).not.toBeDisabled();
       fireEvent.click(btn);
+      expect(rowOf(role).textContent).toContain('沿用架构规划配置：openai/gpt-6.2-sol · high');
+      expect(buttonOf(role)?.textContent?.trim()).toBe('单独指定模型');
+      expect(latestCfg.roles?.[role]).toBeUndefined();
+
+      // Re-expanding keeps 同架构规划 clickable even when values already match planner
+      fireEvent.click(buttonOf(role)!);
       expect(selectsOf(role).map((s) => s.value)).toEqual(['openai/gpt-6.2-sol', 'high']);
-      expect(buttonOf(role)).toBeDisabled();
+      expect(buttonOf(role)?.textContent?.trim()).toBe('同架构规划');
+      expect(buttonOf(role)).not.toBeDisabled();
+      fireEvent.click(buttonOf(role)!);
+      expect(rowOf(role).textContent).toContain('沿用架构规划配置：openai/gpt-6.2-sol · high');
     }
+
+    // Updating planner live-updates both contract_review and supervisor
+    fireEvent.change(selectsOf('planner')[1], { target: { value: 'medium' } });
+    expect(rowOf('contract_review').textContent).toContain('沿用架构规划配置：openai/gpt-6.2-sol · medium');
+    expect(rowOf('supervisor').textContent).toContain('沿用架构规划配置：openai/gpt-6.2-sol · medium');
 
     // Summary row has no quick-sync button
     expect(buttonOf('summary')).toBeNull();
+  });
+
+  it('defaults subagent, default, contract_review, and supervisor to inherited mode for packaged config shape', () => {
+    const packagedShape: ModelConfig = {
+      default: { model: 'bailian/deepseek-v4.1-flash', reasoning_effort: 'none' },
+      roles: {
+        planner: { model: 'bailian/deepseek-v4.1-flash', reasoning_effort: 'none' },
+        coder: { model: 'bailian/deepseek-v4.1-flash', reasoning_effort: 'none' },
+        summary: { model: 'bailian/deepseek-v4.1-flash', reasoning_effort: 'none' },
+      },
+      stages: {},
+    };
+
+    const { container } = render(<RolesHarness initial={packagedShape} />);
+    const rowOf = (role: string) => container.querySelector(`[data-role="${role}"]`) as HTMLElement;
+    const buttonOf = (role: string) => rowOf(role).querySelector('button') as HTMLButtonElement | null;
+
+    expect(rowOf('subagent').textContent).toContain('沿用主编码配置：bailian/deepseek-v4.1-flash · none');
+    expect(rowOf('default').textContent).toContain('沿用主编码配置：bailian/deepseek-v4.1-flash · none');
+    expect(rowOf('contract_review').textContent).toContain('沿用架构规划配置：bailian/deepseek-v4.1-flash · none');
+    expect(rowOf('supervisor').textContent).toContain('沿用架构规划配置：bailian/deepseek-v4.1-flash · none');
+    for (const role of ['subagent', 'default', 'contract_review', 'supervisor'] as const) {
+      expect(buttonOf(role)?.textContent?.trim()).toBe('单独指定模型');
+    }
+  });
+});
+
+describe('SupervisorView split console layout and context rail interactions', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const desktopCaps: Capabilities = {
+    view_runs: true,
+    rework_run: true,
+    view_artifacts: true,
+    view_messages: true,
+    create_run: true,
+    cancel_run: true,
+    chat_supervisor: true,
+    configure_providers: true,
+    configure_roles: true,
+    configure_billing: true,
+    configure_environment: true,
+    local_folder_picker: true,
+    open_workspace: true,
+    open_artifacts: true,
+    open_data_dir: true,
+    wiki_contribute: true,
+    remote_monitor_control: true,
+    app_updates: true,
+  };
+
+  function SupervisorHarness({
+    run,
+    capabilities = desktopCaps,
+    onSend = async () => {},
+    onBackToWorkbench = () => {},
+    onPrefillRework = () => {},
+    onLocateNode = () => {},
+    onOpenArtifact = () => {},
+    onOpenModelSettings,
+  }: {
+    run: RunDetail;
+    capabilities?: Capabilities;
+    onSend?: (content: string, images?: PendingChatImage[]) => Promise<boolean | void>;
+    onBackToWorkbench?: () => void;
+    onPrefillRework?: (instructions: string, targetTask: WorkbenchTask | null) => void;
+    onLocateNode?: (taskId: string) => void;
+    onOpenArtifact?: (filename: string) => void;
+    onOpenModelSettings?: () => void;
+  }) {
+    const [draft, setDraft] = useState('');
+    const [attachedNodeId, setAttachedNodeId] = useState<string | null>(null);
+    return (
+      <SupervisorView
+        run={run}
+        capabilities={capabilities}
+        draftText={draft}
+        onChangeDraftText={setDraft}
+        attachedNodeId={attachedNodeId}
+        onChangeAttachedNodeId={setAttachedNodeId}
+        sending={false}
+        onSend={onSend}
+        onBackToWorkbench={onBackToWorkbench}
+        onPrefillRework={onPrefillRework}
+        onLocateNode={onLocateNode}
+        onOpenArtifact={onOpenArtifact}
+        onOpenModelSettings={onOpenModelSettings}
+      />
+    );
+  }
+
+  it('shows minimal pre-session notice and clean centered composer with no filler, then hides the notice bar once conversation starts', () => {
+    const submittingRun: RunDetail = {
+      id: 'run-submitting',
+      project_name: 'test',
+      status: 'submitting',
+      messages: [],
+      graph: [],
+      stages: {},
+    };
+
+    const { container, rerender } = render(<SupervisorHarness run={submittingRun} />);
+
+    expect(container.querySelector('[data-layout="centered-landing"]')).toBeInTheDocument();
+    expect(screen.getByTestId('supervisor-context-strip')).toHaveTextContent(
+      '已挂载项目上下文，在这里对话不会直接取消正在进行的任务。',
+    );
+    expect(
+      screen.getByPlaceholderText('向 Supervisor 提问、排查编译或探针问题、起草返工指令，或解决本程序的 Bug…'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/还没有对话/)).toBeNull();
+    expect(screen.queryByText(/supervisor · Supervisor/i)).toBeNull();
+    expect(screen.queryByText(/会话用量计入项目预算/)).toBeNull();
+
+    // Context rail shows compact 5-stage pipeline without prose filler
+    const rail = screen.getByRole('complementary', { name: '项目上下文' });
+    expect(within(rail).getByText('阶段管线')).toBeInTheDocument();
+    expect(within(rail).getByText('1 环境准备')).toBeInTheDocument();
+    expect(within(rail).getByText('5 交付验收')).toBeInTheDocument();
+
+    // Once conversation starts (messages exist or Supervisor is busy), the gray notice strip disappears
+    rerender(
+      <SupervisorHarness
+        run={{
+          ...submittingRun,
+          messages: [{ id: 'm1', role: 'user', state: 'completed', content: '查一下当前状态' }],
+        }}
+      />,
+    );
+    expect(screen.queryByTestId('supervisor-context-strip')).toBeNull();
+    expect(container.querySelector('[data-layout="active-thread"]')).toBeInTheDocument();
+  });
+
+  it('cites nodes directly from context rail or upward popover, opens diagnostic reports, and renders parsed citations in active thread', async () => {
+    const sendSpy = vi.fn().mockResolvedValue(undefined);
+    const openArtifactSpy = vi.fn();
+    const locateSpy = vi.fn();
+    const reworkSpy = vi.fn();
+
+    const activeRun: RunDetail = {
+      id: 'run-active',
+      project_name: 'create-addon',
+      status: 'running',
+      request: { source_minecraft: '1.21.1', target_minecraft: '26.1' },
+      workspace: { branch: 'port/26.1' },
+      model_policy: {
+        default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+        roles: { supervisor: { model: 'openai/gpt-5.4', reasoning_effort: 'high' } },
+        stages: {},
+      },
+      graph: [
+        {
+          id: 'task-mixin',
+          stage_id: 'coder',
+          label: 'PlayerAttackMixin',
+          state: 'blocked',
+          detail: 'mixin signature mismatch',
+          error_code: 'mixin_target_mismatch',
+          artifacts: [{ name: 'mixin-target-check.json', path: 'artifacts/mixin-target-check.json' }],
+          paths: [],
+          dependencies: [],
+        },
+        {
+          id: 'task-build',
+          stage_id: 'target_build',
+          label: 'Gradle Compile',
+          state: 'running',
+          detail: 'compiling',
+          artifacts: [],
+          paths: [],
+          dependencies: ['task-mixin'],
+        },
+      ],
+      delivery: {
+        gates: [
+          {
+            id: 'manifest_alignment',
+            index: 1,
+            status: 'passed',
+            artifact: 'manifest-alignment-report.json',
+            available: true,
+          },
+        ],
+        mixin_check_available: true,
+      },
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          state: 'completed',
+          created: 1700000000,
+          content: '[Node: PlayerAttackMixin (task-mixin)]\n为什么这个 Mixin 阻塞了？',
+        },
+        {
+          id: 'm2',
+          role: 'supervisor',
+          state: 'completed',
+          created: 1700000010,
+          content: '检查 mixin-target-check.json 后确认 PlayerAttackMixin 目标方法签名已变更。',
+        },
+      ],
+    };
+
+    const { container } = render(
+      <SupervisorHarness
+        run={activeRun}
+        onSend={sendSpy}
+        onOpenArtifact={openArtifactSpy}
+        onLocateNode={locateSpy}
+        onPrefillRework={reworkSpy}
+      />,
+    );
+
+    const activeThread = container.querySelector('[data-layout="active-thread"]') as HTMLElement;
+    expect(activeThread).toBeInTheDocument();
+    expect(screen.queryByTestId('supervisor-context-strip')).toBeNull();
+    expect(within(activeThread).getByText('PlayerAttackMixin (task-mixin)')).toBeInTheDocument();
+    expect(within(activeThread).getByText('为什么这个 Mixin 阻塞了？')).toBeInTheDocument();
+
+    // Context rail opens diagnostic report in place
+    const rail = screen.getByRole('complementary', { name: '项目上下文' });
+    fireEvent.click(within(rail).getByRole('button', { name: '查看报告 manifest-alignment-report.json' }));
+    expect(openArtifactSpy).toHaveBeenCalledWith('manifest-alignment-report.json');
+
+    // Clicking a node in the context rail attaches it to the composer
+    fireEvent.click(within(rail).getByRole('button', { name: /PlayerAttackMixin/ }));
+    expect(within(rail).getByText('已引用')).toBeInTheDocument();
+
+    // Pressing Ctrl+Enter submits with the attached node prefix
+    const textarea = screen.getByPlaceholderText(/向 Supervisor 提问/);
+    fireEvent.change(textarea, { target: { value: '请给出替换事件方案' } });
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith('[Node: PlayerAttackMixin (task-mixin)]\n请给出替换事件方案');
+    });
+
+    // Upward popover opens, lists tasks, and closes on Escape
+    const attachTrigger = screen.getByRole('button', { name: '引用节点' });
+    fireEvent.click(attachTrigger);
+    expect(attachTrigger).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(attachTrigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Assistant actions trigger rework & locate callbacks
+    fireEvent.click(screen.getByRole('button', { name: '在操作台定位节点' }));
+    expect(locateSpy).toHaveBeenCalledWith('task-mixin');
+    fireEvent.click(screen.getByRole('button', { name: '将此建议填入返工' }));
+    expect(reworkSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides composer in remote read-only mode and toggles desktop context rail cleanly', () => {
+    const readonlyRun: RunDetail = {
+      id: 'run-ro',
+      project_name: 'remote-mod',
+      status: 'running',
+      messages: [],
+      graph: [],
+    };
+    const readonlyCaps: Capabilities = {
+      ...desktopCaps,
+      chat_supervisor: false,
+      rework_run: false,
+    };
+
+    render(<SupervisorHarness run={readonlyRun} capabilities={readonlyCaps} />);
+
+    expect(screen.queryByPlaceholderText(/向 Supervisor 提问/)).toBeNull();
+    expect(screen.getByText('暂无历史对话记录。')).toBeInTheDocument();
+
+    const toggleBtn = screen.getByRole('button', { name: '展开或收起上下文栏' });
+    expect(screen.getByRole('complementary', { name: '项目上下文' })).toBeInTheDocument();
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByRole('complementary', { name: '项目上下文' })).toBeNull();
+  });
+
+  it('imports images via file picker and paste, supports image-only sending, renders attachments, and rejects invalid file types', async () => {
+    clearChatAttachmentPreviewCache();
+    const sendSpy = vi.fn().mockResolvedValue(true);
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const pngBytes = Uint8Array.from(atob(pngBase64), (ch) => ch.charCodeAt(0));
+    const pngFile = new File([pngBytes], 'hud-glitch.png', { type: 'image/png' });
+    const badFile = new File(['not-an-image'], 'notes.txt', { type: 'text/plain' });
+
+    const getAttachmentSpy = vi.spyOn(api, 'getChatAttachment').mockResolvedValue({
+      id: 'a'.repeat(32),
+      name: 'hud-glitch.png',
+      mime_type: 'image/png',
+      size_bytes: pngBytes.length,
+      data_url: `data:image/png;base64,${pngBase64}`,
+    });
+
+    const activeRun: RunDetail = {
+      id: 'run-img',
+      project_name: 'visual-mod',
+      status: 'running',
+      model_policy: {
+        default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+        roles: {},
+        stages: {},
+      },
+      graph: [],
+      messages: [],
+    };
+
+    const { rerender } = render(<SupervisorHarness run={activeRun} onSend={sendSpy} />);
+
+    // Import button is always enabled by default (no per-model multimodal toggle required)
+    expect(screen.getByRole('button', { name: '导入图片' })).toBeEnabled();
+    const fileInput = screen.getByTestId('supervisor-image-input') as HTMLInputElement;
+
+    // Unsupported file type surfaces inline feedback
+    fireEvent.change(fileInput, { target: { files: [badFile] } });
+    await waitFor(() => {
+      expect(screen.getByText('仅支持导入 PNG、JPEG、WebP 或 GIF 格式的图片。')).toBeInTheDocument();
+    });
+
+    // Valid PNG file adds thumbnail preview and enables image-only send
+    fireEvent.change(fileInput, { target: { files: [pngFile] } });
+    await waitFor(() => {
+      expect(screen.getByTestId('supervisor-pending-images')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '图片 (1)' })).toBeInTheDocument();
+    });
+
+    const sendBtn = screen.getByRole('button', { name: '发送' });
+    expect(sendBtn).toBeEnabled();
+    fireEvent.click(sendBtn);
+
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    });
+    const [sentText, sentImages] = sendSpy.mock.calls[0];
+    expect(sentText).toBe('');
+    expect(sentImages).toHaveLength(1);
+    expect(sentImages[0].name).toBe('hud-glitch.png');
+    expect(sentImages[0].mime_type).toBe('image/png');
+    expect(sentImages[0].data_base64).toBe(pngBase64);
+
+    // Rerender with persisted message attachment in active thread -> fetches & previews image
+    rerender(
+      <SupervisorHarness
+        run={{
+          ...activeRun,
+          messages: [
+            {
+              id: 'm-img',
+              role: 'user',
+              state: 'completed',
+              created: 1700000100,
+              content: '请看按钮错位',
+              attachments: [
+                {
+                  id: 'a'.repeat(32),
+                  name: 'hud-glitch.png',
+                  mime_type: 'image/png',
+                  size_bytes: pngBytes.length,
+                },
+              ],
+            },
+          ],
+        }}
+        onSend={sendSpy}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getAttachmentSpy).toHaveBeenCalledWith('run-img', 'a'.repeat(32));
+      expect(screen.getByRole('button', { name: '放大查看图片 hud-glitch.png' })).toBeInTheDocument();
+    });
+
+    // Clicking attachment opens lightbox dialog; Escape closes it
+    fireEvent.click(screen.getByRole('button', { name: '放大查看图片 hud-glitch.png' }));
+    expect(screen.getByRole('dialog', { name: 'hud-glitch.png' })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'hud-glitch.png' })).toBeNull();
+  });
+
+  it('pops a prominent red bubble inside the conversation list when the selected model does not support images and links to Settings', () => {
+    clearChatAttachmentPreviewCache();
+    seedChatAttachmentPreview(
+      'run-mm-fail',
+      'b'.repeat(32),
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    );
+    const openSettingsSpy = vi.fn();
+    const runWithMultimodalFailure: RunDetail = {
+      id: 'run-mm-fail',
+      project_name: 'hud-mod',
+      status: 'running',
+      model_policy: {
+        default: { model: 'bailian/deepseek-text-only', reasoning_effort: 'high' },
+        roles: { supervisor: { model: 'bailian/deepseek-text-only', reasoning_effort: 'high' } },
+        stages: {},
+      },
+      graph: [],
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          state: 'failed',
+          created: 1700000200,
+          content: '看一下这张报错截图',
+          attachments: [
+            {
+              id: 'b'.repeat(32),
+              name: 'crash.png',
+              mime_type: 'image/png',
+              size_bytes: 120,
+            },
+          ],
+        },
+        {
+          id: 'm1.reply',
+          role: 'supervisor',
+          state: 'failed',
+          created: 1700000202,
+          content: 'LLM HTTP 400: unknown variant `image_url`, expected `text`',
+          error_code: 'multimodal_unsupported',
+          error_model: 'bailian/deepseek-text-only',
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <SupervisorHarness
+        run={runWithMultimodalFailure}
+        onOpenModelSettings={openSettingsSpy}
+      />,
+    );
+
+    const alertBubble = screen.getByTestId('supervisor-multimodal-alert');
+    expect(alertBubble).toHaveAttribute('role', 'alert');
+    expect(alertBubble.className).toContain('bg-banner-error-bg');
+    expect(alertBubble.className).toContain('border-banner-error-border');
+    expect(within(alertBubble).getByText('当前模型不支持图片 / 多模态能力')).toBeInTheDocument();
+    expect(
+      within(alertBubble).getByText(/bailian\/deepseek-text-only/),
+    ).toBeInTheDocument();
+    expect(
+      within(alertBubble).getByText(/设置中心/),
+    ).toBeInTheDocument();
+    // Rework button must NOT appear on error alert bubbles
+    expect(screen.queryByRole('button', { name: '将此建议填入返工' })).toBeNull();
+
+    fireEvent.click(
+      within(alertBubble).getByRole('button', { name: '前往设置选择支持图片的模型' }),
+    );
+    expect(openSettingsSpy).toHaveBeenCalledTimes(1);
+
+    // Remote read-only mode keeps the prominent red bubble visible but hides the Settings CTA
+    rerender(
+      <SupervisorHarness
+        run={runWithMultimodalFailure}
+        capabilities={{ ...desktopCaps, chat_supervisor: false, configure_roles: false }}
+        onOpenModelSettings={openSettingsSpy}
+      />,
+    );
+    const remoteBubble = screen.getByTestId('supervisor-multimodal-alert');
+    expect(remoteBubble).toBeInTheDocument();
+    expect(within(remoteBubble).queryByRole('button', { name: '前往设置选择支持图片的模型' })).toBeNull();
+  });
+});
+
+describe('Launchpad instant jump and Workbench transient Stage 0 (Node 0)', () => {
+  const fullCaps: Capabilities = {
+    view_runs: true,
+    rework_run: true,
+    view_artifacts: true,
+    view_messages: true,
+    create_run: true,
+    cancel_run: true,
+    chat_supervisor: true,
+    configure_providers: true,
+    configure_roles: true,
+    configure_billing: true,
+    configure_environment: true,
+    local_folder_picker: true,
+    open_workspace: true,
+    open_artifacts: true,
+    open_data_dir: true,
+    wiki_contribute: true,
+    remote_monitor_control: true,
+    app_updates: true,
+  };
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('submits createRun with async_submit=true and hands off an optimistic Stage 0 RunDetail immediately', async () => {
+    const createRunSpy = vi.spyOn(api, 'createRun').mockResolvedValue({
+      id: 'desktop-00112233445566778899aabbccddeeff',
+      project_name: 'test',
+      status: 'preparing',
+    });
+    const onRunCreated = vi.fn();
+    const draft = {
+      ...createInitialLaunchpadDraft('git_worktree'),
+      sourceMode: 'remote' as const,
+      sourceRepository: 'https://github.com/example/test-mod',
+      projectName: 'test',
+      sourceMinecraft: '1.20.1',
+      targetMinecraft: '26.1.2',
+    };
+    const bootstrap: BootstrapResponse = {
+      mode: 'desktop',
+      auth_state: 'authenticated',
+      capabilities: fullCaps,
+      app_version: '2.0.0',
+      workflow_version: 1,
+      environment: { ready: true, checks: [] },
+      model_config: {
+        default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+        roles: {},
+        stages: {},
+      },
+      recent_runs: [],
+    };
+
+    render(
+      <LaunchpadView
+        bootstrap={bootstrap}
+        capabilities={fullCaps}
+        draft={draft}
+        onUpdateDraft={() => {}}
+        onRunCreated={onRunCreated}
+        onNotify={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '创建项目并进入操作台' }));
+
+    await waitFor(() => {
+      expect(createRunSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(createRunSpy.mock.calls[0][0].async_submit).toBe(true);
+    expect(onRunCreated).toHaveBeenCalledTimes(1);
+    const [createdId, seededRun] = onRunCreated.mock.calls[0];
+    expect(createdId).toBe('desktop-00112233445566778899aabbccddeeff');
+    expect(seededRun.project_name).toBe('test');
+    expect(seededRun.bootstrap?.active).toBe(true);
+  });
+
+  it('displays Stage 0 (0 环境初始化) with live Git output before Stage 1, then dismisses Node 0 automatically when Stage 1 tasks start', () => {
+    const stage0Run: RunDetail = {
+      id: 'desktop-00112233445566778899aabbccddeeff',
+      project_name: 'test',
+      status: 'submitting',
+      request: {
+        source_minecraft: '1.20.1',
+        target_minecraft: '26.1.2',
+        source_loader: 'forge',
+        target_loader: 'neoforge',
+        validation_scope: 'full',
+      },
+      stages: {},
+      graph: [],
+      messages: [],
+      bootstrap: {
+        active: true,
+        phase: 'submitting',
+        revision: 3,
+        current_step: 'git_store',
+        error: null,
+        steps: [
+          { id: 'validate', state: 'completed', detail: '参数校验通过', updated_at: 1700000001 },
+          { id: 'workspace', state: 'completed', detail: '已确认远程 Git 仓库源', updated_at: 1700000002 },
+          { id: 'artifacts', state: 'completed', detail: '已封存初始规则载荷', updated_at: 1700000003 },
+          {
+            id: 'git_store',
+            state: 'running',
+            detail: '正在初始化 Dispatcher SDK 内部 Git 裸仓库 (git init --bare repo.git)…',
+            updated_at: 1700000004,
+          },
+          { id: 'driver', state: 'pending', detail: null, updated_at: null },
+        ],
+        logs: [
+          {
+            seq: 1,
+            step: 'validate',
+            level: 'success',
+            text: '已校验迁移参数并分配隔离实例：1.20.1 (forge) → 26.1.2 (neoforge)',
+            timestamp: 1700000001,
+          },
+          {
+            seq: 2,
+            step: 'git_store',
+            level: 'info',
+            text: '正在初始化 Dispatcher SDK 内部 Git 裸仓库 (git init --bare repo.git) 与状态库…',
+            timestamp: 1700000004,
+          },
+        ],
+      },
+    };
+
+    const noop = () => {};
+    const { rerender } = render(
+      <WorkbenchView
+        run={stage0Run}
+        billing={null}
+        capabilities={fullCaps}
+        sseStatus="connected"
+        lastSyncedAt={1700000004}
+        focusedTaskId={null}
+        onClearFocusedTask={noop}
+        onRefresh={noop}
+        onOpenWorkspace={noop}
+        onOpenArtifacts={noop}
+        onOpenArtifactViewer={noop}
+        onOpenRework={noop}
+        onContributeWiki={noop}
+        onOpenCancel={noop}
+        onOpenSupervisor={noop}
+      />,
+    );
+
+    const railNav = screen.getByRole('navigation', { name: '迁移阶段轨道' });
+    const railButtons = within(railNav).getAllByRole('button');
+    expect(railButtons[0].textContent).toContain('0 环境初始化');
+    expect(railButtons[1].textContent).toContain('1 环境准备');
+
+    const consoleBox = screen.getByTestId('node0-bootstrap-console');
+    expect(consoleBox.textContent).toContain('git init --bare repo.git');
+
+    // Now simulate Stage 0 completing and Stage 1 task arriving via SSE
+    const stage1Run: RunDetail = {
+      ...stage0Run,
+      status: 'running',
+      bootstrap: null,
+      graph: [
+        {
+          id: 'root/env_prepare',
+          stage_id: 'env_prepare',
+          label: '准备目标构建环境',
+          objective: '检出源码并锁死目标 NeoForge MDK 构建环境',
+          state: 'running',
+          dependencies: [],
+          attempt_count: 1,
+          detail: '正在拉取并校验目标构建依赖…',
+          paths: [],
+          artifacts: [],
+        },
+      ],
+    };
+
+    rerender(
+      <WorkbenchView
+        run={stage1Run}
+        billing={null}
+        capabilities={fullCaps}
+        sseStatus="connected"
+        lastSyncedAt={1700000010}
+        focusedTaskId={null}
+        onClearFocusedTask={noop}
+        onRefresh={noop}
+        onOpenWorkspace={noop}
+        onOpenArtifacts={noop}
+        onOpenArtifactViewer={noop}
+        onOpenRework={noop}
+        onContributeWiki={noop}
+        onOpenCancel={noop}
+        onOpenSupervisor={noop}
+      />,
+    );
+
+    // Stage 0 ("0 环境初始化") and Node 0 console must completely disappear, and Stage 1 ("1 环境准备") is active!
+    expect(within(railNav).queryByText('0 环境初始化')).toBeNull();
+    expect(screen.queryByTestId('node0-bootstrap-console')).toBeNull();
+    expect(screen.getAllByText('准备目标构建环境').length).toBeGreaterThan(0);
+  });
+});
+
+describe('DeliveryView unified warning box and post-delivery Supervisor multi-thread workflow', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const fullCaps: Capabilities = {
+    view_runs: true,
+    rework_run: true,
+    view_artifacts: true,
+    view_messages: true,
+    create_run: true,
+    cancel_run: true,
+    chat_supervisor: true,
+    configure_providers: true,
+    configure_roles: true,
+    configure_billing: true,
+    configure_environment: true,
+    local_folder_picker: true,
+    open_workspace: true,
+    open_artifacts: true,
+    open_data_dir: true,
+    wiki_contribute: true,
+    remote_monitor_control: true,
+    app_updates: true,
+  };
+
+  it('renders a single unified brass warning box with uncovered scope list and one rework CTA button (no AI checklist)', () => {
+    const startIssueReworkSpy = vi.fn();
+    const succeededRun: RunDetail = {
+      id: 'run-deliv-1',
+      project_name: 'botania-foundry',
+      status: 'succeeded',
+      delivery: {
+        validation_scope: 'full',
+        passed_gates: 3,
+        total_gates: 3,
+        all_hard_gates_passed: true,
+        gates: [
+          {
+            id: 'manifest_alignment',
+            index: 1,
+            artifact: 'manifest-alignment-report.json',
+            available: true,
+            status: 'passed',
+            summary: 'ok',
+          },
+        ],
+        jars: [],
+        pending_verification: [
+          'custom_gameplay_semantics',
+          'gui_visual_layout_and_interaction',
+          'multiplayer_and_edge_case_interactions',
+          'probe:negative_control_faulty_fixture',
+        ],
+        diff_files: [],
+      },
+    };
+
+    render(
+      <DeliveryView
+        run={succeededRun}
+        capabilities={fullCaps}
+        onOpenArtifact={() => {}}
+        onOpenArtifactsFolder={() => {}}
+        onStartIssueRework={startIssueReworkSpy}
+      />,
+    );
+
+    const warningBox = screen.getByRole('note');
+    expect(within(warningBox).getByText('请先亲自进游戏测试')).toBeInTheDocument();
+    expect(
+      within(warningBox).getByText(
+        '自动化探针无法替代真实游玩体验。为了社区生态，请勿分发未经自己测试的迁移后模组。',
+      ),
+    ).toBeInTheDocument();
+    expect(within(warningBox).getByText('以下内容不在自动化探针覆盖范围内：')).toBeInTheDocument();
+    expect(within(warningBox).getByText('自定义核心玩法与交互语义')).toBeInTheDocument();
+    expect(within(warningBox).getByText('GUI 界面排版与渲染表现')).toBeInTheDocument();
+    expect(within(warningBox).getByText('多人联机与边界场景')).toBeInTheDocument();
+    expect(within(warningBox).getByText('negative_control_faulty_fixture')).toBeInTheDocument();
+
+    // Old AI checklist, honest-boundary phrasing, and confusing dual buttons are gone
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByText(/诚实边界/)).toBeNull();
+    expect(screen.queryByText(/已自检/)).toBeNull();
+    expect(screen.queryByText('在会话中复盘报告')).toBeNull();
+
+    const reworkBtn = screen.getByRole('button', { name: '发现问题 / 开始返工' });
+    fireEvent.click(reworkBtn);
+    expect(startIssueReworkSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Supervisor composer enabled on succeeded runs, supports creating and switching threads, and locks cancelled runs', async () => {
+    const sendSpy = vi.fn().mockResolvedValue(true);
+    const succeededRun: RunDetail = {
+      id: 'run-succeeded-chat',
+      project_name: 'create-port',
+      status: 'succeeded',
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          state: 'completed',
+          created: 1700000100,
+          thread_id: 'default',
+          content: '构建阶段为什么跳过了一个 mixin？',
+        },
+        {
+          id: 'm1.reply',
+          role: 'supervisor',
+          state: 'completed',
+          created: 1700000110,
+          thread_id: 'default',
+          content: '该 Mixin 已由事件监听器替代。',
+        },
+      ],
+      graph: [],
+    };
+
+    function MultiThreadHarness({ run }: { run: RunDetail }) {
+      const [activeThreadId, setActiveThreadId] = useState<string>('default');
+      const [draftThreadIds, setDraftThreadIds] = useState<string[]>([]);
+      const [drafts, setDrafts] = useState<Record<string, string>>({});
+      const [attached, setAttached] = useState<string | null>(null);
+
+      return (
+        <SupervisorView
+          run={run}
+          capabilities={fullCaps}
+          activeThreadId={activeThreadId}
+          draftThreadIds={draftThreadIds}
+          onSelectThread={setActiveThreadId}
+          onNewThread={() => {
+            const nextId = 't-issue-new';
+            setDraftThreadIds((prev) => (prev.includes(nextId) ? prev : [...prev, nextId]));
+            setActiveThreadId(nextId);
+          }}
+          draftText={drafts[activeThreadId] || ''}
+          onChangeDraftText={(txt) => setDrafts((prev) => ({ ...prev, [activeThreadId]: txt }))}
+          attachedNodeId={attached}
+          onChangeAttachedNodeId={setAttached}
+          sending={false}
+          onSend={sendSpy}
+          onBackToWorkbench={() => {}}
+          onPrefillRework={() => {}}
+          onLocateNode={() => {}}
+          onOpenArtifact={() => {}}
+        />
+      );
+    }
+
+    const { container, rerender } = render(<MultiThreadHarness run={succeededRun} />);
+
+    // Succeeded run allows chatting in the existing thread
+    const textarea = screen.getByPlaceholderText(/向 Supervisor 提问/);
+    expect(textarea).not.toBeDisabled();
+    expect(screen.getByText('构建阶段为什么跳过了一个 mixin？')).toBeInTheDocument();
+
+    // Start a brand-new Supervisor conversation thread
+    fireEvent.click(screen.getByRole('button', { name: '新建对话' }));
+    expect(container.querySelector('[data-layout="centered-landing"]')).toBeInTheDocument();
+    expect(screen.getByTestId('supervisor-context-strip')).toHaveTextContent(
+      '已挂载交付产物与工作区上下文；描述游戏内发现的问题，可由 Supervisor 定位并起草返工。',
+    );
+    expect(screen.queryByText('该 Mixin 已由事件监听器替代。')).toBeNull();
+
+    // Right rail shows both threads so history remains accessible
+    const rail = screen.getByRole('complementary', { name: '项目上下文' });
+    expect(within(rail).getByText('对话记录')).toBeInTheDocument();
+    expect(within(rail).getByText('新对话')).toBeInTheDocument();
+    expect(within(rail).getByText('构建阶段为什么跳过了一个 mixin？')).toBeInTheDocument();
+
+    // Sending from the new thread forwards the new thread_id
+    const newTextarea = screen.getByPlaceholderText(/向 Supervisor 提问/);
+    fireEvent.change(newTextarea, { target: { value: '进游戏打开机器 GUI 崩溃了' } });
+    fireEvent.keyDown(newTextarea, { key: 'Enter', ctrlKey: true });
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith('进游戏打开机器 GUI 崩溃了', undefined, 't-issue-new');
+    });
+
+    // Switching back to the previous thread restores its messages
+    fireEvent.click(within(rail).getByRole('button', { name: /构建阶段为什么跳过了一个 mixin/ }));
+    expect(screen.getByText('该 Mixin 已由事件监听器替代。')).toBeInTheDocument();
+
+    // Cancelled runs remain locked from new chat messages
+    rerender(
+      <MultiThreadHarness
+        run={{
+          ...succeededRun,
+          status: 'cancelled',
+          messages: [],
+        }}
+      />,
+    );
+    expect(screen.getByText('实例已结束，暂无对话记录。')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/向 Supervisor 提问/)).toBeDisabled();
+  });
+
+  it('hides resume-only option in ReworkModal for succeeded runs', () => {
+    const succeededRun: RunDetail = {
+      id: 'run-rework-modal',
+      status: 'succeeded',
+      unblock_action: {
+        can_unblock: true,
+        block_kind: 'post_delivery_rework',
+        recommended_targets: ['root/coder[__integrate__]'],
+        available_targets: [
+          {
+            ticket_id: 'root/coder[__integrate__]',
+            role: 'coder',
+            display: 'coder[__integrate__]',
+            label: '集成编码任务',
+            reworkable: true,
+            state: 'settled',
+          },
+        ],
+      },
+    };
+    render(
+      <ReworkModal
+        open
+        onOpenChange={() => {}}
+        run={succeededRun}
+        initialTargetIds={[]}
+        initialInstructions="修复 GUI 问题"
+        onSubmitted={() => {}}
+        onNotify={() => {}}
+      />,
+    );
+    expect(screen.queryByText(/仅恢复执行/)).toBeNull();
+    expect(screen.getByText('集成编码任务')).toBeInTheDocument();
+  });
+
+  it('streams live extraction session on left pane and submits pure sanitized JSON on right pane without GitHub login', async () => {
+    const pureJson = JSON.stringify(
+      {
+        schema_version: 2,
+        id: '01234567-89ab-cdef-0123-456789abcdef',
+        kind: 'platform',
+        source: { minecraft: '1.20.1', loader: 'forge', loader_version: '47.3.0' },
+        target: { minecraft: '1.21.1', loader: 'neoforge', loader_version: '21.1.215' },
+        codemod_rules: [
+          {
+            id: 'import-entityrenderersevent',
+            kind: 'java_import',
+            source_value: 'net.minecraftforge.client.event.EntityRenderersEvent',
+            target_value: 'net.neoforged.neoforge.client.event.EntityRenderersEvent',
+          },
+        ],
+        entries: [
+          {
+            id: 'simplechannel-to-payload',
+            category: 'networking',
+            summary: 'SimpleChannel replaced by CustomPacketPayload',
+            migration: 'Use CustomPacketPayload and PayloadRegistrar.',
+            triples: [
+              {
+                subject: 'SimpleChannel',
+                predicate: 'replaced_by',
+                object: 'CustomPacketPayload',
+              },
+            ],
+          },
+        ],
+      },
+      null,
+      2,
+    );
+
+    const startSpy = vi.spyOn(api, 'startWikiDistill').mockResolvedValue({
+      session_id: 'sess-demo-01',
+      instance_id: 'run-wiki-1',
+      state: 'completed',
+      events: [
+        { seq: 1, ts: '2026-12-16T00:00:00Z', phase: 'versions', message: '已锁定版本对并隔离项目私有包' },
+        { seq: 2, ts: '2026-12-16T00:00:01Z', phase: 'completed', message: '提炼完成，纯 JSON 已通过脱敏校验' },
+      ],
+      privacy_contract: [],
+      worker_configured: true,
+      draft_id: '01234567-89ab-cdef-0123-456789abcdef',
+      json_content: pureJson,
+      codemod_count: 1,
+      entry_count: 1,
+      submission_status: 'draft',
+      receipt_id: null,
+      error: null,
+    });
+    vi.spyOn(api, 'listWikiDrafts').mockResolvedValue({ drafts: [] });
+    const submitSpy = vi.spyOn(api, 'submitWikiDraftJson').mockResolvedValue({
+      id: '01234567-89ab-cdef-0123-456789abcdef',
+      status: 'submitted',
+      submission_mode: 'worker_json',
+      worker_configured: true,
+      receipt_id: 'wk-receipt-99',
+      bytes_sent: pureJson.length,
+    });
+    vi.spyOn(api, 'getWikiDistillSession').mockResolvedValue({
+      session_id: 'sess-demo-01',
+      instance_id: 'run-wiki-1',
+      state: 'completed',
+      events: [
+        { seq: 1, ts: '2026-12-16T00:00:00Z', phase: 'versions', message: '已锁定版本对并隔离项目私有包' },
+        { seq: 2, ts: '2026-12-16T00:00:01Z', phase: 'completed', message: '提炼完成，纯 JSON 已通过脱敏校验' },
+      ],
+      privacy_contract: [],
+      worker_configured: true,
+      draft_id: '01234567-89ab-cdef-0123-456789abcdef',
+      json_content: pureJson,
+      codemod_count: 1,
+      entry_count: 1,
+      submission_status: 'submitted',
+      receipt_id: 'wk-receipt-99',
+      error: null,
+    });
+
+    const notifySpy = vi.fn();
+    render(
+      <WikiModal
+        open
+        onOpenChange={() => {}}
+        activeRunId="run-wiki-1"
+        autoDistillNonce={1}
+        onNotify={notifySpy}
+      />,
+    );
+
+    await waitFor(() => expect(startSpy).toHaveBeenCalledWith({ instance_id: 'run-wiki-1', force_restart: false }));
+
+    const leftPane = screen.getByTestId('wiki-session-pane');
+    const rightPane = screen.getByTestId('wiki-privacy-json-pane');
+    expect(within(leftPane).getByText(/已锁定版本对并隔离项目私有包/)).toBeInTheDocument();
+    expect(within(rightPane).getByText('提取范围与零用户数据说明')).toBeInTheDocument();
+    expect(within(rightPane).getByText(/机械替换规则 1 项/)).toBeInTheDocument();
+    expect(within(rightPane).getByText(/主谓宾踩坑图谱 1 项/)).toBeInTheDocument();
+
+    const submitBtn = within(rightPane).getByRole('button', { name: '仅提交纯 JSON 到社区 Wiki' });
+    fireEvent.click(submitBtn);
+
+    await waitFor(() =>
+      expect(submitSpy).toHaveBeenCalledWith('01234567-89ab-cdef-0123-456789abcdef'),
+    );
+    await waitFor(() =>
+      expect(within(rightPane).getByText(/wk-receipt-99/)).toBeInTheDocument(),
+    );
   });
 });

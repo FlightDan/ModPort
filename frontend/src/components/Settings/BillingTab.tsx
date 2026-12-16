@@ -1,13 +1,15 @@
-import { CornerDownRight, Plus, RefreshCw, X } from 'lucide-react';
+import { Clock, CornerDownRight, Plus, RefreshCw, X } from 'lucide-react';
 import { Fragment, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { api } from '../../api/client';
 import type {
   BillingSettings,
+  ModelOffPeakPriceSpec,
   ModelPriceSpec,
   ModelPriceTierSpec,
   ProviderSpec,
   UsageSummaryResponse,
+  UtcTimeWindowSpec,
 } from '../../api/types';
 import {
   REFERENCE_PRICES,
@@ -16,12 +18,37 @@ import {
   formatMoney,
   formatPercent,
   formatTokens,
+  parseUtcMinutes,
 } from '../../lib/format';
-import { Button, Input, Switch, cn } from '../ui/Primitives';
+import { Button, Input, Select, Switch, cn } from '../ui/Primitives';
 
 type PriceRateField = 'input' | 'cache_read' | 'cache_write' | 'output';
 const PRICE_FIELDS: readonly PriceRateField[] = ['input', 'cache_read', 'cache_write', 'output'];
 const COMMON_TIER_THRESHOLDS = [32_000, 128_000, 200_000, 256_000, 272_000, 512_000, 1_000_000] as const;
+const ALL_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7];
+const WORK_WEEKDAYS = [1, 2, 3, 4, 5];
+const WEEKEND_DAYS = [6, 7];
+
+function defaultUtcWindow(): UtcTimeWindowSpec {
+  return { start_utc: '14:00', end_utc: '00:00', weekdays: [...ALL_WEEKDAYS] };
+}
+
+function cloneOffPeak(offPeak: ModelOffPeakPriceSpec | null | undefined): ModelOffPeakPriceSpec | null {
+  if (!offPeak) return null;
+  const windows = (offPeak.windows ?? []).map((w) => ({
+    start_utc: w.start_utc,
+    end_utc: w.end_utc,
+    weekdays: w.weekdays && w.weekdays.length > 0 ? [...w.weekdays] : [...ALL_WEEKDAYS],
+  }));
+  if (windows.length === 0) return null;
+  return {
+    windows,
+    input: offPeak.input ?? 0,
+    cache_read: offPeak.cache_read ?? 0,
+    cache_write: offPeak.cache_write ?? 0,
+    output: offPeak.output ?? 0,
+  };
+}
 
 function clonePriceSpec(spec: ModelPriceSpec | undefined): ModelPriceSpec {
   const tiers = (spec?.tiers ?? []).map((tier) => ({
@@ -31,13 +58,30 @@ function clonePriceSpec(spec: ModelPriceSpec | undefined): ModelPriceSpec {
     cache_write: tier.cache_write ?? 0,
     output: tier.output ?? 0,
   }));
+  const offPeak = cloneOffPeak(spec?.off_peak);
   return {
     input: spec?.input ?? 0,
     cache_read: spec?.cache_read ?? 0,
     cache_write: spec?.cache_write ?? 0,
     output: spec?.output ?? 0,
     ...(tiers.length > 0 ? { tiers } : {}),
+    ...(offPeak ? { off_peak: offPeak } : {}),
   };
+}
+
+function weekdayPresetOf(days: number[] | undefined): 'daily' | 'weekdays' | 'weekends' | 'custom' {
+  const sorted = Array.from(new Set(days && days.length > 0 ? days : ALL_WEEKDAYS)).sort((a, b) => a - b);
+  if (sorted.length === 7 && sorted.every((d, i) => d === i + 1)) return 'daily';
+  if (sorted.length === 5 && sorted.every((d, i) => d === i + 1)) return 'weekdays';
+  if (sorted.length === 2 && sorted[0] === 6 && sorted[1] === 7) return 'weekends';
+  return 'custom';
+}
+
+function weekdaysForPreset(preset: string, current: number[] | undefined): number[] {
+  if (preset === 'daily') return [...ALL_WEEKDAYS];
+  if (preset === 'weekdays') return [...WORK_WEEKDAYS];
+  if (preset === 'weekends') return [...WEEKEND_DAYS];
+  return current && current.length > 0 ? [...current] : [...ALL_WEEKDAYS];
 }
 
 function nextTierThreshold(existing: ModelPriceTierSpec[]): number {
@@ -84,8 +128,10 @@ export function BillingTab({
       modelId: m.id,
       baseUrl: p.base_url,
       providerName: p.name || p.id,
+      offPeakPricing: Boolean(m.off_peak_pricing),
     })),
   );
+  const offPeakFlagByKey = new Map(modelRows.map((row) => [row.key, row.offPeakPricing]));
 
   function setModelPrice(modelKey: string, nextSpec: ModelPriceSpec) {
     onChangeBilling({
@@ -125,10 +171,7 @@ export function BillingTab({
     const current = clonePriceSpec(billing.prices?.[modelKey]);
     const nextTiers = (current.tiers ?? []).filter((_, idx) => idx !== tierIndex);
     setModelPrice(modelKey, {
-      input: current.input,
-      cache_read: current.cache_read,
-      cache_write: current.cache_write,
-      output: current.output,
+      ...current,
       tiers: nextTiers,
     });
   }
@@ -166,6 +209,86 @@ export function BillingTab({
     setModelPrice(modelKey, { ...current, tiers: nextTiers });
   }
 
+  function ensureOffPeak(current: ModelPriceSpec): ModelOffPeakPriceSpec {
+    const existing = cloneOffPeak(current.off_peak);
+    if (existing) return existing;
+    return {
+      windows: [defaultUtcWindow()],
+      input: current.input ?? 0,
+      cache_read: current.cache_read ?? 0,
+      cache_write: current.cache_write ?? 0,
+      output: current.output ?? 0,
+    };
+  }
+
+  function updateOffPeakPrice(modelKey: string, field: PriceRateField, raw: string) {
+    const val = Math.max(0, Number(raw) || 0);
+    const current = clonePriceSpec(billing.prices?.[modelKey]);
+    const nextOffPeak = ensureOffPeak(current);
+    setModelPrice(modelKey, {
+      ...current,
+      off_peak: { ...nextOffPeak, [field]: val },
+    });
+  }
+
+  function updateOffPeakWindow(
+    modelKey: string,
+    winIdx: number,
+    patch: Partial<UtcTimeWindowSpec>,
+  ) {
+    const current = clonePriceSpec(billing.prices?.[modelKey]);
+    const nextOffPeak = ensureOffPeak(current);
+    const nextWindows = (nextOffPeak.windows ?? [defaultUtcWindow()]).map((w, idx) =>
+      idx === winIdx ? { ...w, ...patch } : w,
+    );
+    setModelPrice(modelKey, {
+      ...current,
+      off_peak: { ...nextOffPeak, windows: nextWindows },
+    });
+  }
+
+  function normalizeOffPeakTimeOnBlur(
+    modelKey: string,
+    winIdx: number,
+    field: 'start_utc' | 'end_utc',
+  ) {
+    const current = clonePriceSpec(billing.prices?.[modelKey]);
+    const existing = current.off_peak;
+    if (!existing?.windows?.[winIdx]) return;
+    const raw = existing.windows[winIdx][field].trim();
+    if (raw === '24:00') {
+      updateOffPeakWindow(modelKey, winIdx, { [field]: '00:00' });
+    }
+  }
+
+  function addOffPeakWindow(modelKey: string) {
+    const current = clonePriceSpec(billing.prices?.[modelKey]);
+    const nextOffPeak = ensureOffPeak(current);
+    const existing = nextOffPeak.windows ?? [];
+    if (existing.length >= 16) return;
+    const hasWeekend = existing.some((w) => weekdayPresetOf(w.weekdays) === 'weekends');
+    const added: UtcTimeWindowSpec = hasWeekend
+      ? { start_utc: '00:00', end_utc: '01:00', weekdays: [...WORK_WEEKDAYS] }
+      : { start_utc: '00:00', end_utc: '00:00', weekdays: [...WEEKEND_DAYS] };
+    setModelPrice(modelKey, {
+      ...current,
+      off_peak: { ...nextOffPeak, windows: [...existing, added] },
+    });
+  }
+
+  function removeOffPeakWindow(modelKey: string, winIdx: number) {
+    const current = clonePriceSpec(billing.prices?.[modelKey]);
+    const existing = cloneOffPeak(current.off_peak);
+    if (!existing || !existing.windows || existing.windows.length <= 1) return;
+    setModelPrice(modelKey, {
+      ...current,
+      off_peak: {
+        ...existing,
+        windows: existing.windows.filter((_, idx) => idx !== winIdx),
+      },
+    });
+  }
+
   async function handleFillReferencePrices() {
     if (fetchingPrices) return;
     setFetchingPrices(true);
@@ -176,29 +299,52 @@ export function BillingTab({
           provider_id: row.providerId,
           model_id: row.modelId,
           base_url: row.baseUrl,
+          off_peak_pricing: row.offPeakPricing,
         })),
         force_refresh: false,
       });
       const nextPrices: Record<string, ModelPriceSpec> = { ...(billing.prices ?? {}) };
       let tieredCount = 0;
+      let offPeakCount = 0;
       for (const [key, spec] of Object.entries(res.prices ?? {})) {
         const cloned = clonePriceSpec(spec);
-        nextPrices[key] = { ...cloned, tiers: cloned.tiers ?? [] };
+        const allowOffPeak = Boolean(offPeakFlagByKey.get(key));
+        const resolvedOffPeak = allowOffPeak
+          ? (cloned.off_peak ?? cloneOffPeak(billing.prices?.[key]?.off_peak))
+          : null;
+        nextPrices[key] = {
+          input: cloned.input,
+          cache_read: cloned.cache_read,
+          cache_write: cloned.cache_write,
+          output: cloned.output,
+          tiers: cloned.tiers ?? [],
+          off_peak: resolvedOffPeak,
+        };
         if ((cloned.tiers?.length ?? 0) > 0) {
           tieredCount += 1;
+        }
+        if (allowOffPeak && cloned.off_peak) {
+          offPeakCount += 1;
         }
       }
       setPriceSources(res.matched_sources ?? {});
       onChangeBilling({ ...billing, prices: nextPrices });
       const sourcesText = (res.sources ?? []).join(' / ');
       if ((res.matched_count ?? 0) > 0 && sourcesText) {
+        const details: string[] = [];
+        if (tieredCount > 0) {
+          details.push(t('settings.fetchedDetailTiers', { count: tieredCount }));
+        }
+        if (offPeakCount > 0) {
+          details.push(t('settings.fetchedDetailOffPeak', { count: offPeakCount }));
+        }
         onNotify(
           'success',
-          tieredCount > 0
-            ? t('settings.fetchedApiPricesWithTiers', {
+          details.length > 0
+            ? t('settings.fetchedApiPricesWithDetails', {
                 matched: res.matched_count,
                 total: modelRows.length,
-                tiered: tieredCount,
+                details: details.join(' · '),
                 sources: sourcesText,
               })
             : t('settings.fetchedApiPrices', {
@@ -225,7 +371,13 @@ export function BillingTab({
       for (const row of modelRows) {
         if (REFERENCE_PRICES[row.key]) {
           const cloned = clonePriceSpec(REFERENCE_PRICES[row.key]);
-          nextPrices[row.key] = { ...cloned, tiers: cloned.tiers ?? [] };
+          nextPrices[row.key] = {
+            ...cloned,
+            tiers: cloned.tiers ?? [],
+            off_peak: row.offPeakPricing
+              ? (cloned.off_peak ?? cloneOffPeak(billing.prices?.[row.key]?.off_peak))
+              : null,
+          };
           fallbackSources[row.key] = 'builtin';
           matched += 1;
         }
@@ -243,7 +395,21 @@ export function BillingTab({
     }
   }
 
-  const est = estimateUsageSummaryCost(usageSummary, billing);
+  const previewBilling: BillingSettings = billing.prices
+    ? {
+        ...billing,
+        prices: Object.fromEntries(
+          Object.entries(billing.prices).map(([key, spec]) => [
+            key,
+            offPeakFlagByKey.get(key) === false && spec.off_peak
+              ? { ...spec, off_peak: null }
+              : spec,
+          ]),
+        ),
+      }
+    : billing;
+
+  const est = estimateUsageSummaryCost(usageSummary, previewBilling);
 
   return (
     <div className="flex flex-col gap-4">
@@ -435,6 +601,7 @@ export function BillingTab({
                   cache_write: 0,
                   output: 0,
                   tiers: [],
+                  off_peak: null,
                 };
                 const tiers = p.tiers ?? [];
                 const distinctThresholds = Array.from(
@@ -448,6 +615,17 @@ export function BillingTab({
                   );
                 }
 
+                const offPeak = p.off_peak ?? null;
+                const displayOffPeakWindows =
+                  offPeak?.windows && offPeak.windows.length > 0
+                    ? offPeak.windows
+                    : [defaultUtcWindow()];
+                const hasInvalidOffPeakTime =
+                  offPeak != null &&
+                  displayOffPeakWindows.some(
+                    (w) => parseUtcMinutes(w.start_utc) === null || parseUtcMinutes(w.end_utc) === null,
+                  );
+
                 return (
                   <Fragment key={row.key}>
                     <tr className={rowIdx > 0 ? 'border-t border-rule' : undefined}>
@@ -459,6 +637,11 @@ export function BillingTab({
                               {t('settings.priceTierBaseBadge', {
                                 tokens: formatContextThreshold(distinctThresholds[0]),
                               })}
+                            </span>
+                          )}
+                          {row.offPeakPricing && (
+                            <span className="rounded-[3px] border border-brass-rule bg-brass-tint px-1.5 py-0 font-mono text-[10px] text-brass">
+                              {t('settings.offPeakTag')}
                             </span>
                           )}
                         </div>
@@ -580,6 +763,143 @@ export function BillingTab({
                         </tr>
                       );
                     })}
+
+                    {row.offPeakPricing && (
+                      <tr
+                        data-off-peak-row={row.key}
+                        className="border-t border-brass-rule/45 bg-brass-tint/20"
+                      >
+                        <td className="py-2.5 pl-4 pr-4 align-top">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Clock className="h-3.5 w-3.5 shrink-0 text-brass" aria-hidden="true" />
+                            <span className="text-[11.5px] font-medium text-brass">
+                              {t('settings.offPeakRowTitle')}
+                            </span>
+                            {displayOffPeakWindows.length < 16 && (
+                              <button
+                                type="button"
+                                onClick={() => addOffPeakWindow(row.key)}
+                                className="inline-flex items-center gap-0.5 rounded-[3px] border border-brass-rule/70 bg-canvas px-1.5 py-0 text-[10.5px] text-ink-secondary hover:border-brass hover:text-brass transition-colors"
+                              >
+                                <Plus className="h-2.5 w-2.5" />
+                                {t('settings.offPeakAddWindow')}
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="mt-1.5 flex flex-col gap-1.5">
+                            {displayOffPeakWindows.map((win, wIdx) => {
+                              const startInvalid =
+                                offPeak != null && parseUtcMinutes(win.start_utc) === null;
+                              const endInvalid =
+                                offPeak != null && parseUtcMinutes(win.end_utc) === null;
+                              const preset = weekdayPresetOf(win.weekdays);
+                              return (
+                                <div
+                                  key={`${row.key}-op-win-${wIdx}`}
+                                  data-off-peak-window={`${row.key}:${wIdx}`}
+                                  className="flex items-center gap-1"
+                                >
+                                  <Input
+                                    type="text"
+                                    inputMode="numeric"
+                                    maxLength={5}
+                                    placeholder="14:00"
+                                    aria-label={t('settings.offPeakStartAria', { model: row.modelId })}
+                                    value={win.start_utc}
+                                    onChange={(e) =>
+                                      updateOffPeakWindow(row.key, wIdx, { start_utc: e.target.value })
+                                    }
+                                    onBlur={() => normalizeOffPeakTimeOnBlur(row.key, wIdx, 'start_utc')}
+                                    className={cn(
+                                      'h-7 w-[58px] px-1.5 text-center font-mono text-[11px] tabular-nums',
+                                      startInvalid && 'border-oxide focus:border-oxide',
+                                    )}
+                                  />
+                                  <span className="font-mono text-[11px] text-ink-muted select-none">–</span>
+                                  <Input
+                                    type="text"
+                                    inputMode="numeric"
+                                    maxLength={5}
+                                    placeholder="00:00"
+                                    aria-label={t('settings.offPeakEndAria', { model: row.modelId })}
+                                    value={win.end_utc}
+                                    onChange={(e) =>
+                                      updateOffPeakWindow(row.key, wIdx, { end_utc: e.target.value })
+                                    }
+                                    onBlur={() => normalizeOffPeakTimeOnBlur(row.key, wIdx, 'end_utc')}
+                                    className={cn(
+                                      'h-7 w-[58px] px-1.5 text-center font-mono text-[11px] tabular-nums',
+                                      endInvalid && 'border-oxide focus:border-oxide',
+                                    )}
+                                  />
+                                  <Select
+                                    aria-label={t('settings.offPeakDaysAria', { model: row.modelId })}
+                                    value={preset}
+                                    onChange={(e) =>
+                                      updateOffPeakWindow(row.key, wIdx, {
+                                        weekdays: weekdaysForPreset(e.target.value, win.weekdays),
+                                      })
+                                    }
+                                    className="h-7 w-[78px] px-1.5 text-[11px]"
+                                  >
+                                    <option value="daily">{t('settings.offPeakDaysDaily')}</option>
+                                    <option value="weekdays">{t('settings.offPeakDaysWeekdays')}</option>
+                                    <option value="weekends">{t('settings.offPeakDaysWeekends')}</option>
+                                    {preset === 'custom' && (
+                                      <option value="custom">
+                                        {t('settings.offPeakDaysCustom', {
+                                          days: (win.weekdays ?? []).join(','),
+                                        })}
+                                      </option>
+                                    )}
+                                  </Select>
+                                  {displayOffPeakWindows.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => removeOffPeakWindow(row.key, wIdx)}
+                                      aria-label={t('settings.offPeakRemoveWindow')}
+                                      title={t('settings.offPeakRemoveWindow')}
+                                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[3px] border border-transparent text-ink-muted hover:border-oxide-rule hover:bg-oxide-tint hover:text-oxide-text transition-colors"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="mt-1 text-[10.5px]">
+                            {hasInvalidOffPeakTime ? (
+                              <span className="text-oxide-text">{t('settings.offPeakInvalidTimeHint')}</span>
+                            ) : offPeak == null ? (
+                              <span className="text-ink-muted">{t('settings.offPeakUnconfiguredHint')}</span>
+                            ) : (
+                              <span className="font-mono text-ink-muted">{t('settings.offPeakActiveHint')}</span>
+                            )}
+                          </div>
+                        </td>
+                        {PRICE_FIELDS.map((field) => (
+                          <td key={field} className="py-2.5 pr-3 last:pr-0 align-top">
+                            <div className="relative min-w-[110px]">
+                              <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 font-mono text-[11px] text-ink-muted">
+                                {symbol}
+                              </span>
+                              <Input
+                                type="number"
+                                step="any"
+                                min="0"
+                                placeholder="—"
+                                value={offPeak ? (offPeak[field] ?? 0) : ''}
+                                onChange={(e) => updateOffPeakPrice(row.key, field, e.target.value)}
+                                className="h-8 font-mono pl-6 text-right text-[12px]"
+                              />
+                            </div>
+                          </td>
+                        ))}
+                      </tr>
+                    )}
                   </Fragment>
                 );
               })}

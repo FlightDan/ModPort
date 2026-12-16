@@ -11,6 +11,7 @@ from ..desktop_i18n import t
 from .http_utils import (
     MAX_BODY_DEFAULT,
     MAX_BODY_WEB_REWORK,
+    MAX_RESPONSE_CHAT_ATTACHMENT,
     RequestBodyError,
     desktop_error_reply,
     json_reply,
@@ -20,6 +21,7 @@ from .http_utils import (
 )
 from .projection import redact_error_paths
 from .schemas import (
+    ChatAttachmentResponse,
     ReworkRequest,
     ReworkResponse,
     RunArtifactResponse,
@@ -154,6 +156,43 @@ def build_common_router() -> APIRouter:
             if mode == "desktop":
                 return desktop_error_reply(exc)
             return json_reply(503, {"error": "暂时无法读取进度，请稍后重试"})
+
+    @router.get(
+        "/api/runs/{run_id}/chat-attachments/{attachment_id}",
+        openapi_extra=openapi_extra_for(response_model=ChatAttachmentResponse),
+    )
+    async def get_chat_attachment(request: Request, run_id: str, attachment_id: str) -> Response:
+        denied = _authorize(request)
+        if denied is not None:
+            return denied
+        mode = request.app.state.mode
+        decoded_id = unquote(run_id)
+        decoded_att = unquote(attachment_id)
+        try:
+            if mode == "desktop":
+                data = await run_shielded_sync(
+                    request,
+                    request.app.state.application.request,
+                    "GET",
+                    f"/api/runs/{decoded_id}/chat-attachments/{decoded_att}",
+                    None,
+                )
+            else:
+                data = await run_shielded_sync(
+                    request,
+                    request.app.state.provider.read_chat_attachment,
+                    decoded_id,
+                    decoded_att,
+                )
+            return json_reply(200, data, max_response=MAX_RESPONSE_CHAT_ATTACHMENT)
+        except (KeyError, FileNotFoundError):
+            if mode == "desktop":
+                return json_reply(404, {"error": t("实例或接口不存在。")})
+            return json_reply(404, {"error": "未找到该图片附件"})
+        except Exception as exc:
+            if mode == "desktop":
+                return desktop_error_reply(exc)
+            return json_reply(503, {"error": "暂时无法读取图片附件，请稍后重试"})
 
     @router.get(
         "/api/runs/{run_id}/events",

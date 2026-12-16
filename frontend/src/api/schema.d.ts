@@ -142,6 +142,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/local-instances": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register Local Instances */
+        post: operations["register_local_instances_api_local_instances_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/local-java": {
         parameters: {
             query?: never;
@@ -383,6 +400,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/chat-attachments/{attachment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Chat Attachment */
+        get: operations["get_chat_attachment_api_runs__run_id__chat_attachments__attachment_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/events": {
         parameters: {
             query?: never;
@@ -513,6 +547,23 @@ export interface paths {
         put?: never;
         /** Run Setup */
         post: operations["run_setup_api_setup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/setup/instances/clear-custom": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear Custom Instances */
+        post: operations["clear_custom_instances_api_setup_instances_clear_custom_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -656,6 +707,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/wiki/contributions/{draft_id}/submit-json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit Wiki Draft Json */
+        post: operations["submit_wiki_draft_json_api_wiki_contributions__draft_id__submit_json_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/wiki/distill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Latest Wiki Distill */
+        get: operations["get_latest_wiki_distill_api_wiki_distill_get"];
+        put?: never;
+        /** Start Wiki Distill */
+        post: operations["start_wiki_distill_api_wiki_distill_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/wiki/distill/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Wiki Distill Session */
+        get: operations["get_wiki_distill_session_api_wiki_distill__session_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/wiki/export": {
         parameters: {
             query?: never;
@@ -783,6 +886,55 @@ export interface components {
              */
             validation_scope?: "full" | "compile_package";
         };
+        /** BootstrapLogEntry */
+        BootstrapLogEntry: {
+            /**
+             * Level
+             * @default info
+             * @enum {string}
+             */
+            level?: "info" | "success" | "warning" | "error";
+            /** Seq */
+            seq: number;
+            /** Step */
+            step: string;
+            /** Text */
+            text: string;
+            /** Timestamp */
+            timestamp: number;
+        };
+        /** BootstrapProgress */
+        BootstrapProgress: {
+            /**
+             * Active
+             * @default false
+             */
+            active?: boolean;
+            /**
+             * Current Step
+             * @default null
+             */
+            current_step?: string | null;
+            /**
+             * Error
+             * @default null
+             */
+            error?: string | null;
+            /** Logs */
+            logs?: components["schemas"]["BootstrapLogEntry"][];
+            /**
+             * Phase
+             * @default preparing
+             */
+            phase?: string;
+            /**
+             * Revision
+             * @default 0
+             */
+            revision?: number;
+            /** Steps */
+            steps?: components["schemas"]["BootstrapStep"][];
+        };
         /** BootstrapResponse */
         BootstrapResponse: {
             /**
@@ -834,6 +986,30 @@ export interface components {
              * @default 1
              */
             workflow_version?: number;
+        };
+        /** BootstrapStep */
+        BootstrapStep: {
+            /**
+             * Detail
+             * @default null
+             */
+            detail?: string | null;
+            /**
+             * Id
+             * @enum {string}
+             */
+            id: "validate" | "workspace" | "artifacts" | "git_store" | "driver";
+            /**
+             * State
+             * @default pending
+             * @enum {string}
+             */
+            state?: "pending" | "running" | "completed" | "failed";
+            /**
+             * Updated At
+             * @default null
+             */
+            updated_at?: number | null;
         };
         /** BudgetSettingsRequest */
         BudgetSettingsRequest: {
@@ -975,8 +1151,55 @@ export interface components {
              */
             wiki_contribute?: boolean;
         };
+        /** ChatAttachmentMeta */
+        ChatAttachmentMeta: {
+            /** Id */
+            id: string;
+            /** Mime Type */
+            mime_type: string;
+            /** Name */
+            name: string;
+            /**
+             * Size Bytes
+             * @default 0
+             */
+            size_bytes?: number;
+        };
+        /** ChatAttachmentResponse */
+        ChatAttachmentResponse: {
+            /** Data Url */
+            data_url: string;
+            /** Id */
+            id: string;
+            /** Mime Type */
+            mime_type: string;
+            /** Name */
+            name: string;
+            /**
+             * Size Bytes
+             * @default 0
+             */
+            size_bytes?: number;
+        };
+        /** ChatImageUpload */
+        ChatImageUpload: {
+            /** Data Base64 */
+            data_base64: string;
+            /**
+             * Mime Type
+             * @default
+             */
+            mime_type?: string;
+            /**
+             * Name
+             * @default
+             */
+            name?: string;
+        };
         /** ChatMessage */
         ChatMessage: {
+            /** Attachments */
+            attachments?: components["schemas"]["ChatAttachmentMeta"][];
             /** Content */
             content: string;
             /**
@@ -984,6 +1207,16 @@ export interface components {
              * @default null
              */
             created?: number | null;
+            /**
+             * Error Code
+             * @default null
+             */
+            error_code?: string | null;
+            /**
+             * Error Model
+             * @default null
+             */
+            error_model?: string | null;
             /** Id */
             id: string;
             /**
@@ -993,18 +1226,49 @@ export interface components {
             role: "user" | "supervisor";
             /** State */
             state: string;
+            /**
+             * Thread Id
+             * @default default
+             */
+            thread_id?: string;
+        };
+        /** ChatModelOverride */
+        ChatModelOverride: {
+            /** Model */
+            model: string;
+            /**
+             * Reasoning Effort
+             * @default null
+             */
+            reasoning_effort?: string | null;
         };
         /** ChatRequest */
         ChatRequest: {
-            /** Message */
-            message: string;
+            /** Images */
+            images?: components["schemas"]["ChatImageUpload"][];
+            /**
+             * Message
+             * @default
+             */
+            message?: string;
+            /** @default null */
+            model_override?: components["schemas"]["ChatModelOverride"] | null;
+            /**
+             * Thread Id
+             * @default null
+             */
+            thread_id?: string | null;
         };
         /** ChatResponse */
         ChatResponse: {
+            /** Attachments */
+            attachments?: components["schemas"]["ChatAttachmentMeta"][];
             /** Content */
             content: string;
             /** Id */
             id: string;
+            /** @default null */
+            model_override?: components["schemas"]["ChatModelOverride"] | null;
             /**
              * Role
              * @default user
@@ -1013,9 +1277,19 @@ export interface components {
             role?: "user";
             /** State */
             state: string;
+            /**
+             * Thread Id
+             * @default default
+             */
+            thread_id?: string;
         };
         /** CreateRunRequest */
         CreateRunRequest: {
+            /**
+             * Async Submit
+             * @default false
+             */
+            async_submit?: boolean;
             /**
              * Direct Workspace Confirmed
              * @default null
@@ -1598,6 +1872,32 @@ export interface components {
              */
             state?: string;
         };
+        /** LocalInstancesRequest */
+        LocalInstancesRequest: {
+            /** Path */
+            path: string;
+        };
+        /** LocalInstancesResponse */
+        LocalInstancesResponse: {
+            /**
+             * Cancelled
+             * @default false
+             */
+            cancelled?: boolean;
+            /** Detail */
+            detail: string;
+            environment: components["schemas"]["EnvironmentStatus"];
+            /** Instances Dir */
+            instances_dir: string;
+            /** Message */
+            message: string;
+            /**
+             * Source
+             * @default custom
+             * @enum {string}
+             */
+            source?: "default" | "custom";
+        };
         /** LocalJavaRequest */
         LocalJavaRequest: {
             /** Path */
@@ -1671,6 +1971,31 @@ export interface components {
                 [key: string]: components["schemas"]["ModelSelection"];
             };
         };
+        /** ModelOffPeakPriceSpec */
+        ModelOffPeakPriceSpec: {
+            /**
+             * Cache Read
+             * @default 0
+             */
+            cache_read?: number;
+            /**
+             * Cache Write
+             * @default 0
+             */
+            cache_write?: number;
+            /**
+             * Input
+             * @default 0
+             */
+            input?: number;
+            /**
+             * Output
+             * @default 0
+             */
+            output?: number;
+            /** Windows */
+            windows?: components["schemas"]["UtcTimeWindowSpec"][];
+        };
         /** ModelPriceSpec */
         ModelPriceSpec: {
             /**
@@ -1688,6 +2013,8 @@ export interface components {
              * @default 0
              */
             input?: number;
+            /** @default null */
+            off_peak?: components["schemas"]["ModelOffPeakPriceSpec"] | null;
             /**
              * Output
              * @default 0
@@ -1842,6 +2169,11 @@ export interface components {
             key: string;
             /** Model Id */
             model_id: string;
+            /**
+             * Off Peak Pricing
+             * @default false
+             */
+            off_peak_pricing?: boolean;
             /** Provider Id */
             provider_id: string;
         };
@@ -1888,6 +2220,11 @@ export interface components {
             id: string;
             /** Max Output Tokens */
             max_output_tokens: number;
+            /**
+             * Off Peak Pricing
+             * @default false
+             */
+            off_peak_pricing?: boolean;
             /** Reasoning Efforts */
             reasoning_efforts: string[];
         };
@@ -2255,6 +2592,13 @@ export interface components {
              * @default null
              */
             acceptance_status?: string | null;
+            /**
+             * Artifacts Dir
+             * @default null
+             */
+            artifacts_dir?: string | null;
+            /** @default null */
+            bootstrap?: components["schemas"]["BootstrapProgress"] | null;
             budget?: components["schemas"]["RunBudget"];
             /**
              * Created At
@@ -2734,12 +3078,54 @@ export interface components {
             /** Ticket Id */
             ticket_id: string;
         };
+        /** UsageRunBucket */
+        UsageRunBucket: {
+            /**
+             * Cache Creation Input Tokens
+             * @default 0
+             */
+            cache_creation_input_tokens?: number;
+            /**
+             * Cache Read Input Tokens
+             * @default 0
+             */
+            cache_read_input_tokens?: number;
+            /**
+             * Created At
+             * @default null
+             */
+            created_at?: number | null;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens?: number;
+            /** Model */
+            model: string;
+            /**
+             * Model Turns
+             * @default 0
+             */
+            model_turns?: number;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens?: number;
+            /**
+             * Total Tokens
+             * @default 0
+             */
+            total_tokens?: number;
+        };
         /** UsageSummaryResponse */
         UsageSummaryResponse: {
             /** By Model */
             by_model?: {
                 [key: string]: components["schemas"]["ModelUsageBucket"];
             };
+            /** By Run */
+            by_run?: components["schemas"]["UsageRunBucket"][];
             /**
              * Cache Creation Input Tokens
              * @default 0
@@ -2796,6 +3182,15 @@ export interface components {
              */
             total_tokens?: number;
         };
+        /** UtcTimeWindowSpec */
+        UtcTimeWindowSpec: {
+            /** End Utc */
+            end_utc: string;
+            /** Start Utc */
+            start_utc: string;
+            /** Weekdays */
+            weekdays?: number[];
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -2808,6 +3203,117 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** WikiDistillEvent */
+        WikiDistillEvent: {
+            /** Message */
+            message: string;
+            /** Phase */
+            phase: string;
+            /** Seq */
+            seq: number;
+            /** Ts */
+            ts: string;
+        };
+        /** WikiDistillSessionResponse */
+        WikiDistillSessionResponse: {
+            /**
+             * Applies To
+             * @default null
+             */
+            applies_to?: {
+                [key: string]: {
+                    [key: string]: string;
+                };
+            } | null;
+            /**
+             * Codemod Count
+             * @default 0
+             */
+            codemod_count?: number;
+            /**
+             * Draft Id
+             * @default null
+             */
+            draft_id?: string | null;
+            /**
+             * Entry Count
+             * @default 0
+             */
+            entry_count?: number;
+            /**
+             * Error
+             * @default null
+             */
+            error?: string | null;
+            /** Events */
+            events?: components["schemas"]["WikiDistillEvent"][];
+            /**
+             * Instance Id
+             * @default null
+             */
+            instance_id?: string | null;
+            /**
+             * Json Content
+             * @default
+             */
+            json_content?: string;
+            /**
+             * Kind
+             * @default null
+             */
+            kind?: string | null;
+            /** Privacy Contract */
+            privacy_contract?: string[];
+            /**
+             * Receipt Id
+             * @default null
+             */
+            receipt_id?: string | null;
+            /**
+             * Session Id
+             * @default null
+             */
+            session_id?: string | null;
+            /**
+             * Source
+             * @default null
+             */
+            source?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * State
+             * @default idle
+             */
+            state?: string;
+            /**
+             * Submission Status
+             * @default null
+             */
+            submission_status?: string | null;
+            /**
+             * Target
+             * @default null
+             */
+            target?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Worker Configured
+             * @default false
+             */
+            worker_configured?: boolean;
+        };
+        /** WikiDistillStartRequest */
+        WikiDistillStartRequest: {
+            /**
+             * Force Restart
+             * @default false
+             */
+            force_restart?: boolean;
+            /** Instance Id */
+            instance_id: string;
         };
         /** WikiDraftDetail */
         WikiDraftDetail: {
@@ -2829,10 +3335,25 @@ export interface components {
              */
             pr_url?: string | null;
             /**
+             * Receipt Id
+             * @default null
+             */
+            receipt_id?: string | null;
+            /**
+             * Schema Version
+             * @default null
+             */
+            schema_version?: number | null;
+            /**
              * Status
              * @default null
              */
             status?: string | null;
+            /**
+             * Submission Mode
+             * @default null
+             */
+            submission_mode?: string | null;
             /**
              * Title
              * @default
@@ -2861,20 +3382,39 @@ export interface components {
              */
             pr_url?: string | null;
             /**
+             * Receipt Id
+             * @default null
+             */
+            receipt_id?: string | null;
+            /**
+             * Schema Version
+             * @default null
+             */
+            schema_version?: number | null;
+            /**
              * Source
              * @default null
              */
-            source?: string | null;
+            source?: {
+                [key: string]: string;
+            } | string | null;
             /**
              * Status
              * @default null
              */
             status?: string | null;
             /**
+             * Submission Mode
+             * @default null
+             */
+            submission_mode?: string | null;
+            /**
              * Target
              * @default null
              */
-            target?: string | null;
+            target?: {
+                [key: string]: string;
+            } | string | null;
             /** Title */
             title: string;
         };
@@ -2902,6 +3442,43 @@ export interface components {
         WikiExportRequest: {
             /** Instance Id */
             instance_id: string;
+        };
+        /** WikiJsonSubmitRequest */
+        WikiJsonSubmitRequest: {
+            /**
+             * Worker Url
+             * @default null
+             */
+            worker_url?: string | null;
+        };
+        /** WikiJsonSubmitResponse */
+        WikiJsonSubmitResponse: {
+            /**
+             * Bytes Queued
+             * @default null
+             */
+            bytes_queued?: number | null;
+            /**
+             * Bytes Sent
+             * @default null
+             */
+            bytes_sent?: number | null;
+            /** Id */
+            id: string;
+            /**
+             * Receipt Id
+             * @default null
+             */
+            receipt_id?: string | null;
+            /** Status */
+            status: string;
+            /** Submission Mode */
+            submission_mode: string;
+            /**
+             * Worker Configured
+             * @default false
+             */
+            worker_configured?: boolean;
         };
         /** WikiSubmitRequest */
         WikiSubmitRequest: {
@@ -3171,6 +3748,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GitHubStatusResponse"];
+                };
+            };
+        };
+    };
+    register_local_instances_api_local_instances_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LocalInstancesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocalInstancesResponse"];
                 };
             };
         };
@@ -3604,6 +4205,38 @@ export interface operations {
             };
         };
     };
+    get_chat_attachment_api_runs__run_id__chat_attachments__attachment_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+                attachment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatAttachmentResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     stream_run_events_api_runs__run_id__events_get: {
         parameters: {
             query?: never;
@@ -3840,6 +4473,26 @@ export interface operations {
             };
         };
     };
+    clear_custom_instances_api_setup_instances_clear_custom_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SetupResponse"];
+                };
+            };
+        };
+    };
     get_java_install_status_api_setup_java_get: {
         parameters: {
             query?: never;
@@ -4052,6 +4705,116 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_wiki_draft_json_api_wiki_contributions__draft_id__submit_json_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                draft_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WikiJsonSubmitRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WikiJsonSubmitResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_latest_wiki_distill_api_wiki_distill_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WikiDistillSessionResponse"];
+                };
+            };
+        };
+    };
+    start_wiki_distill_api_wiki_distill_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WikiDistillStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WikiDistillSessionResponse"];
+                };
+            };
+        };
+    };
+    get_wiki_distill_session_api_wiki_distill__session_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WikiDistillSessionResponse"];
                 };
             };
             /** @description Validation Error */

@@ -5,6 +5,8 @@ import type {
   BootstrapResponse,
   BudgetSettingsResponse,
   CachePruneResponse,
+  ChatAttachmentResponse,
+  ChatImageUpload,
   ChatResponse,
   CreateRunRequest,
   CreateRunResponse,
@@ -33,9 +35,13 @@ import type {
   SetupRequest,
   SetupResponse,
   UsageSummaryResponse,
+  WikiDistillSessionResponse,
+  WikiDistillStartRequest,
   WikiDraftDetail,
   WikiDraftListResponse,
   WikiDraftUpdateRequest,
+  WikiJsonSubmitRequest,
+  WikiJsonSubmitResponse,
 } from './types';
 
 export const api = {
@@ -50,8 +56,26 @@ export const api = {
     ),
   submitRework: (runId: string, body: ReworkRequest) =>
     getBridge().request<ReworkResponse>('POST', `/api/runs/${encodeURIComponent(runId)}/rework`, body),
-  sendChat: (runId: string, message: string) =>
-    getBridge().request<ChatResponse>('POST', `/api/runs/${encodeURIComponent(runId)}/chat`, { message }),
+  sendChat: (
+    runId: string,
+    message: string,
+    images?: ChatImageUpload[],
+    threadId?: string,
+  ) =>
+    getBridge().request<ChatResponse>(
+      'POST',
+      `/api/runs/${encodeURIComponent(runId)}/chat`,
+      {
+        message,
+        ...(images && images.length > 0 ? { images } : {}),
+        ...(threadId && threadId !== 'default' ? { thread_id: threadId } : {}),
+      },
+    ),
+  getChatAttachment: (runId: string, attachmentId: string) =>
+    getBridge().request<ChatAttachmentResponse>(
+      'GET',
+      `/api/runs/${encodeURIComponent(runId)}/chat-attachments/${encodeURIComponent(attachmentId)}`,
+    ),
   cancelRun: (runId: string) =>
     getBridge().request<RunDetail>('POST', `/api/runs/${encodeURIComponent(runId)}/cancel`, { confirmed: true }),
   createRun: (body: CreateRunRequest) =>
@@ -68,6 +92,8 @@ export const api = {
     getBridge().request<JavaInstallStatus>('POST', '/api/setup/java/cancel', {}),
   clearCustomJava: () =>
     getBridge().request<SetupResponse>('POST', '/api/setup/java/clear-custom', {}),
+  clearCustomInstances: () =>
+    getBridge().request<SetupResponse>('POST', '/api/setup/instances/clear-custom', {}),
 
   getModelSettings: () => getBridge().request<ModelSettingsResponse>('GET', '/api/model-settings'),
   saveModelSettings: (body: ModelSettingsSaveRequest) =>
@@ -107,6 +133,21 @@ export const api = {
     getBridge().request<Record<string, unknown>>('POST', '/api/wiki/export', { instance_id }),
   updateWikiCache: (revision?: string) =>
     getBridge().request<Record<string, unknown>>('POST', '/api/wiki/update', revision ? { revision } : {}),
+  getLatestWikiDistill: () =>
+    getBridge().request<WikiDistillSessionResponse>('GET', '/api/wiki/distill'),
+  startWikiDistill: (body: WikiDistillStartRequest) =>
+    getBridge().request<WikiDistillSessionResponse>('POST', '/api/wiki/distill', body),
+  getWikiDistillSession: (sessionId: string) =>
+    getBridge().request<WikiDistillSessionResponse>(
+      'GET',
+      `/api/wiki/distill/${encodeURIComponent(sessionId)}`,
+    ),
+  submitWikiDraftJson: (draftId: string, body?: WikiJsonSubmitRequest) =>
+    getBridge().request<WikiJsonSubmitResponse>(
+      'POST',
+      `/api/wiki/contributions/${encodeURIComponent(draftId)}/submit-json`,
+      body ?? {},
+    ),
 
   login: (password: string) =>
     getBridge().request<Record<string, unknown>>('POST', '/api/login', { password }),

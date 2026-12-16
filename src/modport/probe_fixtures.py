@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 from .platform_files import atomic_write
@@ -288,7 +289,7 @@ def stage_negative_control_fixture(
         target = host_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(target, content.encode("utf-8"))
-    prefix = str(host_dir.resolve()) if os.name == "nt" else f"/modport-wiring/{rel_dir}"
+    prefix = str(host_dir.resolve()) if (os.name == "nt" or sys.platform == "darwin") else f"/modport-wiring/{rel_dir}"
     return {
         "host_dir": str(host_dir),
         "sandbox_dir": prefix,

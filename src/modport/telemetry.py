@@ -168,7 +168,7 @@ def run_process(
                     list(args),
                     cwd=cwd,
                     env=env,
-                    stdin=input_stream,
+                    stdin=input_stream if input_stream is not None else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     pass_fds=pass_fds,

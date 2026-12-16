@@ -502,7 +502,8 @@ def _tree_checkout_totals(
     with tempfile.TemporaryFile() as error_output:
         popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         process = subprocess.Popen(
-            ["git", "--git-dir", str(bare), "ls-tree", "-r", "-l", "-z", commit],
+            ["git", "-c", "core.longpaths=true", "--git-dir", str(bare), "ls-tree", "-r", "-l", "-z", commit],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=error_output,
             env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},

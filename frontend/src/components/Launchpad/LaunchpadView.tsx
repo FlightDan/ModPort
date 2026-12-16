@@ -9,6 +9,7 @@ import type {
   CreateRunRequest,
   JavaInstallStatus,
   RepositoryInspectResponse,
+  RunDetail,
 } from '../../api/types';
 import type { LaunchpadDraft, TargetPresetId } from '../../lib/draftStore';
 import { formatInteger } from '../../lib/format';
@@ -50,7 +51,7 @@ export function LaunchpadView({
   draft: LaunchpadDraft;
   javaInstall?: JavaInstallStatus | null;
   onUpdateDraft: (patch: Partial<LaunchpadDraft>) => void;
-  onRunCreated: (runId: string) => void;
+  onRunCreated: (runId: string, initialRun?: RunDetail) => void;
   onOpenEnvironmentSettings?: () => void;
   onNotify: (kind: 'info' | 'success' | 'error' | 'warning', text: string) => void;
 }) {
@@ -185,6 +186,7 @@ export function LaunchpadView({
         workflow_mode: isArtifactVerify ? 'artifact_verification' : 'migration',
         start_stage: draft.startStage === 'preparation' ? null : draft.startStage,
         model_config: modelConfig,
+        async_submit: true,
       };
       if (draft.sourceMode === 'remote') {
         payload.source_repository = draft.sourceRepository.trim();
@@ -199,9 +201,74 @@ export function LaunchpadView({
           payload.direct_workspace_confirmed = draft.directWorkspaceConfirmed;
         }
       }
+      const nowSec = Date.now() / 1000;
       const created = await api.createRun(payload);
-      onRunCreated(created.id);
+      const initialRun: RunDetail = {
+        id: created.id,
+        project_name: created.project_name,
+        status: created.status,
+        elapsed_seconds: 0,
+        observed_at: nowSec,
+        request: {
+          source_minecraft: payload.source_minecraft,
+          target_minecraft: payload.target_minecraft,
+          source_loader: payload.source_loader,
+          target_loader: payload.target_loader,
+          source_loader_version: payload.source_loader_version ?? null,
+          target_loader_version: payload.target_loader_version ?? null,
+          validation_scope: payload.validation_scope,
+          workflow_mode: payload.workflow_mode ?? 'migration',
+        },
+        budget: {
+          max_seconds: payload.max_seconds ?? null,
+          max_tokens: payload.max_tokens ?? null,
+        },
+        workspace_branch:
+          draft.sourceMode === 'local' && draft.localWorkspaceMode === 'git_worktree' && draft.localBranchName.trim()
+            ? draft.localBranchName.trim()
+            : null,
+        stages: {},
+        graph: [],
+        live_events: [],
+        messages: [],
+        supervisor: { busy: false },
+        bootstrap: {
+          active: true,
+          phase: created.status || 'preparing',
+          revision: 0,
+          current_step: 'workspace',
+          error: null,
+          steps: [
+            { id: 'validate', state: 'completed', detail: null, updated_at: nowSec },
+            { id: 'workspace', state: 'running', detail: null, updated_at: nowSec },
+            { id: 'artifacts', state: 'pending', detail: null, updated_at: null },
+            { id: 'git_store', state: 'pending', detail: null, updated_at: null },
+            { id: 'driver', state: 'pending', detail: null, updated_at: null },
+          ],
+          logs: [],
+        },
+      };
+      onRunCreated(created.id, initialRun);
     } catch (err) {
+      // If request timed out after the server already created the instance, navigate to it instead of duplicating.
+      try {
+        const fresh = await api.bootstrap();
+        const existing = (fresh.recent_runs ?? []).find(
+          (r) =>
+            r.project_name === draft.projectName.trim() &&
+            (r.status === 'preparing' ||
+              r.status === 'preparing_workspace' ||
+              r.status === 'submitting' ||
+              r.status === 'launching' ||
+              r.status === 'running'),
+        );
+        if (existing) {
+          onRunCreated(existing.id);
+          return;
+        }
+      } catch {
+        // Ignore secondary probe errors and surface original failure.
+      }
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);

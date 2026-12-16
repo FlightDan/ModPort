@@ -343,12 +343,15 @@ def _retrieve_from_settled_git(root: Path, producer_id: str | None, rel: Path) -
                 seen_repos.add(repo_dir)
                 for git_rel in git_rel_candidates:
                     obj_spec = f"{head_sha}:{git_rel}"
+                    run_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
                     size_proc = subprocess.run(
                         ["git", f"--git-dir={repo_dir}", "cat-file", "-s", obj_spec],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
                         timeout=5.0,
                         check=False,
+                        **run_extra,
                     )
                     if size_proc.returncode != 0:
                         continue
@@ -360,9 +363,11 @@ def _retrieve_from_settled_git(root: Path, producer_id: str | None, rel: Path) -
                         raise ValueError("producer evidence exceeds bounded size limit")
                     blob_proc = subprocess.run(
                         ["git", f"--git-dir={repo_dir}", "cat-file", "blob", obj_spec],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         timeout=5.0,
                         check=False,
+                        **run_extra,
                     )
                     if blob_proc.returncode == 0:
                         return matched_tid, git_rel, Path(git_rel).suffix.lower(), blob_proc.stdout

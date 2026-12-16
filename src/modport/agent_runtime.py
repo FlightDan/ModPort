@@ -33,7 +33,14 @@ from .execution_budget import (
     unlimited_budget_from_env,
 )
 from .model_policy import fallback_models_for_role, load_model_config, resolve_model, validate_model_config
-from .opencode_provider import ModPortModelClient, is_quota_exhausted_error, resolve_model_id
+from .opencode_provider import (
+    ACTIVE_CHAT_IMAGES,
+    ModPortModelClient,
+    bind_chat_multimodal_context,
+    is_multimodal_unsupported_error,
+    is_quota_exhausted_error,
+    resolve_model_id,
+)
 from .sdk_compat import open_sdk_state_readonly, sdk_state_db_path, sdk_state_dir
 from .shared_environment import storage_root_context
 from .triad_contracts import MODPORT_AGENT_SPEC
@@ -412,6 +419,47 @@ class StructuredRoleAdapter(DurableAgentRuntime):
                         if cloned_in is None:
                             cloned_in = dict(request.input)
                         cloned_in["_modport_deterministic_hints"] = sliced_hints
+                if self._run_dir is not None and "_modport_wiki_pitfalls" not in request.input:
+                    try:
+                        from .graph_rag import match_wiki_pitfalls_for_unit, run_graph_path, sync_run_graph
+
+                        wiki_pages_dir = self._run_dir / "artifacts" / "wiki" / "pages"
+                        g_path = run_graph_path(self._run_dir)
+                        if wiki_pages_dir.is_dir() or g_path.is_file():
+                            sync_run_graph(self._run_dir, workspace=ws)
+                            if unit_id == "__integrate__":
+                                unit_paths = ["**"]
+                            else:
+                                unit_paths = _extract_string_list((resolved_goal or {}).get("owned_paths"))
+                                if not unit_paths:
+                                    goal_in = request.input.get("goal") or request.input.get("coder_goal")
+                                    if isinstance(goal_in, Mapping):
+                                        inner = goal_in.get("data") if isinstance(goal_in.get("data"), Mapping) else goal_in
+                                        unit_paths = _extract_string_list(
+                                            inner.get("owned_paths") if isinstance(inner, Mapping) else None
+                                        )
+                                unit_paths = unit_paths or ["**"]
+                            cur_in = cloned_in if cloned_in is not None else request.input
+                            err_blocks: list[Any] = []
+                            raw_init_errs = cur_in.get("initial_compile_errors")
+                            if isinstance(raw_init_errs, list):
+                                err_blocks.extend(raw_init_errs[:24])
+                            unit_diag = cur_in.get("_modport_unit_compile_diagnostics")
+                            if isinstance(unit_diag, Mapping) and isinstance(unit_diag.get("owned_blocks"), list):
+                                err_blocks.extend(unit_diag["owned_blocks"][:16])
+                            pitfalls = match_wiki_pitfalls_for_unit(
+                                g_path,
+                                workspace=ws,
+                                owned_paths=unit_paths,
+                                compiler_errors=err_blocks,
+                                limit=8,
+                            )
+                            if pitfalls:
+                                if cloned_in is None:
+                                    cloned_in = dict(request.input)
+                                cloned_in["_modport_wiki_pitfalls"] = pitfalls
+                    except Exception:
+                        pass
             if cloned_in is not None:
                 eff_input = cloned_in
 
@@ -489,10 +537,22 @@ class StructuredRoleAdapter(DurableAgentRuntime):
             if changed_review:
                 eff_input = cloned_review
 
+        eff_config = request.config
+        if request.agent == "supervisor" and isinstance(request.input, Mapping) and request.input.get("desktop_chat"):
+            override = request.input.get("chat_model_override")
+            if isinstance(override, Mapping) and isinstance(override.get("model"), str) and override["model"].strip():
+                eff_config = deepcopy(dict(request.config or {}))
+                rt_override = dict(eff_config.get("runtime") or {})
+                rt_override["model"] = resolve_model_id(override["model"].strip())
+                if isinstance(override.get("reasoning"), str) and override["reasoning"].strip():
+                    rt_override["reasoning"] = override["reasoning"].strip()
+                rt_override["fallbacks"] = []
+                eff_config["runtime"] = rt_override
+
         return RuntimeRequest(
             invocation_id=request.invocation_id,
             agent=request.agent,
-            config=request.config,
+            config=eff_config,
             prompt=request.prompt,
             input=eff_input,
             workspace=request.workspace,
@@ -523,7 +583,13 @@ class StructuredRoleAdapter(DurableAgentRuntime):
         try:
             return super().execute(prepared, host_port)
         except AdapterError as exc:
-            if not fallbacks or host_port.cancelled() or is_quota_exhausted_error(exc):
+            if (
+                not fallbacks
+                or host_port.cancelled()
+                or is_quota_exhausted_error(exc)
+                or getattr(exc, "code", None) == "multimodal_unsupported"
+                or is_multimodal_unsupported_error(exc, has_images=bool(ACTIVE_CHAT_IMAGES.get()))
+            ):
                 raise
             fb_cfg = deepcopy(dict(prepared.config))
             fb_cfg.setdefault("runtime", {})["model"] = fallbacks[0]
@@ -535,41 +601,89 @@ class StructuredRoleAdapter(DurableAgentRuntime):
             )
             return super().execute(fb_req, host_port)
 
+    def _load_desktop_chat_images(self, request: RuntimeRequest) -> list[dict[str, Any]]:
+        if (
+            request.agent != "supervisor"
+            or not isinstance(request.input, Mapping)
+            or not request.input.get("desktop_chat")
+            or self._run_dir is None
+        ):
+            return []
+        raw_atts = request.input.get("attachments")
+        if not isinstance(raw_atts, list) or not raw_atts:
+            return []
+        import base64
+        from .desktop_state import read_chat_attachment_bytes
+
+        loaded: list[dict[str, Any]] = []
+        for item in raw_atts:
+            if not isinstance(item, Mapping):
+                continue
+            att_id = str(item.get("id") or "")
+            if not att_id:
+                continue
+            raw, meta = read_chat_attachment_bytes(self._run_dir, att_id, expected_meta=item)
+            loaded.append({
+                **meta,
+                "base64": base64.b64encode(raw).decode("ascii"),
+            })
+        return loaded
+
     def execute(self, request: RuntimeRequest, host_port: HostExecutionPort) -> RuntimeResult:
         import time as _time
+        from contextlib import nullcontext
 
         cur_req = self._prepare_role_request(request)
-        res = self._execute_once_with_fallback(cur_req, host_port)
-        while True:
-            try:
-                final_out = self._finalize_output(cur_req, res.output)
-                return RuntimeResult(output=final_out, session_id=res.session_id, metadata=res.metadata)
-            except AdapterError as exc:
-                cur_round = int((cur_req.metadata or {}).get("goal_round", 0))
-                can_repair = (
-                    exc.code in self._REPAIRABLE_OUTPUT_CODES
-                    and cur_round < self._MAX_MICRO_REPAIRS
-                    and not host_port.cancelled()
-                    and (cur_req.deadline is None or _time.time() < cur_req.deadline)
-                )
-                if not can_repair:
-                    raise
-                repair_meta = dict(cur_req.metadata or {})
-                repair_meta["goal_round"] = cur_round + 1
-                repair_meta["goal_feedback"] = f"{exc.code}: {exc}"
-                cur_req = RuntimeRequest(
-                    invocation_id=cur_req.invocation_id,
-                    agent=cur_req.agent,
-                    config=cur_req.config,
-                    prompt=cur_req.prompt,
-                    input=cur_req.input,
-                    workspace=cur_req.workspace,
-                    state_dir=cur_req.state_dir,
-                    session_id=res.session_id or cur_req.session_id,
-                    deadline=cur_req.deadline,
-                    metadata=repair_meta,
-                )
-                res = self._execute_once_with_fallback(cur_req, host_port)
+        is_desktop_chat = bool(
+            cur_req.agent == "supervisor"
+            and isinstance(cur_req.input, Mapping)
+            and cur_req.input.get("desktop_chat")
+        )
+        chat_images = self._load_desktop_chat_images(cur_req) if is_desktop_chat else []
+        use_live_settings = bool(
+            is_desktop_chat
+            and (
+                (isinstance(cur_req.input, Mapping) and cur_req.input.get("chat_model_override"))
+                or os.environ.get("MODPORT_DATA_ROOT")
+            )
+        )
+        chat_ctx = (
+            bind_chat_multimodal_context(images=chat_images, use_live_settings=use_live_settings)
+            if (is_desktop_chat and (chat_images or use_live_settings))
+            else nullcontext()
+        )
+        with chat_ctx:
+            res = self._execute_once_with_fallback(cur_req, host_port)
+            while True:
+                try:
+                    final_out = self._finalize_output(cur_req, res.output)
+                    return RuntimeResult(output=final_out, session_id=res.session_id, metadata=res.metadata)
+                except AdapterError as exc:
+                    cur_round = int((cur_req.metadata or {}).get("goal_round", 0))
+                    can_repair = (
+                        exc.code in self._REPAIRABLE_OUTPUT_CODES
+                        and cur_round < self._MAX_MICRO_REPAIRS
+                        and not host_port.cancelled()
+                        and (cur_req.deadline is None or _time.time() < cur_req.deadline)
+                    )
+                    if not can_repair:
+                        raise
+                    repair_meta = dict(cur_req.metadata or {})
+                    repair_meta["goal_round"] = cur_round + 1
+                    repair_meta["goal_feedback"] = f"{exc.code}: {exc}"
+                    cur_req = RuntimeRequest(
+                        invocation_id=cur_req.invocation_id,
+                        agent=cur_req.agent,
+                        config=cur_req.config,
+                        prompt=cur_req.prompt,
+                        input=cur_req.input,
+                        workspace=cur_req.workspace,
+                        state_dir=cur_req.state_dir,
+                        session_id=res.session_id or cur_req.session_id,
+                        deadline=cur_req.deadline,
+                        metadata=repair_meta,
+                    )
+                    res = self._execute_once_with_fallback(cur_req, host_port)
 
     def _finalize_output(self, request: RuntimeRequest, raw_out: Any) -> Any:
         role = request.agent
@@ -1010,6 +1124,7 @@ def build_agent_app(
     adapter: Any = None,
     unlimited_budget: bool | None = None,
     shell_env: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
+    provider_env: Mapping[str, str] | None = None,
     start_triggers: bool = False,
 ) -> AgentApp:
     """Mount ModPortModelClient, StructuredRoleAdapter, and stateless tools onto SDK AgentApp."""
@@ -1035,6 +1150,7 @@ def build_agent_app(
         else ModPortModelClient(
             model_policy=model_policy,
             default_timeout=UNLIMITED_MODEL_HTTP_TIMEOUT if eff_unlimited else 120.0,
+            env=provider_env,
         )
     )
     eff_adapter = (

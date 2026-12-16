@@ -146,6 +146,104 @@
         "title": "BootstrapDefaults",
         "type": "object"
       },
+      "BootstrapLogEntry": {
+        "properties": {
+          "level": {
+            "default": "info",
+            "enum": [
+              "info",
+              "success",
+              "warning",
+              "error"
+            ],
+            "title": "Level",
+            "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "step": {
+            "title": "Step",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "number"
+          }
+        },
+        "required": [
+          "seq",
+          "step",
+          "text",
+          "timestamp"
+        ],
+        "title": "BootstrapLogEntry",
+        "type": "object"
+      },
+      "BootstrapProgress": {
+        "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "current_step": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Current Step"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "logs": {
+            "items": {
+              "$ref": "#/components/schemas/BootstrapLogEntry"
+            },
+            "title": "Logs",
+            "type": "array"
+          },
+          "phase": {
+            "default": "preparing",
+            "title": "Phase",
+            "type": "string"
+          },
+          "revision": {
+            "default": 0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/BootstrapStep"
+            },
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "title": "BootstrapProgress",
+        "type": "object"
+      },
       "BootstrapResponse": {
         "properties": {
           "app_version": {
@@ -299,6 +397,61 @@
           "capabilities"
         ],
         "title": "BootstrapResponse",
+        "type": "object"
+      },
+      "BootstrapStep": {
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail"
+          },
+          "id": {
+            "enum": [
+              "validate",
+              "workspace",
+              "artifacts",
+              "git_store",
+              "driver"
+            ],
+            "title": "Id",
+            "type": "string"
+          },
+          "state": {
+            "default": "pending",
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "BootstrapStep",
         "type": "object"
       },
       "BudgetSettingsRequest": {
@@ -482,8 +635,99 @@
         "title": "Capabilities",
         "type": "object"
       },
+      "ChatAttachmentMeta": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "mime_type": {
+            "title": "Mime Type",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "size_bytes": {
+            "default": 0,
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "mime_type"
+        ],
+        "title": "ChatAttachmentMeta",
+        "type": "object"
+      },
+      "ChatAttachmentResponse": {
+        "properties": {
+          "data_url": {
+            "title": "Data Url",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "mime_type": {
+            "title": "Mime Type",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "size_bytes": {
+            "default": 0,
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "mime_type",
+          "data_url"
+        ],
+        "title": "ChatAttachmentResponse",
+        "type": "object"
+      },
+      "ChatImageUpload": {
+        "properties": {
+          "data_base64": {
+            "title": "Data Base64",
+            "type": "string"
+          },
+          "mime_type": {
+            "default": "",
+            "title": "Mime Type",
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data_base64"
+        ],
+        "title": "ChatImageUpload",
+        "type": "object"
+      },
       "ChatMessage": {
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ChatAttachmentMeta"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -500,6 +744,30 @@
             "default": null,
             "title": "Created"
           },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Code"
+          },
+          "error_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Model"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -515,6 +783,11 @@
           "state": {
             "title": "State",
             "type": "string"
+          },
+          "thread_id": {
+            "default": "default",
+            "title": "Thread Id",
+            "type": "string"
           }
         },
         "required": [
@@ -526,21 +799,81 @@
         "title": "ChatMessage",
         "type": "object"
       },
-      "ChatRequest": {
+      "ChatModelOverride": {
         "properties": {
-          "message": {
-            "title": "Message",
+          "model": {
+            "title": "Model",
             "type": "string"
+          },
+          "reasoning_effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reasoning Effort"
           }
         },
         "required": [
-          "message"
+          "model"
         ],
+        "title": "ChatModelOverride",
+        "type": "object"
+      },
+      "ChatRequest": {
+        "properties": {
+          "images": {
+            "items": {
+              "$ref": "#/components/schemas/ChatImageUpload"
+            },
+            "title": "Images",
+            "type": "array"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatModelOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Thread Id"
+          }
+        },
         "title": "ChatRequest",
         "type": "object"
       },
       "ChatResponse": {
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ChatAttachmentMeta"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -548,6 +881,17 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatModelOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "role": {
             "const": "user",
@@ -557,6 +901,11 @@
           },
           "state": {
             "title": "State",
+            "type": "string"
+          },
+          "thread_id": {
+            "default": "default",
+            "title": "Thread Id",
             "type": "string"
           }
         },
@@ -570,6 +919,11 @@
       },
       "CreateRunRequest": {
         "properties": {
+          "async_submit": {
+            "default": false,
+            "title": "Async Submit",
+            "type": "boolean"
+          },
           "direct_workspace_confirmed": {
             "anyOf": [
               {
@@ -1826,6 +2180,60 @@
         "title": "LiveEvent",
         "type": "object"
       },
+      "LocalInstancesRequest": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "LocalInstancesRequest",
+        "type": "object"
+      },
+      "LocalInstancesResponse": {
+        "properties": {
+          "cancelled": {
+            "default": false,
+            "title": "Cancelled",
+            "type": "boolean"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentStatus"
+          },
+          "instances_dir": {
+            "title": "Instances Dir",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "source": {
+            "default": "custom",
+            "enum": [
+              "default",
+              "custom"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instances_dir",
+          "detail",
+          "message",
+          "environment"
+        ],
+        "title": "LocalInstancesResponse",
+        "type": "object"
+      },
       "LocalJavaRequest": {
         "properties": {
           "path": {
@@ -1993,6 +2401,39 @@
         "title": "ModelConfig",
         "type": "object"
       },
+      "ModelOffPeakPriceSpec": {
+        "properties": {
+          "cache_read": {
+            "default": 0.0,
+            "title": "Cache Read",
+            "type": "number"
+          },
+          "cache_write": {
+            "default": 0.0,
+            "title": "Cache Write",
+            "type": "number"
+          },
+          "input": {
+            "default": 0.0,
+            "title": "Input",
+            "type": "number"
+          },
+          "output": {
+            "default": 0.0,
+            "title": "Output",
+            "type": "number"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/UtcTimeWindowSpec"
+            },
+            "title": "Windows",
+            "type": "array"
+          }
+        },
+        "title": "ModelOffPeakPriceSpec",
+        "type": "object"
+      },
       "ModelPriceSpec": {
         "properties": {
           "cache_read": {
@@ -2009,6 +2450,17 @@
             "default": 0.0,
             "title": "Input",
             "type": "number"
+          },
+          "off_peak": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelOffPeakPriceSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "output": {
             "default": 0.0,
@@ -2298,6 +2750,11 @@
             "title": "Model Id",
             "type": "string"
           },
+          "off_peak_pricing": {
+            "default": false,
+            "title": "Off Peak Pricing",
+            "type": "boolean"
+          },
           "provider_id": {
             "title": "Provider Id",
             "type": "string"
@@ -2396,6 +2853,11 @@
           "max_output_tokens": {
             "title": "Max Output Tokens",
             "type": "integer"
+          },
+          "off_peak_pricing": {
+            "default": false,
+            "title": "Off Peak Pricing",
+            "type": "boolean"
           },
           "reasoning_efforts": {
             "items": {
@@ -3240,6 +3702,29 @@
             ],
             "default": null,
             "title": "Acceptance Status"
+          },
+          "artifacts_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Artifacts Dir"
+          },
+          "bootstrap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BootstrapProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "budget": {
             "$ref": "#/components/schemas/RunBudget"
@@ -4391,6 +4876,61 @@
         "title": "UnblockTarget",
         "type": "object"
       },
+      "UsageRunBucket": {
+        "properties": {
+          "cache_creation_input_tokens": {
+            "default": 0,
+            "title": "Cache Creation Input Tokens",
+            "type": "integer"
+          },
+          "cache_read_input_tokens": {
+            "default": 0,
+            "title": "Cache Read Input Tokens",
+            "type": "integer"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "model_turns": {
+            "default": 0,
+            "title": "Model Turns",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "UsageRunBucket",
+        "type": "object"
+      },
       "UsageSummaryResponse": {
         "properties": {
           "by_model": {
@@ -4399,6 +4939,13 @@
             },
             "title": "By Model",
             "type": "object"
+          },
+          "by_run": {
+            "items": {
+              "$ref": "#/components/schemas/UsageRunBucket"
+            },
+            "title": "By Run",
+            "type": "array"
           },
           "cache_creation_input_tokens": {
             "default": 0,
@@ -4466,6 +5013,31 @@
         "title": "UsageSummaryResponse",
         "type": "object"
       },
+      "UtcTimeWindowSpec": {
+        "properties": {
+          "end_utc": {
+            "title": "End Utc",
+            "type": "string"
+          },
+          "start_utc": {
+            "title": "Start Utc",
+            "type": "string"
+          },
+          "weekdays": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Weekdays",
+            "type": "array"
+          }
+        },
+        "required": [
+          "start_utc",
+          "end_utc"
+        ],
+        "title": "UtcTimeWindowSpec",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -4506,6 +5078,229 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "WikiDistillEvent": {
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          },
+          "ts": {
+            "title": "Ts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "ts",
+          "phase",
+          "message"
+        ],
+        "title": "WikiDistillEvent",
+        "type": "object"
+      },
+      "WikiDistillSessionResponse": {
+        "properties": {
+          "applies_to": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Applies To"
+          },
+          "codemod_count": {
+            "default": 0,
+            "title": "Codemod Count",
+            "type": "integer"
+          },
+          "draft_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Draft Id"
+          },
+          "entry_count": {
+            "default": 0,
+            "title": "Entry Count",
+            "type": "integer"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/WikiDistillEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "instance_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Instance Id"
+          },
+          "json_content": {
+            "default": "",
+            "title": "Json Content",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          },
+          "privacy_contract": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Privacy Contract",
+            "type": "array"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Receipt Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
+          },
+          "state": {
+            "default": "idle",
+            "title": "State",
+            "type": "string"
+          },
+          "submission_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Status"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target"
+          },
+          "worker_configured": {
+            "default": false,
+            "title": "Worker Configured",
+            "type": "boolean"
+          }
+        },
+        "title": "WikiDistillSessionResponse",
+        "type": "object"
+      },
+      "WikiDistillStartRequest": {
+        "properties": {
+          "force_restart": {
+            "default": false,
+            "title": "Force Restart",
+            "type": "boolean"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance_id"
+        ],
+        "title": "WikiDistillStartRequest",
+        "type": "object"
+      },
       "WikiDraftDetail": {
         "additionalProperties": true,
         "properties": {
@@ -4535,6 +5330,30 @@
             "default": null,
             "title": "Pr Url"
           },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Receipt Id"
+          },
+          "schema_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Schema Version"
+          },
           "status": {
             "anyOf": [
               {
@@ -4546,6 +5365,18 @@
             ],
             "default": null,
             "title": "Status"
+          },
+          "submission_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Mode"
           },
           "title": {
             "default": "",
@@ -4602,8 +5433,38 @@
             "default": null,
             "title": "Pr Url"
           },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Receipt Id"
+          },
+          "schema_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Schema Version"
+          },
           "source": {
             "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
               {
                 "type": "string"
               },
@@ -4626,8 +5487,26 @@
             "default": null,
             "title": "Status"
           },
+          "submission_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Mode"
+          },
           "target": {
             "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
               {
                 "type": "string"
               },
@@ -4704,6 +5583,88 @@
           "instance_id"
         ],
         "title": "WikiExportRequest",
+        "type": "object"
+      },
+      "WikiJsonSubmitRequest": {
+        "properties": {
+          "worker_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Worker Url"
+          }
+        },
+        "title": "WikiJsonSubmitRequest",
+        "type": "object"
+      },
+      "WikiJsonSubmitResponse": {
+        "properties": {
+          "bytes_queued": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bytes Queued"
+          },
+          "bytes_sent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Bytes Sent"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Receipt Id"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "submission_mode": {
+            "title": "Submission Mode",
+            "type": "string"
+          },
+          "worker_configured": {
+            "default": false,
+            "title": "Worker Configured",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "submission_mode"
+        ],
+        "title": "WikiJsonSubmitResponse",
         "type": "object"
       },
       "WikiSubmitRequest": {
@@ -5054,6 +6015,37 @@
           }
         },
         "summary": "Github Status",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/local-instances": {
+      "post": {
+        "operationId": "register_local_instances_api_local_instances_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalInstancesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalInstancesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Register Local Instances",
         "tags": [
           "desktop"
         ]
@@ -5609,6 +6601,57 @@
         ]
       }
     },
+    "/api/runs/{run_id}/chat-attachments/{attachment_id}": {
+      "get": {
+        "operationId": "get_chat_attachment_api_runs__run_id__chat_attachments__attachment_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attachment_id",
+            "required": true,
+            "schema": {
+              "title": "Attachment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatAttachmentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Chat Attachment",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/api/runs/{run_id}/events": {
       "get": {
         "operationId": "stream_run_events_api_runs__run_id__events_get",
@@ -5933,6 +6976,27 @@
         ]
       }
     },
+    "/api/setup/instances/clear-custom": {
+      "post": {
+        "operationId": "clear_custom_instances_api_setup_instances_clear_custom_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Clear Custom Instances",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
     "/api/setup/java": {
       "get": {
         "operationId": "get_java_install_status_api_setup_java_get",
@@ -6206,6 +7270,150 @@
           }
         },
         "summary": "Submit Wiki Draft",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/contributions/{draft_id}/submit-json": {
+      "post": {
+        "operationId": "submit_wiki_draft_json_api_wiki_contributions__draft_id__submit_json_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft_id",
+            "required": true,
+            "schema": {
+              "title": "Draft Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WikiJsonSubmitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiJsonSubmitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit Wiki Draft Json",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/distill": {
+      "get": {
+        "operationId": "get_latest_wiki_distill_api_wiki_distill_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiDistillSessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Latest Wiki Distill",
+        "tags": [
+          "desktop"
+        ]
+      },
+      "post": {
+        "operationId": "start_wiki_distill_api_wiki_distill_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WikiDistillStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiDistillSessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Wiki Distill",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/wiki/distill/{session_id}": {
+      "get": {
+        "operationId": "get_wiki_distill_session_api_wiki_distill__session_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiDistillSessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Wiki Distill Session",
         "tags": [
           "desktop"
         ]

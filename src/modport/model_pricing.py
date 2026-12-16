@@ -86,6 +86,10 @@ _PROVIDER_ALIAS_MAP: dict[str, tuple[str, ...]] = {
     "alibaba": ("alibaba", "alibaba-cn", "dashscope"),
     "alibaba-cn": ("alibaba-cn", "alibaba", "dashscope"),
     "qwen": ("alibaba-cn", "alibaba", "dashscope"),
+    "qwencloud": ("qwencloud", "alibaba-cn", "alibaba", "dashscope"),
+    "tencent": ("tencent",),
+    "huawei": ("huawei_maas",),
+    "huawei_maas": ("huawei_maas",),
     "openai": ("openai",),
     "anthropic": ("anthropic",),
     "claude": ("anthropic",),
@@ -140,9 +144,28 @@ _LITELLM_ABOVE_KEY_RE = re.compile(
     r"^(input_cost_per_token|output_cost_per_token|cache_read_input_token_cost|cache_creation_input_token_cost)"
     r"_above_(\d+)k_tokens$"
 )
+_UTC_RANGE_RE = re.compile(r"^\s*([01]\d|2[0-4]):([0-5]\d)\s*-\s*([01]\d|2[0-4]):([0-5]\d)\s*$")
+_ALL_WEEKDAYS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7)
+_WEEKDAY_NAME_MAP: dict[str, int] = {
+    "monday": 1,
+    "mon": 1,
+    "tuesday": 2,
+    "tue": 2,
+    "wednesday": 3,
+    "wed": 3,
+    "thursday": 4,
+    "thu": 4,
+    "friday": 5,
+    "fri": 5,
+    "saturday": 6,
+    "sat": 6,
+    "sunday": 7,
+    "sun": 7,
+}
 _MAX_PRICE_PER_MILLION = 100_000.0
 _MAX_CONTEXT_TOKENS = 100_000_000
 _MAX_TIERS = 16
+_MAX_OFF_PEAK_WINDOWS = 16
 _CACHE_TTL_SECONDS = 600.0
 
 CatalogEntry = dict[str, Any]
@@ -152,7 +175,7 @@ _CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[str, tuple[float, dict[str, CatalogEntry], dict[str, CatalogEntry]]] = {}
 
 
-def _copy_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
+def _copy_catalog_entry(entry: CatalogEntry, *, include_off_peak: bool = True) -> CatalogEntry:
     copied: CatalogEntry = {
         "input": float(entry.get("input", 0.0)),
         "cache_read": float(entry.get("cache_read", 0.0)),
@@ -162,7 +185,124 @@ def _copy_catalog_entry(entry: CatalogEntry) -> CatalogEntry:
     raw_tiers = entry.get("tiers")
     if isinstance(raw_tiers, list) and raw_tiers:
         copied["tiers"] = [dict(t) for t in raw_tiers if isinstance(t, Mapping)]
+    raw_op = entry.get("off_peak")
+    if include_off_peak and isinstance(raw_op, Mapping):
+        raw_windows = raw_op.get("windows")
+        if isinstance(raw_windows, list) and raw_windows:
+            copied["off_peak"] = {
+                "windows": [
+                    {
+                        "start_utc": str(w["start_utc"]),
+                        "end_utc": str(w["end_utc"]),
+                        "weekdays": [int(d) for d in w.get("weekdays", _ALL_WEEKDAYS)],
+                    }
+                    for w in raw_windows
+                    if isinstance(w, Mapping) and "start_utc" in w and "end_utc" in w
+                ],
+                "input": float(raw_op.get("input", 0.0)),
+                "cache_read": float(raw_op.get("cache_read", 0.0)),
+                "cache_write": float(raw_op.get("cache_write", 0.0)),
+                "output": float(raw_op.get("output", 0.0)),
+            }
     return copied
+
+
+def _format_hm(hour: int, minute: int) -> str | None:
+    if hour == 24 and minute == 0:
+        return "00:00"
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f"{hour:02d}:{minute:02d}"
+    return None
+
+
+def _parse_utc_range_str(raw: Any) -> tuple[str, str] | None:
+    if not isinstance(raw, str):
+        return None
+    m = _UTC_RANGE_RE.match(raw)
+    if not m:
+        return None
+    start = _format_hm(int(m.group(1)), int(m.group(2)))
+    end = _format_hm(int(m.group(3)), int(m.group(4)))
+    if start is None or end is None:
+        return None
+    return start, end
+
+
+def _parse_openrouter_utc_int(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if val < 0 or val > 2400:
+        return None
+    return _format_hm(val // 100, val % 100)
+
+
+def _normalize_weekdays(raw: Any) -> list[int]:
+    if raw is None:
+        return list(_ALL_WEEKDAYS)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int) and 1 <= item <= 7:
+            out.add(item)
+        elif isinstance(item, str):
+            mapped = _WEEKDAY_NAME_MAP.get(item.strip().lower())
+            if mapped is not None:
+                out.add(mapped)
+    return sorted(out)
+
+
+def _dedupe_windows(windows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, str, tuple[int, ...]]] = set()
+    result: list[dict[str, Any]] = []
+    for w in windows:
+        start = str(w.get("start_utc") or "")
+        end = str(w.get("end_utc") or "")
+        days = tuple(int(d) for d in (w.get("weekdays") or ()) if 1 <= int(d) <= 7)
+        if not start or not end or not days:
+            continue
+        sig = (start, end, days)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        result.append({"start_utc": start, "end_utc": end, "weekdays": list(days)})
+        if len(result) >= _MAX_OFF_PEAK_WINDOWS:
+            break
+    return result
+
+
+def _normalize_off_peak_spec(
+    windows: Sequence[dict[str, Any]],
+    input_val: Any,
+    output_val: Any,
+    cache_read_val: Any = None,
+    cache_write_val: Any = None,
+    *,
+    base: Mapping[str, Any],
+    scale: float = 1.0,
+) -> dict[str, Any] | None:
+    clean_windows = _dedupe_windows(windows)
+    if not clean_windows:
+        return None
+    inp = _to_price(input_val, scale=scale)
+    out = _to_price(output_val, scale=scale)
+    if inp is None and out is None:
+        return None
+    cr = _to_price(cache_read_val, scale=scale)
+    cw = _to_price(cache_write_val, scale=scale)
+    return {
+        "windows": clean_windows,
+        "input": inp if inp is not None else float(base.get("input", 0.0)),
+        "cache_read": cr if cr is not None else float(base.get("cache_read", 0.0)),
+        "cache_write": cw if cw is not None else float(base.get("cache_write", 0.0)),
+        "output": out if out is not None else float(base.get("output", 0.0)),
+    }
 
 
 def _to_price(raw: Any, *, scale: float = 1.0) -> float | None:
@@ -395,12 +535,45 @@ def _parse_openrouter(payload: Any) -> tuple[dict[str, CatalogEntry], dict[str, 
         if spec is None:
             continue
         tiers: list[dict[str, Any]] = []
+        utc_overrides: list[tuple[dict[str, Any], dict[str, float]]] = []
         overrides = pricing.get("overrides")
         if isinstance(overrides, list):
             for ov in overrides:
                 if not isinstance(ov, Mapping):
                     continue
-                if any(k in ov for k in ("utc_days", "utc_start", "utc_end")):
+                is_utc = any(k in ov for k in ("utc_days", "utc_start", "utc_end"))
+                if is_utc:
+                    if "min_prompt_tokens" in ov:
+                        continue
+                    days = _normalize_weekdays(ov.get("utc_days"))
+                    if not days:
+                        continue
+                    if "utc_start" in ov or "utc_end" in ov:
+                        start_hm = _parse_openrouter_utc_int(ov.get("utc_start"))
+                        end_hm = _parse_openrouter_utc_int(ov.get("utc_end"))
+                        if start_hm is None or end_hm is None:
+                            continue
+                    else:
+                        start_hm, end_hm = "00:00", "00:00"
+                    ov_rate = _normalize_off_peak_spec(
+                        [{"start_utc": start_hm, "end_utc": end_hm, "weekdays": days}],
+                        ov.get("prompt"),
+                        ov.get("completion"),
+                        ov.get("input_cache_read"),
+                        ov.get("input_cache_write"),
+                        base=spec,
+                        scale=1_000_000.0,
+                    )
+                    if ov_rate is not None:
+                        utc_overrides.append((
+                            ov_rate["windows"][0],
+                            {
+                                "input": ov_rate["input"],
+                                "cache_read": ov_rate["cache_read"],
+                                "cache_write": ov_rate["cache_write"],
+                                "output": ov_rate["output"],
+                            },
+                        ))
                     continue
                 if "min_prompt_tokens" not in ov:
                     continue
@@ -415,6 +588,32 @@ def _parse_openrouter(payload: Any) -> tuple[dict[str, CatalogEntry], dict[str, 
                 )
                 if tier_spec is not None:
                     tiers.append(tier_spec)
+        if utc_overrides:
+            # OpenRouter sometimes publishes the off-peak discount price as the top-level rate
+            # while listing both peak and off-peak windows in overrides. Separate peak (base) vs off-peak.
+            def _rate_rank(r: Mapping[str, float]) -> tuple[float, float, float]:
+                return (round(r["input"] + r["output"], 6), r["input"], r["output"])
+
+            base_rate = {
+                "input": float(spec["input"]),
+                "cache_read": float(spec["cache_read"]),
+                "cache_write": float(spec["cache_write"]),
+                "output": float(spec["output"]),
+            }
+            all_rates = [base_rate, *(r for _, r in utc_overrides)]
+            peak_rate = max(all_rates, key=_rate_rank)
+            low_rate = min((r for _, r in utc_overrides), key=_rate_rank)
+            if _rate_rank(low_rate) < _rate_rank(peak_rate):
+                spec["input"] = peak_rate["input"]
+                spec["cache_read"] = peak_rate["cache_read"]
+                spec["cache_write"] = peak_rate["cache_write"]
+                spec["output"] = peak_rate["output"]
+                low_windows = _dedupe_windows([w for w, r in utc_overrides if _rate_rank(r) == _rate_rank(low_rate)])
+                if low_windows:
+                    spec["off_peak"] = {
+                        "windows": low_windows,
+                        **low_rate,
+                    }
         _attach_tiers(spec, tiers)
         by_full[model_key] = spec
         by_full[f"openrouter/{model_key}"] = spec
@@ -523,6 +722,57 @@ def _parse_litellm(payload: Any) -> tuple[dict[str, CatalogEntry], dict[str, Cat
                 tiers.append(tier_spec)
 
         _attach_tiers(spec, tiers)
+        raw_op = entry.get("off_peak_pricing")
+        if isinstance(raw_op, Mapping):
+            op_windows: list[dict[str, Any]] = []
+            raw_win_list = raw_op.get("windows")
+            if isinstance(raw_win_list, list):
+                for win in raw_win_list:
+                    if not isinstance(win, Mapping):
+                        continue
+                    days = _normalize_weekdays(win.get("weekdays"))
+                    if not days:
+                        continue
+                    hours_field = win.get("hours_utc")
+                    hour_items = [hours_field] if isinstance(hours_field, str) else (
+                        hours_field if isinstance(hours_field, list) else []
+                    )
+                    for hr in hour_items:
+                        parsed_rng = _parse_utc_range_str(hr)
+                        if parsed_rng is not None:
+                            op_windows.append({
+                                "start_utc": parsed_rng[0],
+                                "end_utc": parsed_rng[1],
+                                "weekdays": days,
+                            })
+            elif "hours_utc" in raw_op:
+                days = _normalize_weekdays(raw_op.get("weekdays"))
+                hours_field = raw_op.get("hours_utc")
+                hour_items = [hours_field] if isinstance(hours_field, str) else (
+                    hours_field if isinstance(hours_field, list) else []
+                )
+                for hr in hour_items:
+                    parsed_rng = _parse_utc_range_str(hr)
+                    if parsed_rng is not None and days:
+                        op_windows.append({
+                            "start_utc": parsed_rng[0],
+                            "end_utc": parsed_rng[1],
+                            "weekdays": days,
+                        })
+            op_cr = raw_op.get("cache_read_input_token_cost")
+            if op_cr is None:
+                op_cr = raw_op.get("explicit_cache_read_input_token_cost")
+            op_spec = _normalize_off_peak_spec(
+                op_windows,
+                raw_op.get("input_cost_per_token"),
+                raw_op.get("output_cost_per_token"),
+                op_cr,
+                raw_op.get("cache_creation_input_token_cost"),
+                base=spec,
+                scale=1_000_000.0,
+            )
+            if op_spec is not None:
+                spec["off_peak"] = op_spec
         key_low = raw_key.strip().lower()
         if not key_low:
             continue
@@ -653,49 +903,61 @@ def _lookup_across_catalogs(
     catalogs: Mapping[str, tuple[Mapping[str, CatalogEntry], Mapping[str, CatalogEntry]]],
     hints: Sequence[str],
     variants: Sequence[str],
+    *,
+    require_off_peak: bool = False,
+    include_off_peak: bool = True,
 ) -> tuple[CatalogEntry, str] | None:
     ordered_sources = [
         (src_name, catalogs[src_name])
         for src_name, _, _, _ in PRICING_SOURCES
         if src_name in catalogs
     ]
+
+    def _accept(hit: CatalogEntry | None) -> bool:
+        return hit is not None and (not require_off_peak or bool(hit.get("off_peak")))
+
     # 1. Preferred provider + variant exact match across all sources in priority order
     for src_name, (by_full, _) in ordered_sources:
         for hint in hints:
             for var in variants:
                 hit = by_full.get(f"{hint}/{var}")
-                if hit is not None:
-                    return _copy_catalog_entry(hit), src_name
+                if _accept(hit):
+                    return _copy_catalog_entry(hit, include_off_peak=include_off_peak), src_name
     # 2. Direct vendor-qualified full-key match (e.g. model_id already has vendor prefix like openai/gpt-5)
     for src_name, (by_full, _) in ordered_sources:
         for var in variants:
             if "/" in var:
                 hit = by_full.get(var)
-                if hit is not None:
-                    return _copy_catalog_entry(hit), src_name
+                if _accept(hit):
+                    return _copy_catalog_entry(hit, include_off_peak=include_off_peak), src_name
     # 3. Canonical leaf fallback across all sources in priority order
     for src_name, (_, by_leaf) in ordered_sources:
         for var in variants:
             leaf = var.rsplit("/", 1)[-1]
             hit = by_leaf.get(leaf)
-            if hit is not None:
-                return _copy_catalog_entry(hit), src_name
+            if _accept(hit):
+                return _copy_catalog_entry(hit, include_off_peak=include_off_peak), src_name
     return None
 
 
-def _lookup_builtin(hints: Sequence[str], variants: Sequence[str]) -> CatalogEntry | None:
+def _lookup_builtin(
+    hints: Sequence[str],
+    variants: Sequence[str],
+    *,
+    include_off_peak: bool = False,
+) -> CatalogEntry | None:
     for hint in hints:
         for var in variants:
             hit = BUILTIN_REFERENCE_PRICES.get(f"{hint}/{var}")
             if hit is not None:
-                return _copy_catalog_entry(hit)
+                return _copy_catalog_entry(hit, include_off_peak=include_off_peak)
     for var in variants:
         if var in BUILTIN_REFERENCE_PRICES:
-            return _copy_catalog_entry(BUILTIN_REFERENCE_PRICES[var])
+            return _copy_catalog_entry(BUILTIN_REFERENCE_PRICES[var], include_off_peak=include_off_peak)
         leaf = var.rsplit("/", 1)[-1]
         for bkey, bval in BUILTIN_REFERENCE_PRICES.items():
             if bkey.endswith("/" + leaf):
-                return _copy_catalog_entry(bval)
+                return _copy_catalog_entry(bval, include_off_peak=include_off_peak)
     return None
 
 
@@ -752,17 +1014,34 @@ def fetch_model_prices(
             matched_sources[key] = "local"
             continue
 
+        want_off_peak = bool(item.get("off_peak_pricing", False))
         hints = _provider_hints(provider_id, base_url, model_id)
         variants = _model_variants(model_id)
 
         found: CatalogEntry | None = None
         found_source: str | None = None
-        matched = _lookup_across_catalogs(catalogs, hints, variants)
+        matched: tuple[CatalogEntry, str] | None = None
+        if want_off_peak:
+            matched = _lookup_across_catalogs(
+                catalogs,
+                hints,
+                variants,
+                require_off_peak=True,
+                include_off_peak=True,
+            )
+        if matched is None:
+            matched = _lookup_across_catalogs(
+                catalogs,
+                hints,
+                variants,
+                require_off_peak=False,
+                include_off_peak=want_off_peak,
+            )
         if matched is not None:
             found, found_source = matched
 
         if found is None:
-            hit = _lookup_builtin(hints, variants)
+            hit = _lookup_builtin(hints, variants, include_off_peak=want_off_peak)
             if hit is not None:
                 found = hit
                 found_source = "builtin"

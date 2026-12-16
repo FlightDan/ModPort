@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Mapping
 from contextlib import contextmanager
 import json
@@ -22,14 +24,349 @@ from .lifecycle import (
     is_hard_stop_error,
     read_driver_observation_readonly,
 )
-from .platform_files import FileLock
+from .platform_files import FileLock, assert_no_reparse, atomic_write, make_private_directory
 from .runner import is_driver_lease_held
 from .sdk_compat import open_sdk_state_readonly, sdk_state_db_path
 
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 IRREVERSIBLE_TERMINAL = frozenset({"succeeded", "cancelled"})
+ONDEMAND_CHAT_STATUSES = frozenset({"succeeded", "failed", "waiting", "parked_action_required"})
 INSTANCE_ID = re.compile(r"desktop-[a-f0-9]{32}\Z")
+CHAT_ATTACHMENT_ID = re.compile(r"[a-f0-9]{32}\Z")
+CHAT_THREAD_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+CHAT_MODEL_OVERRIDE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,175}\Z")
+CHAT_REASONING_EFFORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}\Z")
+DEFAULT_CHAT_THREAD_ID = "default"
 MAX_JSON_BYTES = 4 * 1024 * 1024
+
+
+def normalize_chat_model_override(raw: Any) -> dict[str, str] | None:
+    """Validate and normalize an optional per-session/per-message Supervisor model override."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("Invalid chat model_override")
+    allowed = {"model", "reasoning_effort", "reasoning"}
+    if set(raw) - allowed:
+        raise ValueError("Invalid chat model_override")
+    raw_model = raw.get("model")
+    if not isinstance(raw_model, str) or not CHAT_MODEL_OVERRIDE_ID.fullmatch(raw_model.strip()):
+        raise ValueError("Invalid chat model_override model")
+    clean_model = raw_model.strip()
+    raw_effort = raw.get("reasoning_effort") if raw.get("reasoning_effort") is not None else raw.get("reasoning")
+    out: dict[str, str] = {"model": clean_model}
+    if raw_effort is not None:
+        if not isinstance(raw_effort, str):
+            raise ValueError("Invalid chat model_override reasoning_effort")
+        clean_effort = raw_effort.strip()
+        if clean_effort:
+            if not CHAT_REASONING_EFFORT.fullmatch(clean_effort):
+                raise ValueError("Invalid chat model_override reasoning_effort")
+            out["reasoning_effort"] = clean_effort
+    return out
+
+
+def normalize_chat_thread_id(raw: Any) -> str:
+    """Validate and normalize an optional Supervisor conversation thread identifier."""
+    if raw is None:
+        return DEFAULT_CHAT_THREAD_ID
+    if not isinstance(raw, str):
+        raise ValueError("Invalid chat thread_id")
+    cleaned = raw.strip()
+    if not cleaned:
+        return DEFAULT_CHAT_THREAD_ID
+    if not CHAT_THREAD_ID.fullmatch(cleaned):
+        raise ValueError("Invalid chat thread_id")
+    return cleaned
+MAX_CHAT_IMAGES = 4
+MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_CHAT_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024
+CHAT_IMAGE_MIME_TO_EXT: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+_MAX_INSTANCES_CONFIG_BYTES = 16384
+
+
+def sniff_image_mime(raw: bytes) -> str | None:
+    """Detect supported raster image format from file magic bytes."""
+    if len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(raw) >= 6 and raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _sanitize_attachment_name(raw_name: Any, *, fallback_ext: str) -> str:
+    text = str(raw_name or "").replace("\\", "/").split("/")[-1]
+    cleaned = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not cleaned:
+        return f"image.{fallback_ext}"
+    return cleaned[:120]
+
+
+def decode_chat_image_uploads(images: Any) -> list[dict[str, Any]]:
+    """Validate and base64-decode uploaded chat images using strict size and magic-byte checks."""
+    if images is None:
+        return []
+    if not isinstance(images, list):
+        raise ValueError("Invalid chat image attachment format")
+    if len(images) > MAX_CHAT_IMAGES:
+        raise ValueError(f"At most {MAX_CHAT_IMAGES} images can be attached per message")
+    decoded: list[dict[str, Any]] = []
+    total_bytes = 0
+    for item in images:
+        if not isinstance(item, Mapping):
+            raise ValueError("Invalid chat image attachment format")
+        allowed_keys = {"name", "mime_type", "data_base64"}
+        if set(item) - allowed_keys:
+            raise ValueError("Invalid chat image attachment format")
+        raw_b64 = item.get("data_base64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise ValueError("Invalid chat image data")
+        b64_text = raw_b64.strip()
+        if b64_text.startswith("data:"):
+            comma = b64_text.find(",")
+            if comma < 0 or ";base64" not in b64_text[:comma].lower():
+                raise ValueError("Invalid chat image data")
+            b64_text = b64_text[comma + 1 :].strip()
+        # Reject obviously oversized base64 strings before allocating decoded bytes.
+        max_b64_len = ((MAX_CHAT_IMAGE_BYTES + 2) // 3) * 4 + 256
+        if len(b64_text) > max_b64_len:
+            raise ValueError("Chat image exceeds the 5 MiB size limit")
+        try:
+            raw = base64.b64decode(b64_text, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("Invalid chat image data") from exc
+        if not raw:
+            raise ValueError("Invalid chat image data")
+        if len(raw) > MAX_CHAT_IMAGE_BYTES:
+            raise ValueError("Chat image exceeds the 5 MiB size limit")
+        total_bytes += len(raw)
+        if total_bytes > MAX_CHAT_TOTAL_IMAGE_BYTES:
+            raise ValueError("Total attached images exceed the 12 MiB limit")
+        declared_mime = item.get("mime_type")
+        if declared_mime is not None:
+            if not isinstance(declared_mime, str):
+                raise ValueError("Unsupported chat image format")
+            norm_declared = declared_mime.strip().lower()
+            if norm_declared == "image/jpg":
+                norm_declared = "image/jpeg"
+            if norm_declared and norm_declared not in CHAT_IMAGE_MIME_TO_EXT:
+                raise ValueError("Unsupported chat image format")
+        sniffed = sniff_image_mime(raw)
+        if sniffed is None or sniffed not in CHAT_IMAGE_MIME_TO_EXT:
+            raise ValueError("Unsupported chat image format")
+        ext = CHAT_IMAGE_MIME_TO_EXT[sniffed]
+        decoded.append({
+            "id": uuid.uuid4().hex,
+            "name": _sanitize_attachment_name(item.get("name"), fallback_ext=ext),
+            "mime_type": sniffed,
+            "ext": ext,
+            "size_bytes": len(raw),
+            "bytes": raw,
+        })
+    return decoded
+
+
+def parse_message_attachments(raw: Any) -> list[dict[str, Any]]:
+    """Decode stored message attachment metadata safely."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, list):
+        parsed = raw
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in parsed[:MAX_CHAT_IMAGES]:
+        if not isinstance(item, Mapping):
+            continue
+        att_id = str(item.get("id") or "")
+        mime = str(item.get("mime_type") or "")
+        if not CHAT_ATTACHMENT_ID.fullmatch(att_id) or mime not in CHAT_IMAGE_MIME_TO_EXT:
+            continue
+        size = item.get("size_bytes")
+        out.append({
+            "id": att_id,
+            "name": _sanitize_attachment_name(item.get("name"), fallback_ext=CHAT_IMAGE_MIME_TO_EXT[mime]),
+            "mime_type": mime,
+            "size_bytes": int(size) if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
+        })
+    return out
+
+
+def read_chat_attachment_bytes(
+    run_root: Path,
+    attachment_id: str,
+    *,
+    expected_meta: Mapping[str, Any] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Read a validated chat image attachment from `<run_root>/chat-attachments/` without following symlinks."""
+    if not isinstance(attachment_id, str) or not CHAT_ATTACHMENT_ID.fullmatch(attachment_id):
+        raise KeyError("unknown chat attachment")
+    resolved_root = run_root.resolve()
+    attach_dir = run_root / "chat-attachments"
+    if not attach_dir.is_dir() or attach_dir.is_symlink():
+        raise KeyError("chat attachment not found")
+    if not attach_dir.resolve().is_relative_to(resolved_root):
+        raise ValueError("unsafe chat attachment path")
+    candidate_exts: list[str] = []
+    if isinstance(expected_meta, Mapping):
+        exp_mime = str(expected_meta.get("mime_type") or "")
+        if exp_mime in CHAT_IMAGE_MIME_TO_EXT:
+            candidate_exts.append(CHAT_IMAGE_MIME_TO_EXT[exp_mime])
+    for ext in CHAT_IMAGE_MIME_TO_EXT.values():
+        if ext not in candidate_exts:
+            candidate_exts.append(ext)
+    target: Path | None = None
+    for ext in candidate_exts:
+        cand = attach_dir / f"{attachment_id}.{ext}"
+        if cand.is_symlink():
+            raise ValueError("unsafe chat attachment path")
+        if cand.is_file():
+            target = cand
+            break
+    if target is None:
+        raise KeyError("chat attachment not found")
+    resolved = target.resolve(strict=True)
+    if not resolved.is_relative_to(resolved_root):
+        raise ValueError("unsafe chat attachment path")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target, flags)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise KeyError("chat attachment not found")
+        raw = stream.read(MAX_CHAT_IMAGE_BYTES + 1)
+    if not raw or len(raw) > MAX_CHAT_IMAGE_BYTES:
+        raise ValueError("Chat image exceeds the 5 MiB size limit")
+    sniffed = sniff_image_mime(raw)
+    if sniffed is None or sniffed not in CHAT_IMAGE_MIME_TO_EXT:
+        raise ValueError("Unsupported chat image format")
+    name = _sanitize_attachment_name(
+        expected_meta.get("name") if isinstance(expected_meta, Mapping) else target.name,
+        fallback_ext=CHAT_IMAGE_MIME_TO_EXT[sniffed],
+    )
+    return raw, {
+        "id": attachment_id,
+        "name": name,
+        "mime_type": sniffed,
+        "size_bytes": len(raw),
+    }
+
+
+def configured_instances_config_path(data_root: str | Path) -> Path:
+    """Return the JSON configuration path persisting a custom instances root."""
+    return Path(data_root) / "instances-config.json"
+
+
+def read_configured_instances_dir(data_root: str | Path) -> Path | None:
+    """Read a persisted custom instances directory if present and valid."""
+    cfg_path = configured_instances_config_path(data_root)
+    try:
+        if not cfg_path.is_file() or cfg_path.is_symlink():
+            return None
+        with cfg_path.open("rb") as handle:
+            raw = handle.read(_MAX_INSTANCES_CONFIG_BYTES + 1)
+        if len(raw) > _MAX_INSTANCES_CONFIG_BYTES:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict):
+            return None
+        raw_dir = doc.get("instances_dir")
+        if not isinstance(raw_dir, str) or not raw_dir.strip() or any(ord(c) < 32 for c in raw_dir):
+            return None
+        cand = Path(raw_dir.strip())
+        if not cand.is_absolute() or cand.is_symlink():
+            return None
+        return cand
+    except (OSError, ValueError):
+        return None
+
+
+def validate_instances_directory(selected_path: str | Path, *, application_root: str | Path) -> Path:
+    """Validate and ensure a user-selected directory for storing migration instances."""
+    raw = str(selected_path or "").strip()
+    if not raw or len(raw) > 4096 or any(ord(ch) < 32 for ch in raw):
+        raise ValueError("Invalid instances directory path")
+    cand = Path(raw).expanduser()
+    if not cand.is_absolute():
+        raise ValueError("Instances directory path must be absolute")
+    cand = Path(os.path.abspath(cand))
+    app_root = Path(os.path.abspath(Path(application_root).expanduser())).resolve()
+    if cand == app_root:
+        cand = app_root / "instances"
+    for entry in reversed((cand, *cand.parents)):
+        if entry.exists() or entry.is_symlink():
+            assert_no_reparse(entry)
+            if entry != cand and not entry.is_dir():
+                raise ValueError("Selected instances path ancestor is not a directory")
+    if cand.exists() and not cand.is_dir():
+        raise ValueError("Selected instances path is not a directory")
+    broad = {Path(cand.anchor), Path.home().absolute()}
+    if os.name == "nt":
+        for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+            env_val = os.environ.get(env_key)
+            if env_val:
+                sys_dir = Path(os.path.abspath(env_val))
+                if cand == sys_dir or sys_dir in cand.parents:
+                    raise ValueError("Instances directory cannot be placed inside a Windows system folder")
+    else:
+        broad.update(Path(v) for v in ("/root", "/home", "/tmp", "/var", "/usr", "/etc", "/opt", "/mnt", "/media"))
+    if cand in broad:
+        raise ValueError("Please choose a dedicated directory rather than a drive root, user home, or system directory")
+    if os.name == "nt":
+        make_private_directory(cand)
+    else:
+        cand.mkdir(parents=True, exist_ok=True, mode=0o700)
+    assert_no_reparse(cand)
+    resolved = cand.resolve(strict=True)
+    if resolved != cand:
+        raise ValueError("Instances directory cannot traverse symbolic links or junctions")
+    return resolved
+
+
+def configure_local_instances_dir(
+    data_root: str | Path,
+    selected_path: str | Path,
+) -> tuple[Path, str]:
+    """Validate and persist a user-selected instances directory under ``data_root``."""
+    app_root = Path(data_root).expanduser().resolve()
+    validated = validate_instances_directory(selected_path, application_root=app_root)
+    default_dir = (app_root / "instances").resolve()
+    cfg_path = configured_instances_config_path(app_root)
+    if cfg_path.is_symlink():
+        raise ValueError("instances-config.json must not be a symbolic link")
+    if validated == default_dir:
+        cfg_path.unlink(missing_ok=True)
+        return validated, "default"
+    payload = json.dumps({"instances_dir": str(validated)}, ensure_ascii=False, indent=2) + "\n"
+    atomic_write(cfg_path, payload.encode("utf-8"))
+    return validated, "custom"
+
+
+def clear_configured_instances_dir(data_root: str | Path) -> bool:
+    """Remove any persisted custom instances directory binding."""
+    cfg_path = configured_instances_config_path(data_root)
+    if cfg_path.is_symlink():
+        raise ValueError("instances-config.json must not be a symbolic link")
+    try:
+        cfg_path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
 ALLOWED_RUN_ARTIFACTS = frozenset({
     "manifest-alignment-report.json",
     "neoforge-server-probe-report.json",
@@ -361,7 +698,11 @@ def _is_stale_projection(
     prev_state = str(previous.get(state_key) or "")
     prev_ver = _projection_version(previous, rev_key=rev_key)
     new_ver = (new_gen, new_rev) if type(new_rev) is int else None
-    if prev_state in IRREVERSIBLE_TERMINAL:
+    if prev_state == "cancelled":
+        return new_state != prev_state or (prev_ver is not None and new_ver is not None and new_ver < prev_ver)
+    if prev_state == "succeeded":
+        if prev_ver is not None and new_ver is not None and new_ver[0] > prev_ver[0]:
+            return False
         return new_state != prev_state or (prev_ver is not None and new_ver is not None and new_ver < prev_ver)
     return bool(prev_ver is not None and new_ver is not None and new_ver < prev_ver)
 
@@ -719,11 +1060,16 @@ class DesktopState:
             make_private_directory(self.root)
         else:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.instances = self.root / "instances"
-        self.instances.mkdir(exist_ok=True, mode=0o700)
+        self.default_instances = self.root / "instances"
+        self.default_instances.mkdir(exist_ok=True, mode=0o700)
+        self.instances = self.default_instances
+        self.instances_source = "default"
+        self.refresh_instances_dir()
         self.database = self.root / "desktop.sqlite3"
-        if self.database.is_symlink() or self.instances.is_symlink():
+        if self.database.is_symlink() or self.default_instances.is_symlink() or self.instances.is_symlink():
             raise ValueError("application directories must not be symbolic links")
+        self._bootstrap_lock = threading.Lock()
+        self._bootstrap_live: dict[str, dict[str, Any]] = {}
         with self.transaction() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS instances ("
@@ -744,8 +1090,19 @@ class DesktopState:
                                "request_json TEXT NOT NULL, instance TEXT NOT NULL UNIQUE, plan_json TEXT NOT NULL)")
             migrations = {
                 "instances": {"phase": "TEXT NOT NULL DEFAULT 'ready'", "marker_json": "TEXT",
-                              "desired_state": "TEXT NOT NULL DEFAULT 'running'", "control_rev": "INTEGER NOT NULL DEFAULT 0"},
-                "messages": {"request_id": "TEXT", "payload_json": "TEXT", "claim_id": "TEXT"},
+                              "desired_state": "TEXT NOT NULL DEFAULT 'running'", "control_rev": "INTEGER NOT NULL DEFAULT 0",
+                              "instance_dir": "TEXT"},
+                "messages": {
+                    "request_id": "TEXT",
+                    "payload_json": "TEXT",
+                    "claim_id": "TEXT",
+                    "attachments_json": "TEXT",
+                    "error_code": "TEXT",
+                    "error_model": "TEXT",
+                    "thread_id": "TEXT",
+                    "dispatch_mode": "TEXT NOT NULL DEFAULT 'driver'",
+                    "model_override_json": "TEXT",
+                },
                 "workspace_reservations": {"version": "TEXT NOT NULL DEFAULT 'legacy'"},
             }
             for table, columns in migrations.items():
@@ -753,6 +1110,22 @@ class DesktopState:
                 for column, definition in columns.items():
                     if column not in current:
                         connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def refresh_instances_dir(self) -> tuple[Path, str]:
+        configured = read_configured_instances_dir(self.root)
+        if configured is not None:
+            try:
+                validated = validate_instances_directory(configured, application_root=self.root)
+                if validated != self.default_instances.resolve():
+                    self.instances = validated
+                    self.instances_source = "custom"
+                    return self.instances, self.instances_source
+            except (OSError, ValueError):
+                pass
+        self.default_instances.mkdir(exist_ok=True, mode=0o700)
+        self.instances = self.default_instances
+        self.instances_source = "default"
+        return self.instances, self.instances_source
 
     def creation(self, operation_id: str, request_json: str):
         with self.transaction() as db:
@@ -762,14 +1135,278 @@ class DesktopState:
             raise ValueError(t("该 operation_id 已绑定不同的创建参数。"))
         return dict(op) if op else None
 
+    @staticmethod
+    def _initial_bootstrap_doc(instance: str, plan: Mapping[str, Any], *, now: float) -> dict[str, Any]:
+        req = plan.get("request") if isinstance(plan.get("request"), Mapping) else {}
+        src_mc = req.get("source_minecraft") or "?"
+        src_ld = req.get("source_loader") or "forge"
+        tgt_mc = req.get("target_minecraft") or "?"
+        tgt_ld = req.get("target_loader") or "neoforge"
+        is_local = bool(plan.get("path"))
+        ws_detail = (
+            f"准备本地源码工作区（策略：{plan.get('workspace_mode') or 'copy'}）"
+            if is_local
+            else f"登记远程 Git 仓库：{req.get('source_repository') or 'remote'}"
+        )
+        return {
+            "active": True,
+            "phase": "preparing",
+            "revision": 1,
+            "current_step": "workspace",
+            "error": None,
+            "steps": [
+                {
+                    "id": "validate",
+                    "state": "completed",
+                    "detail": f"已校验迁移参数并锁定实例 {instance}（{src_mc} {src_ld} → {tgt_mc} {tgt_ld}）",
+                    "updated_at": now,
+                },
+                {
+                    "id": "workspace",
+                    "state": "running",
+                    "detail": ws_detail,
+                    "updated_at": now,
+                },
+                {"id": "artifacts", "state": "pending", "detail": None, "updated_at": None},
+                {"id": "git_store", "state": "pending", "detail": None, "updated_at": None},
+                {"id": "driver", "state": "pending", "detail": None, "updated_at": None},
+            ],
+            "logs": [
+                {
+                    "seq": 1,
+                    "step": "validate",
+                    "level": "success",
+                    "text": f"已校验迁移参数并分配隔离实例：{src_mc} ({src_ld}) → {tgt_mc} ({tgt_ld})",
+                    "timestamp": now,
+                },
+                {
+                    "seq": 2,
+                    "step": "workspace",
+                    "level": "info",
+                    "text": ws_detail,
+                    "timestamp": now,
+                },
+            ],
+        }
+
+    def record_bootstrap_event(
+        self,
+        instance: str,
+        step_id: str,
+        text: str,
+        *,
+        state: str = "running",
+        level: str = "info",
+        phase: str | None = None,
+        error: str | None = None,
+        active: bool | None = None,
+        persist: bool = False,
+        launch_error: str | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._bootstrap_lock:
+            doc = self._bootstrap_live.get(instance)
+            if doc is None:
+                try:
+                    rec = self.get(instance)
+                    raw_marker = json.loads(rec.get("marker_json") or "{}")
+                    saved = raw_marker.get("bootstrap")
+                except Exception:
+                    saved = None
+                if isinstance(saved, Mapping):
+                    doc = json.loads(json.dumps(saved))
+                else:
+                    doc = {
+                        "active": True,
+                        "phase": phase or "submitting",
+                        "revision": 0,
+                        "current_step": step_id,
+                        "error": None,
+                        "steps": [
+                            {"id": sid, "state": "pending", "detail": None, "updated_at": None}
+                            for sid in ("validate", "workspace", "artifacts", "git_store", "driver")
+                        ],
+                        "logs": [],
+                    }
+                self._bootstrap_live[instance] = doc
+
+            doc["revision"] = int(doc.get("revision") or 0) + 1
+            if phase is not None:
+                doc["phase"] = phase
+            if active is not None:
+                doc["active"] = bool(active)
+            doc["current_step"] = step_id
+            if error is not None:
+                doc["error"] = str(error)[:1000]
+            steps = doc.setdefault("steps", [])
+            step_order = ["validate", "workspace", "artifacts", "git_store", "driver"]
+            target_idx = step_order.index(step_id) if step_id in step_order else -1
+            found = False
+            for entry in steps:
+                if not isinstance(entry, dict):
+                    continue
+                sid = entry.get("id")
+                if sid == step_id:
+                    entry["state"] = state
+                    entry["detail"] = str(text)[:500]
+                    entry["updated_at"] = now
+                    found = True
+                elif (
+                    target_idx > 0
+                    and sid in step_order
+                    and step_order.index(sid) < target_idx
+                    and entry.get("state") in {"pending", "running"}
+                    and state in {"running", "completed"}
+                ):
+                    entry["state"] = "completed"
+                    entry["updated_at"] = entry.get("updated_at") or now
+            if not found:
+                steps.append({"id": step_id, "state": state, "detail": str(text)[:500], "updated_at": now})
+
+            logs = doc.setdefault("logs", [])
+            next_seq = (int(logs[-1].get("seq") or len(logs)) + 1) if logs and isinstance(logs[-1], Mapping) else (len(logs) + 1)
+            logs.append(
+                {
+                    "seq": next_seq,
+                    "step": step_id,
+                    "level": level,
+                    "text": str(text)[:600],
+                    "timestamp": now,
+                }
+            )
+            if len(logs) > 48:
+                del logs[:-48]
+            snapshot_copy = json.loads(json.dumps(doc))
+
+        if persist or launch_error is not None:
+            try:
+                with self.transaction() as db:
+                    row = db.execute("SELECT marker_json FROM instances WHERE id=?", (instance,)).fetchone()
+                    if row is not None:
+                        marker = json.loads(row["marker_json"] or "{}")
+                        marker["bootstrap"] = snapshot_copy
+                        if launch_error is not None:
+                            db.execute(
+                                "UPDATE instances SET marker_json=?, launch_error=? WHERE id=?",
+                                (json.dumps(marker), str(launch_error)[:1500], instance),
+                            )
+                        else:
+                            db.execute(
+                                "UPDATE instances SET marker_json=? WHERE id=?",
+                                (json.dumps(marker), instance),
+                            )
+            except Exception:
+                pass
+        return snapshot_copy
+
+    def _project_bootstrap(
+        self,
+        instance_id: str,
+        record: Mapping[str, Any],
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._bootstrap_lock:
+            live = self._bootstrap_live.get(instance_id)
+            doc = json.loads(json.dumps(live)) if isinstance(live, Mapping) else None
+        if doc is None:
+            meta = metadata
+            if meta is None:
+                try:
+                    meta = json.loads(record.get("marker_json") or "{}")
+                except Exception:
+                    meta = {}
+            saved = meta.get("bootstrap") if isinstance(meta, Mapping) else None
+            if isinstance(saved, Mapping):
+                doc = json.loads(json.dumps(saved))
+        phase = str(record.get("phase") or "ready")
+        err = record.get("launch_error")
+        if doc is None:
+            if phase not in {"preparing", "preparing_workspace", "submitting", "launching", "abandoned"} and not err:
+                return None
+            now = float(record.get("created") or time.time())
+            is_failed = phase == "abandoned" or bool(err)
+            doc = {
+                "active": not is_failed,
+                "phase": phase,
+                "revision": 1,
+                "current_step": "git_store" if phase == "submitting" else ("driver" if phase == "launching" else "workspace"),
+                "error": str(err)[:1000] if err else ("初始化已中止" if phase == "abandoned" else None),
+                "steps": [
+                    {"id": "validate", "state": "completed", "detail": None, "updated_at": now},
+                    {
+                        "id": "workspace",
+                        "state": "failed" if (is_failed and phase in {"preparing", "preparing_workspace", "abandoned"}) else ("completed" if phase in {"submitting", "launching", "ready"} else "running"),
+                        "detail": None,
+                        "updated_at": now,
+                    },
+                    {
+                        "id": "artifacts",
+                        "state": "completed" if phase in {"launching", "ready"} else ("running" if phase == "submitting" else "pending"),
+                        "detail": None,
+                        "updated_at": now if phase in {"submitting", "launching", "ready"} else None,
+                    },
+                    {
+                        "id": "git_store",
+                        "state": "failed" if (is_failed and phase == "submitting") else ("completed" if phase in {"launching", "ready"} else ("running" if phase == "submitting" else "pending")),
+                        "detail": None,
+                        "updated_at": now if phase in {"submitting", "launching", "ready"} else None,
+                    },
+                    {
+                        "id": "driver",
+                        "state": "failed" if (is_failed and phase in {"launching", "ready"}) else ("running" if phase in {"launching", "ready"} else "pending"),
+                        "detail": str(err)[:500] if err else None,
+                        "updated_at": now if phase in {"launching", "ready"} else None,
+                    },
+                ],
+                "logs": [],
+            }
+        doc["phase"] = phase
+        if err and not doc.get("error"):
+            doc["error"] = str(err)[:1000]
+        if phase == "abandoned" or doc.get("error"):
+            doc["active"] = False
+        else:
+            doc["active"] = True
+        return doc
+
     def begin_creation(self, operation_id, request_json, instance, name, plan, workspace_path):
-        marker = {"id": instance, "application_root": str(self.root),
-                  "source_identity_notice": plan["notice"], "source_details": None}
+        now = time.time()
+        req = plan.get("request") if isinstance(plan.get("request"), Mapping) else {}
+        request_preview = {
+            "mod_id": req.get("mod_id"),
+            "source_minecraft": req.get("source_minecraft"),
+            "target_minecraft": req.get("target_minecraft"),
+            "source_loader": req.get("source_loader"),
+            "target_loader": req.get("target_loader"),
+            "source_loader_version": req.get("source_loader_version"),
+            "target_loader_version": req.get("target_loader_version"),
+            "validation_scope": req.get("validation_scope"),
+            "workflow_mode": req.get("workflow_mode"),
+            "budget": req.get("budget") if isinstance(req.get("budget"), Mapping) else {},
+            "workspace_mode": plan.get("workspace_mode"),
+            "branch": plan.get("branch"),
+        }
+        target_instance_dir = (self.instances / instance).resolve()
+        bootstrap_doc = self._initial_bootstrap_doc(instance, plan, now=now)
+        marker = {
+            "id": instance,
+            "application_root": str(self.root),
+            "instance_dir": str(target_instance_dir),
+            "source_identity_notice": plan["notice"],
+            "source_details": None,
+            "request_preview": request_preview,
+            "bootstrap": bootstrap_doc,
+        }
+        with self._bootstrap_lock:
+            self._bootstrap_live[instance] = json.loads(json.dumps(bootstrap_doc))
         with self.transaction() as db:
             db.execute("INSERT INTO create_operations VALUES (?,?,?,?)",
                        (operation_id, request_json, instance, json.dumps(plan)))
-            db.execute("INSERT INTO instances(id,project_name,created,phase,marker_json) VALUES (?,?,?,'preparing',?)",
-                       (instance, name, time.time(), json.dumps(marker)))
+            db.execute(
+                "INSERT INTO instances(id,project_name,created,phase,marker_json,instance_dir) VALUES (?,?,?,'preparing',?,?)",
+                (instance, name, now, json.dumps(marker), str(target_instance_dir)),
+            )
             if workspace_path:
                 self._reserve(db, instance, Path(workspace_path).resolve())
 
@@ -817,8 +1454,33 @@ class DesktopState:
     def run_dir(self, instance_id: str) -> Path:
         if not isinstance(instance_id, str) or not INSTANCE_ID.fullmatch(instance_id):
             raise KeyError("unknown migration instance")
-        path = self.instances / instance_id
-        if path.is_symlink() or path.resolve().parent != self.instances.resolve():
+        recorded_dir: str | None = None
+        if self.database.is_file() and not self.database.is_symlink():
+            try:
+                conn = sqlite3.connect(self.database, timeout=5)
+                try:
+                    row = conn.execute("SELECT instance_dir FROM instances WHERE id=?", (instance_id,)).fetchone()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        recorded_dir = row[0].strip()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                recorded_dir = None
+        if recorded_dir:
+            path = Path(recorded_dir)
+            parent = path.parent
+            if not path.is_absolute() or path.name != instance_id or path.is_symlink() or parent.is_symlink() or path.resolve().parent != parent.resolve():
+                raise ValueError("unsafe migration instance directory")
+            return path
+        active_cand = self.instances / instance_id
+        default_cand = self.default_instances / instance_id
+        if not active_cand.exists() and default_cand.exists():
+            path = default_cand
+            base = self.default_instances
+        else:
+            path = active_cand
+            base = self.instances
+        if path.is_symlink() or path.resolve().parent != base.resolve():
             raise ValueError("unsafe migration instance directory")
         return path
 
@@ -841,12 +1503,27 @@ class DesktopState:
         source_identity_notice: str | None = None, source_details: Any = None,
     ) -> None:
         root = self.run_dir(instance_id)
+        with self._bootstrap_lock:
+            live_boot = json.loads(json.dumps(self._bootstrap_live[instance_id])) if instance_id in self._bootstrap_live else None
         with self.transaction() as connection:
-            marker = {"id": instance_id, "application_root": str(self.root),
-                      "source_identity_notice": source_identity_notice, "source_details": source_details}
-            connection.execute("INSERT INTO instances(id,project_name,created,marker_json) VALUES (?,?,?,?) "
-                               "ON CONFLICT(id) DO UPDATE SET marker_json=excluded.marker_json",
-                               (instance_id, project_name, time.time(), json.dumps(marker)))
+            existing_row = connection.execute("SELECT marker_json FROM instances WHERE id=?", (instance_id,)).fetchone()
+            existing_marker = json.loads(existing_row["marker_json"] or "{}") if existing_row and existing_row["marker_json"] else {}
+            marker = {
+                **existing_marker,
+                "id": instance_id,
+                "application_root": str(self.root),
+                "instance_dir": str(root.resolve()),
+                "source_identity_notice": source_identity_notice,
+                "source_details": source_details,
+            }
+            if live_boot is not None:
+                marker["bootstrap"] = live_boot
+            connection.execute(
+                "INSERT INTO instances(id,project_name,created,marker_json,instance_dir) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET marker_json=excluded.marker_json, "
+                "instance_dir=COALESCE(instances.instance_dir, excluded.instance_dir)",
+                (instance_id, project_name, time.time(), json.dumps(marker), str(root.resolve())),
+            )
         atomic_json(root / "desktop-instance.json", marker)
 
     @staticmethod
@@ -969,37 +1646,200 @@ class DesktopState:
                 result.append({"id": inst_id, "project_name": record["project_name"], "status": "unknown", **meta_extra})
         return result
 
-    def enqueue_message(self, instance_id: str, content: str) -> dict[str, Any]:
+    def enqueue_message(
+        self,
+        instance_id: str,
+        content: str = "",
+        *,
+        images: Any = None,
+        thread_id: str | None = None,
+        dispatch_mode: str | None = None,
+        model_override: Any = None,
+    ) -> dict[str, Any]:
         self.get(instance_id)
-        if not isinstance(content, str) or not content.strip() or len(content) > 12000:
+        if not isinstance(content, str) or len(content) > 12000:
             raise ValueError("message must contain 1–12000 characters")
+        decoded_images = decode_chat_image_uploads(images)
+        trimmed = content.strip()
+        if not trimmed and not decoded_images:
+            raise ValueError("message must contain 1–12000 characters")
+        clean_thread_id = normalize_chat_thread_id(thread_id)
+        clean_model_override = normalize_chat_model_override(model_override)
         auth_status = self._authoritative_sdk_status(instance_id)
         projection = self.status(instance_id)
-        if auth_status in TERMINAL or projection["status"] in TERMINAL:
+        if auth_status == "cancelled" or projection["status"] in {"cancelled", "abandoned"}:
             raise ValueError("此实例已结束，不能再调度监督对话。")
+        run_root = self.run_dir(instance_id)
+        eff_status = auth_status or str(projection.get("status") or "")
+        if dispatch_mode in {"driver", "on_demand"}:
+            eff_dispatch_mode = dispatch_mode
+        elif (
+            eff_status in ONDEMAND_CHAT_STATUSES
+            and (run_root / "run.json").is_file()
+            and not is_driver_lease_held(run_root)
+        ):
+            eff_dispatch_mode = "on_demand"
+        else:
+            eff_dispatch_mode = "driver"
         identifier = uuid.uuid4().hex
-        with self.transaction() as connection:
-            if self._authoritative_sdk_status(instance_id) in TERMINAL:
-                raise ValueError("此实例已结束，不能再调度监督对话。")
-            pending = connection.execute(
-                "SELECT count(*) FROM messages WHERE instance=? AND state IN ('queued','running')",
-                (instance_id,),
-            ).fetchone()[0]
-            if pending:
-                raise ValueError("Supervisor 正在处理上一条消息，请稍后再发送。")
-            connection.execute(
-                "INSERT INTO messages(id,instance,content,created,state) VALUES (?,?,?,?,'queued')",
-                (identifier, instance_id, content.strip(), time.time()),
-            )
-        return {"id": identifier, "role": "user", "content": content.strip(), "state": "queued"}
+        attachments_meta = [
+            {
+                "id": img["id"],
+                "name": img["name"],
+                "mime_type": img["mime_type"],
+                "size_bytes": img["size_bytes"],
+            }
+            for img in decoded_images
+        ]
+        written_paths: list[Path] = []
+        try:
+            with self.transaction() as connection:
+                if self._authoritative_sdk_status(instance_id) == "cancelled":
+                    raise ValueError("此实例已结束，不能再调度监督对话。")
+                pending = connection.execute(
+                    "SELECT count(*) FROM messages WHERE instance=? AND state IN ('queued','running')",
+                    (instance_id,),
+                ).fetchone()[0]
+                if pending:
+                    raise ValueError("Supervisor 正在处理上一条消息，请稍后再发送。")
+                if decoded_images:
+                    if not run_root.exists():
+                        make_private_directory(run_root)
+                    attach_dir = run_root / "chat-attachments"
+                    if attach_dir.is_symlink():
+                        raise ValueError("unsafe chat attachment path")
+                    make_private_directory(attach_dir)
+                    for img in decoded_images:
+                        dest = attach_dir / f"{img['id']}.{img['ext']}"
+                        atomic_write(dest, img["bytes"], mode=0o600)
+                        written_paths.append(dest)
+                connection.execute(
+                    "INSERT INTO messages("
+                    "id,instance,content,created,state,attachments_json,thread_id,dispatch_mode,model_override_json"
+                    ") VALUES (?,?,?,?,'queued',?,?,?,?)",
+                    (
+                        identifier,
+                        instance_id,
+                        trimmed,
+                        time.time(),
+                        json.dumps(attachments_meta, ensure_ascii=False) if attachments_meta else None,
+                        clean_thread_id,
+                        eff_dispatch_mode,
+                        json.dumps(clean_model_override, ensure_ascii=False) if clean_model_override else None,
+                    ),
+                )
+        except BaseException:
+            for path in written_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        out_msg: dict[str, Any] = {
+            "id": identifier,
+            "role": "user",
+            "content": trimmed,
+            "state": "queued",
+            "attachments": attachments_meta,
+            "thread_id": clean_thread_id,
+        }
+        if clean_model_override is not None:
+            out_msg["model_override"] = clean_model_override
+        return out_msg
 
-    def queued_message(self, instance_id: str) -> dict[str, Any] | None:
+    def read_chat_attachment(self, instance_id: str, attachment_id: str) -> dict[str, Any]:
+        """Read a chat image attachment belonging to `instance_id` as a JSON-safe data URL."""
+        self.get(instance_id)
+        if not isinstance(attachment_id, str) or not CHAT_ATTACHMENT_ID.fullmatch(attachment_id):
+            raise KeyError("unknown chat attachment")
+        expected_meta: dict[str, Any] | None = None
         with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM messages WHERE instance=? AND state IN ('queued','running') ORDER BY created LIMIT 1",
+            rows = connection.execute(
+                "SELECT attachments_json FROM messages WHERE instance=? AND attachments_json IS NOT NULL",
                 (instance_id,),
-            ).fetchone()
+            ).fetchall()
+        for row in rows:
+            for item in parse_message_attachments(row["attachments_json"]):
+                if item["id"] == attachment_id:
+                    expected_meta = item
+                    break
+            if expected_meta is not None:
+                break
+        if expected_meta is None:
+            raise KeyError("chat attachment not found")
+        raw, meta = read_chat_attachment_bytes(
+            self.run_dir(instance_id),
+            attachment_id,
+            expected_meta=expected_meta,
+        )
+        encoded = base64.b64encode(raw).decode("ascii")
+        return {
+            **meta,
+            "data_url": f"data:{meta['mime_type']};base64,{encoded}",
+        }
+
+    def get_message(self, message_id: str) -> dict[str, Any] | None:
+        with self.transaction() as connection:
+            row = connection.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
         return dict(row) if row else None
+
+    def queued_message(
+        self,
+        instance_id: str,
+        *,
+        dispatch_mode: str | None = None,
+        message_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.transaction() as connection:
+            if message_id is not None:
+                row = connection.execute(
+                    "SELECT * FROM messages WHERE instance=? AND id=? AND state IN ('queued','running') LIMIT 1",
+                    (instance_id, message_id),
+                ).fetchone()
+            elif dispatch_mode == "driver":
+                row = connection.execute(
+                    "SELECT * FROM messages WHERE instance=? AND state IN ('queued','running') "
+                    "AND COALESCE(dispatch_mode, 'driver') = 'driver' ORDER BY created LIMIT 1",
+                    (instance_id,),
+                ).fetchone()
+            elif dispatch_mode == "on_demand":
+                row = connection.execute(
+                    "SELECT * FROM messages WHERE instance=? AND state IN ('queued','running') "
+                    "AND dispatch_mode = 'on_demand' ORDER BY created LIMIT 1",
+                    (instance_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM messages WHERE instance=? AND state IN ('queued','running') ORDER BY created LIMIT 1",
+                    (instance_id,),
+                ).fetchone()
+        return dict(row) if row else None
+
+    def thread_history(
+        self,
+        instance_id: str,
+        thread_id: str | None,
+        *,
+        exclude_message_id: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        clean_tid = normalize_chat_thread_id(thread_id)
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT id, content, reply, created FROM messages "
+                "WHERE instance=? AND state='completed' AND COALESCE(NULLIF(thread_id, ''), ?) = ? "
+                "ORDER BY created DESC LIMIT ?",
+                (instance_id, DEFAULT_CHAT_THREAD_ID, clean_tid, max(1, int(limit)) + 1),
+            ).fetchall()
+        turns: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            if exclude_message_id and row["id"] == exclude_message_id:
+                continue
+            turns.append({
+                "user": str(row["content"] or "")[:1500],
+                "supervisor": str(row["reply"] or "")[:2000],
+            })
+        return turns[-max(1, int(limit)):]
 
     def reconnect_message(self, message_id, request_id, payload):
         with self.transaction() as db:
@@ -1019,24 +1859,61 @@ class DesktopState:
 
     def complete_message(self, message_id, reply, *, task_id, claim_id):
         with self.transaction() as db:
-            return bool(db.execute("UPDATE messages SET state='completed',task_id=?,reply=?,error=NULL "
+            return bool(db.execute("UPDATE messages SET state='completed',task_id=?,reply=?,error=NULL,error_code=NULL,error_model=NULL "
                                    "WHERE id=? AND state='running' AND claim_id=?",
                                    (task_id, str(reply)[:24000], message_id, claim_id)).rowcount)
 
-    def fail_message(self, message_id, reason, *, claim_id=None):
+    def fail_message(
+        self,
+        message_id,
+        reason,
+        *,
+        claim_id=None,
+        error_code: str | None = None,
+        error_model: str | None = None,
+    ):
+        clean_code = str(error_code).strip()[:64] if isinstance(error_code, str) and error_code.strip() else None
+        clean_model = str(error_model).strip()[:200] if isinstance(error_model, str) and error_model.strip() else None
         with self.transaction() as db:
-            db.execute("UPDATE messages SET state='failed',error=?,reply=NULL WHERE id=? AND "
-                       "((state='queued' AND ? IS NULL) OR (state='running' AND claim_id=?))",
-                       (str(reason)[:12000], message_id, claim_id, claim_id))
+            db.execute(
+                "UPDATE messages SET state='failed',error=?,error_code=?,error_model=?,reply=NULL WHERE id=? AND "
+                "((state='queued' AND ? IS NULL) OR (state='running' AND claim_id=?))",
+                (str(reason)[:12000], clean_code, clean_model, message_id, claim_id, claim_id),
+            )
 
     def messages(self, instance_id: str) -> list[dict[str, Any]]:
         with self.transaction() as connection:
-            rows = connection.execute("SELECT * FROM messages WHERE instance=? ORDER BY created DESC LIMIT 50", (instance_id,)).fetchall()
+            rows = connection.execute("SELECT * FROM messages WHERE instance=? ORDER BY created DESC LIMIT 200", (instance_id,)).fetchall()
         result = []
         for row in reversed(rows):
-            result.append({"id": row["id"], "role": "user", "content": row["content"], "state": row["state"], "created": row["created"]})
+            row_keys = set(row.keys())
+            attachments = parse_message_attachments(row["attachments_json"]) if "attachments_json" in row_keys else []
+            raw_tid = row["thread_id"] if "thread_id" in row_keys else None
+            tid = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else DEFAULT_CHAT_THREAD_ID
+            user_msg: dict[str, Any] = {
+                "id": row["id"],
+                "role": "user",
+                "content": row["content"],
+                "state": row["state"],
+                "created": row["created"],
+                "attachments": attachments,
+                "thread_id": tid,
+            }
+            result.append(user_msg)
             if row["reply"] or row["error"]:
-                result.append({"id": row["id"] + ".reply", "role": "supervisor", "content": row["reply"] or row["error"], "state": row["state"], "created": row["created"]})
+                sup_msg: dict[str, Any] = {
+                    "id": row["id"] + ".reply",
+                    "role": "supervisor",
+                    "content": row["reply"] or row["error"],
+                    "state": row["state"],
+                    "created": row["created"],
+                    "thread_id": tid,
+                }
+                if "error_code" in row_keys and row["error_code"]:
+                    sup_msg["error_code"] = str(row["error_code"])
+                if "error_model" in row_keys and row["error_model"]:
+                    sup_msg["error_model"] = str(row["error_model"])
+                result.append(sup_msg)
         return result
 
     def settle_messages(self, snapshot: Mapping[str, Any], *, instance_id: str | None = None) -> None:
@@ -1048,6 +1925,19 @@ class DesktopState:
                 (instance_id,),
             ).fetchall()
             for row in rows:
+                row_keys = set(row.keys())
+                row_mode = (
+                    str(row["dispatch_mode"])
+                    if "dispatch_mode" in row_keys and row["dispatch_mode"]
+                    else "driver"
+                )
+                if row_mode == "on_demand":
+                    if snapshot["state"] == "cancelled":
+                        connection.execute(
+                            "UPDATE messages SET state='failed',error=? WHERE id=?",
+                            ("实例已取消，监督消息未调度。", row["id"]),
+                        )
+                    continue
                 task_id = "desktop.chat." + row["id"]
                 task = tasks.get(task_id)
                 if not task:
@@ -1108,10 +1998,45 @@ class DesktopState:
     def status(self, instance_id: str) -> dict[str, Any]:
         record = self.get(instance_id)
         root = self.run_dir(instance_id)
-        if record["phase"] in {"preparing", "preparing_workspace", "submitting", "abandoned"} and not (root / "run.json").is_file():
-            return {"id": instance_id, "project_name": record["project_name"], "status": record["phase"],
-                    "desired_state": record["desired_state"], "budget": {}, "stages": {}, "messages": [],
-                    "supervisor": {"busy": False}, "elapsed_seconds": 0, "observed_at": record["created"]}
+        if record["phase"] in {"preparing", "preparing_workspace", "submitting", "launching", "abandoned"} and not (root / "run.json").is_file():
+            raw_marker = json.loads(record["marker_json"] or "{}") if record.get("marker_json") else {}
+            req_prev = raw_marker.get("request_preview") if isinstance(raw_marker.get("request_preview"), Mapping) else {}
+            budget_prev = req_prev.get("budget") if isinstance(req_prev.get("budget"), Mapping) else {}
+            req_info = {
+                key: req_prev.get(key)
+                for key in (
+                    "mod_id", "source_minecraft", "target_minecraft", "source_loader", "target_loader",
+                    "source_loader_version", "target_loader_version", "validation_scope", "workflow_mode",
+                )
+                if req_prev.get(key) is not None
+            }
+            launch_err = record.get("launch_error")
+            boot_doc = self._project_bootstrap(instance_id, record, metadata=raw_marker)
+            res: dict[str, Any] = {
+                "id": instance_id,
+                "project_name": record["project_name"],
+                "status": record["phase"],
+                "desired_state": record["desired_state"],
+                "budget": {
+                    "max_seconds": budget_prev.get("max_seconds"),
+                    "max_tokens": budget_prev.get("max_tokens"),
+                } if budget_prev else {},
+                "stages": {},
+                "graph": [],
+                "messages": [],
+                "supervisor": {"busy": False},
+                "elapsed_seconds": max(0.0, time.time() - float(record["created"])),
+                "observed_at": record["created"],
+                "bootstrap": boot_doc,
+            }
+            if req_info:
+                res["request"] = req_info
+            if req_prev.get("branch"):
+                res["workspace_branch"] = req_prev.get("branch")
+            if launch_err:
+                res["error"] = launch_err
+                res["notice"] = launch_err
+            return res
         header = read_json(root / "run.json")
         try:
             value = read_json(root / "desktop-status.json")
@@ -1174,12 +2099,37 @@ class DesktopState:
         marker_path = root / "desktop-instance.json"
         metadata = (read_json(marker_path, limit=MAX_JSON_BYTES) if marker_path.exists()
                     else json.loads(record["marker_json"] or "{}"))
+        has_workflow_tasks = bool(graph_nodes) or any(
+            bool((grp or {}).get("items"))
+            for grp in (value.get("stages") or {}).values()
+            if isinstance(grp, Mapping)
+        )
+        if has_workflow_tasks and record["phase"] == "ready":
+            with self._bootstrap_lock:
+                self._bootstrap_live.pop(instance_id, None)
+        else:
+            with self._bootstrap_lock:
+                has_live_boot = instance_id in self._bootstrap_live
+            has_saved_boot = isinstance(metadata, Mapping) and isinstance(metadata.get("bootstrap"), Mapping)
+            if (
+                record["phase"] != "ready"
+                or (not has_workflow_tasks and record.get("launch_error"))
+                or (not has_workflow_tasks and value["status"] not in TERMINAL and (has_live_boot or has_saved_boot))
+            ):
+                boot_proj = self._project_bootstrap(
+                    instance_id,
+                    record,
+                    metadata=metadata if isinstance(metadata, Mapping) else None,
+                )
+                if boot_proj is not None:
+                    value["bootstrap"] = boot_proj
         from .workspace import validate_workspace_spec
 
         workspace = header.get("request", {}).get("local_workspace")
         if workspace is not None:
             validate_workspace_spec(workspace)
         value["workspace"] = workspace
+        value["artifacts_dir"] = str(root / "artifacts")
         execution_notice = _execution_liveness(root, header, value)
         notice_parts = [
             {"kind": "framework", "text": value.get("notice")},
@@ -1241,6 +2191,7 @@ class DesktopState:
             "runs_incomplete": 0,
         }
         by_model: dict[str, dict[str, int]] = {}
+        by_run: list[dict[str, Any]] = []
         for row in rows:
             root = self.run_dir(row["id"])
             hdr_path = root / "run.json"
@@ -1275,16 +2226,31 @@ class DesktopState:
                     },
                 )
                 bucket["total_tokens"] += used
+                run_counts = {
+                    "input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": 0,
+                    "model_turns": 0,
+                }
                 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens", "model_turns"):
                     v = bd.get(k)
                     if isinstance(v, int) and v > 0:
                         bucket[k] += v
+                        run_counts[k] = v
+                by_run.append({
+                    "model": str(default_model),
+                    "created_at": float(row["created"]) if row["created"] is not None else None,
+                    "total_tokens": used,
+                    **run_counts,
+                })
             else:
                 totals["runs_incomplete"] += 1
         total_in = totals["total_input_tokens"]
         totals["cache_hit_ratio"] = round(totals["cache_read_input_tokens"] / total_in, 6) if total_in > 0 else None
         totals["days"] = int(days)
         totals["by_model"] = by_model
+        totals["by_run"] = by_run
         return totals
 
 

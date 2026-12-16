@@ -103,6 +103,7 @@ def open_bounded_stream(
     *,
     method: str = "GET",
     headers: Mapping[str, str] | None = None,
+    content: bytes | None = None,
     timeout: float = 10.0,
     deadline: float | None = None,
     max_redirects: int = 0,
@@ -125,7 +126,7 @@ def open_bounded_stream(
     try:
         while True:
             rem = min(10.0, _remaining(eff_deadline, timeout))
-            stream_cm = client.stream(method, current_url, timeout=httpx.Timeout(rem))
+            stream_cm = client.stream(method, current_url, content=content, timeout=httpx.Timeout(rem))
             response = stream_cm.__enter__()
             if response.status_code in {301, 302, 303, 307, 308}:
                 location = response.headers.get("location") or response.headers.get("uri")

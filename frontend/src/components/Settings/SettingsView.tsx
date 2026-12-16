@@ -67,6 +67,7 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
 
   const [providers, setProviders] = useState<ProviderSpec[]>([]);
+  const [providersDirty, setProvidersDirty] = useState(false);
   const [modelConfig, setModelConfig] = useState<ModelConfig | null>(null);
   const [unlimitedBudget, setUnlimitedBudget] = useState(false);
   const [billing, setBilling] = useState<BillingSettings>({
@@ -102,6 +103,7 @@ export function SettingsView({
         api.getRemoteMonitor(),
       ]);
       setProviders(ms.providers ?? []);
+      setProvidersDirty(false);
       setModelConfig(ms.model_config);
       setUnlimitedBudget(Boolean(ms.unlimited_budget));
       if (ms.billing) setBilling(ms.billing);
@@ -119,8 +121,59 @@ export function SettingsView({
     void loadSettings();
   }, []);
 
+  function sanitizeBillingForProviders(
+    rawBilling: BillingSettings,
+    currentProviders: ProviderSpec[],
+  ): BillingSettings {
+    if (!rawBilling.prices) return rawBilling;
+    const offPeakEnabled = new Map<string, boolean>();
+    for (const p of currentProviders) {
+      for (const m of p.models) {
+        offPeakEnabled.set(`${p.id}/${m.id}`, Boolean(m.off_peak_pricing));
+      }
+    }
+    const nextPrices: NonNullable<BillingSettings['prices']> = {};
+    for (const [key, spec] of Object.entries(rawBilling.prices)) {
+      const enabled = offPeakEnabled.get(key);
+      if (enabled === false && spec.off_peak) {
+        nextPrices[key] = { ...spec, off_peak: null };
+      } else {
+        nextPrices[key] = spec;
+      }
+    }
+    return { ...rawBilling, prices: nextPrices };
+  }
+
   function handleProvidersChange(nextProviders: ProviderSpec[], meta?: ProviderChangeMeta) {
     setProviders(nextProviders);
+    setProvidersDirty(true);
+    if (meta?.kind === 'rename-provider') {
+      const prefix = `${meta.fromId}/`;
+      setBilling((prev) => {
+        if (!prev.prices) return prev;
+        let changed = false;
+        const nextPrices: NonNullable<BillingSettings['prices']> = {};
+        for (const [k, v] of Object.entries(prev.prices)) {
+          if (k.startsWith(prefix)) {
+            nextPrices[`${meta.toId}/${k.slice(prefix.length)}`] = v;
+            changed = true;
+          } else {
+            nextPrices[k] = v;
+          }
+        }
+        return changed ? { ...prev, prices: nextPrices } : prev;
+      });
+    } else if (meta?.kind === 'rename-model') {
+      const fromRef = `${meta.providerId}/${meta.fromModelId}`;
+      const toRef = `${meta.providerId}/${meta.toModelId}`;
+      setBilling((prev) => {
+        if (!prev.prices || !(fromRef in prev.prices) || fromRef === toRef) return prev;
+        const nextPrices = { ...prev.prices };
+        nextPrices[toRef] = nextPrices[fromRef];
+        delete nextPrices[fromRef];
+        return { ...prev, prices: nextPrices };
+      });
+    }
     if (!modelConfig || !meta) return;
 
     if (meta.kind === 'rename-provider') {
@@ -165,6 +218,7 @@ export function SettingsView({
 
   function addProvider() {
     const idx = providers.length + 1;
+    setProvidersDirty(true);
     setProviders([
       ...providers,
       {
@@ -178,6 +232,7 @@ export function SettingsView({
             context_window: 131072,
             max_output_tokens: 16384,
             reasoning_efforts: ['none'],
+            off_peak_pricing: false,
           },
         ],
       },
@@ -188,31 +243,49 @@ export function SettingsView({
     if (saving || !modelConfig) return;
     setSaving(true);
     try {
+      const effectiveBilling = sanitizeBillingForProviders(billing, providers);
+      const cleanProviders = providers.map(({ api_key_configured: _unused, ...rest }) => {
+        const out = { ...rest };
+        if (!out.api_key || !out.api_key.trim()) {
+          delete out.api_key;
+        }
+        return out;
+      });
       if (tab === 'providers' || tab === 'roles') {
-        const cleanProviders = providers.map(({ api_key_configured: _unused, ...rest }) => {
-          const out = { ...rest };
-          if (!out.api_key || !out.api_key.trim()) {
-            delete out.api_key;
-          }
-          return out;
-        });
         const saved = await api.saveModelSettings({
           providers: cleanProviders,
           model_config: modelConfig,
           unlimited_budget: unlimitedBudget,
-          billing,
+          billing: effectiveBilling,
           preferences,
         });
         setProviders(saved.providers ?? []);
+        setProvidersDirty(false);
         setModelConfig(saved.model_config);
+        if (saved.billing) setBilling(saved.billing);
         onNotify('success', t('settings.savedModels'));
       } else if (tab === 'billing') {
-        const saved = await api.saveBillingSettings({
-          unlimited_budget: unlimitedBudget,
-          billing,
-        });
-        setBilling(saved.billing);
-        setUnlimitedBudget(saved.unlimited_budget);
+        if (providersDirty) {
+          const saved = await api.saveModelSettings({
+            providers: cleanProviders,
+            model_config: modelConfig,
+            unlimited_budget: unlimitedBudget,
+            billing: effectiveBilling,
+            preferences,
+          });
+          setProviders(saved.providers ?? []);
+          setProvidersDirty(false);
+          setModelConfig(saved.model_config);
+          if (saved.billing) setBilling(saved.billing);
+          setUnlimitedBudget(Boolean(saved.unlimited_budget));
+        } else {
+          const saved = await api.saveBillingSettings({
+            unlimited_budget: unlimitedBudget,
+            billing: effectiveBilling,
+          });
+          setBilling(saved.billing);
+          setUnlimitedBudget(saved.unlimited_budget);
+        }
         onNotify('success', t('settings.savedBilling'));
       } else {
         const saved = await api.savePreferences(preferences);

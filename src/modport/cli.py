@@ -239,9 +239,35 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
     @click.option("--output", required=True)
     @click.option("--revision", required=True)
     @click.option("--index-output", default=None)
+    @click.option("--overview-output", default=None)
+    @click.option("--codemod-output", default=None)
+    @click.option("--conflicts-output", default=None)
+    @click.option("--merge-submissions", is_flag=True)
     @click.pass_context
-    def wiki_build_pack(ctx: click.Context, library: str, output: str, revision: str, index_output: str | None) -> None:
-        _record_ns(ctx, command="wiki", wiki_command="build-pack", library=library, output=output, revision=revision, index_output=index_output)
+    def wiki_build_pack(
+        ctx: click.Context,
+        library: str,
+        output: str,
+        revision: str,
+        index_output: str | None,
+        overview_output: str | None,
+        codemod_output: str | None,
+        conflicts_output: str | None,
+        merge_submissions: bool,
+    ) -> None:
+        _record_ns(
+            ctx,
+            command="wiki",
+            wiki_command="build-pack",
+            library=library,
+            output=output,
+            revision=revision,
+            index_output=index_output,
+            overview_output=overview_output,
+            codemod_output=codemod_output,
+            conflicts_output=conflicts_output,
+            merge_submissions=merge_submissions,
+        )
 
     @wiki.command("drafts", context_settings=ctx_settings)
     @_lang_option(language)
@@ -263,6 +289,30 @@ def _build_cli(language: str = "en") -> _LocalizedGroup:
     @click.pass_context
     def wiki_export_draft(ctx: click.Context, id: str, output: str) -> None:
         _record_ns(ctx, command="wiki", wiki_command="export-draft", id=id, output=output)
+
+    @wiki.command("harvest-inbox", context_settings=ctx_settings)
+    @_lang_option(language)
+    @click.option("--library", required=True)
+    @click.option("--worker-url", default=None)
+    @click.option("--token-env", default="MODPORT_WIKI_HARVEST_TOKEN")
+    @click.option("--ack", is_flag=True)
+    @click.pass_context
+    def wiki_harvest_inbox(
+        ctx: click.Context,
+        library: str,
+        worker_url: str | None,
+        token_env: str,
+        ack: bool,
+    ) -> None:
+        _record_ns(
+            ctx,
+            command="wiki",
+            wiki_command="harvest-inbox",
+            library=library,
+            worker_url=worker_url,
+            token_env=token_env,
+            ack=ack,
+        )
 
     # --- models ---
     @root.group("models", help=cli_i18n.translate("help.models", language), context_settings=ctx_settings)
@@ -721,18 +771,40 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "wiki":
             from .user_paths import data_root
             from .wiki_contributions import ContributionStore
-            from .wiki_knowledge import build_pack, export_run_findings, import_pack, refresh_cache
+            from .wiki_knowledge import (
+                build_pack,
+                export_run_findings,
+                harvest_worker_inbox,
+                import_pack,
+                refresh_cache,
+            )
 
             if args.wiki_command == "update":
                 outcome = refresh_cache(revision=args.revision)
             elif args.wiki_command == "build-pack":
-                outcome = build_pack(args.library, args.output, revision=args.revision, index_output=args.index_output)
+                outcome = build_pack(
+                    args.library,
+                    args.output,
+                    revision=args.revision,
+                    index_output=getattr(args, "index_output", None),
+                    overview_output=getattr(args, "overview_output", None),
+                    codemod_output=getattr(args, "codemod_output", None),
+                    conflicts_output=getattr(args, "conflicts_output", None),
+                    merge_submissions=bool(getattr(args, "merge_submissions", False)),
+                )
             elif args.wiki_command == "import-pack":
                 outcome = import_pack(args.file)
             elif args.wiki_command == "export":
                 outcome = export_run_findings(Path(args.run_dir))
             elif args.wiki_command == "export-draft":
                 outcome = ContributionStore(data_root()).export(args.id, args.output)
+            elif args.wiki_command == "harvest-inbox":
+                outcome = harvest_worker_inbox(
+                    args.library,
+                    worker_url=getattr(args, "worker_url", None),
+                    token_env=getattr(args, "token_env", "MODPORT_WIKI_HARVEST_TOKEN"),
+                    ack=bool(getattr(args, "ack", False)),
+                )
             else:
                 outcome = {"drafts": ContributionStore(data_root()).list_drafts()}
             print(json.dumps(outcome, ensure_ascii=False, indent=2))

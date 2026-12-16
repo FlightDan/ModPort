@@ -1,4 +1,10 @@
-import type { LocalJavaSelection, LocalSourceSelection, RunDetail, UpdateStatus } from './types';
+import type {
+  LocalInstancesSelection,
+  LocalJavaSelection,
+  LocalSourceSelection,
+  RunDetail,
+  UpdateStatus,
+} from './types';
 
 export interface SseSubscriptionHandlers {
   onSnapshot: (detail: RunDetail) => void;
@@ -13,6 +19,7 @@ export interface PlatformBridge {
   setLanguage(lang: 'zh-CN' | 'en'): Promise<'zh-CN' | 'en'>;
   selectSourceDirectory(): Promise<LocalSourceSelection>;
   selectJavaDirectory(): Promise<LocalJavaSelection>;
+  selectInstancesDirectory(): Promise<LocalInstancesSelection>;
   openJavaDownloadPage(mirror?: 'tuna' | 'adoptium'): Promise<{ opened: boolean }>;
   openWorkspace(instanceId: string): Promise<{ opened: boolean }>;
   openArtifacts(instanceId: string): Promise<{ opened: boolean }>;
@@ -178,6 +185,12 @@ class TauriTransport implements PlatformBridge {
     });
   }
 
+  async selectInstancesDirectory(): Promise<LocalInstancesSelection> {
+    return this.invoke<LocalInstancesSelection>('modport_select_instances_directory', {
+      language: activeLanguage,
+    });
+  }
+
   async openJavaDownloadPage(mirror?: 'tuna' | 'adoptium'): Promise<{ opened: boolean }> {
     return this.invoke<{ opened: boolean }>('modport_open_java_download_page', {
       mirror: mirror ?? null,
@@ -307,6 +320,10 @@ class BrowserTransport implements PlatformBridge {
 
   async selectJavaDirectory(): Promise<LocalJavaSelection> {
     throw new ApiError('Local JDK folder selection requires the ModPort desktop app.');
+  }
+
+  async selectInstancesDirectory(): Promise<LocalInstancesSelection> {
+    throw new ApiError('Instances folder selection requires the ModPort desktop app.');
   }
 
   async openJavaDownloadPage(mirror?: 'tuna' | 'adoptium'): Promise<{ opened: boolean }> {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping
 import os
 from pathlib import Path
@@ -15,11 +16,14 @@ from urllib.parse import quote
 from ..desktop_i18n import localize_run_display
 from ..desktop_state import (
     ALLOWED_RUN_ARTIFACTS,
+    CHAT_ATTACHMENT_ID,
     INSTANCE_ID,
     TERMINAL,
     _read_delivery_summary,
     _read_graph_and_live_readonly,
     group_for_stage,
+    parse_message_attachments,
+    read_chat_attachment_bytes,
     read_json,
 )
 from ..telemetry import redact
@@ -180,9 +184,17 @@ def _read_desktop_metadata_readonly(
             ).fetchone()
             msg_count = int(stat_row["cnt"]) if stat_row and stat_row["cnt"] else 0
             last_msg_at = float(stat_row["latest"]) if stat_row and stat_row["latest"] is not None else None
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            select_cols = ["id", "content", "created", "state", "reply", "error"]
+            for opt_col in ("attachments_json", "error_code", "error_model", "thread_id"):
+                if opt_col in cols:
+                    select_cols.append(opt_col)
             rows = conn.execute(
-                "SELECT id, content, created, state, reply, error FROM messages "
-                "WHERE instance = ? ORDER BY created DESC LIMIT 50",
+                f"SELECT {', '.join(select_cols)} FROM messages "
+                "WHERE instance = ? ORDER BY created DESC LIMIT 200",
                 (inst_id,),
             ).fetchall()
         finally:
@@ -192,9 +204,13 @@ def _read_desktop_metadata_readonly(
 
     messages: list[dict[str, Any]] = []
     for row in reversed(rows):
+        row_keys = set(row.keys())
         user_text = redact(str(row["content"] or ""))[:12000]
         if redact_paths:
             user_text = _redact_artifact_paths(user_text)
+        attachments = parse_message_attachments(row["attachments_json"]) if "attachments_json" in row_keys else []
+        raw_tid = row["thread_id"] if "thread_id" in row_keys else None
+        tid = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else "default"
         messages.append(
             {
                 "id": str(row["id"]),
@@ -202,6 +218,8 @@ def _read_desktop_metadata_readonly(
                 "content": user_text,
                 "state": str(row["state"] or "unknown"),
                 "created": row["created"],
+                "thread_id": tid,
+                "attachments": attachments,
             }
         )
         reply_raw = row["reply"] or row["error"]
@@ -209,16 +227,43 @@ def _read_desktop_metadata_readonly(
             reply_text = redact(str(reply_raw))[:24000]
             if redact_paths:
                 reply_text = _redact_artifact_paths(reply_text)
-            messages.append(
-                {
-                    "id": str(row["id"]) + ".reply",
-                    "role": "supervisor",
-                    "content": reply_text,
-                    "state": str(row["state"] or "unknown"),
-                    "created": row["created"],
-                }
-            )
+            sup_msg: dict[str, Any] = {
+                "id": str(row["id"]) + ".reply",
+                "role": "supervisor",
+                "content": reply_text,
+                "state": str(row["state"] or "unknown"),
+                "created": row["created"],
+                "thread_id": tid,
+            }
+            if "error_code" in row_keys and row["error_code"]:
+                sup_msg["error_code"] = str(row["error_code"])
+            if "error_model" in row_keys and row["error_model"]:
+                sup_msg["error_model"] = str(row["error_model"])
+            messages.append(sup_msg)
     return project_name, messages, msg_count, last_msg_at
+
+
+def read_chat_attachment_safe(run_path: Path, attachment_id: str) -> dict[str, Any]:
+    """Read-only viewer for chat image attachments belonging to a run."""
+    if not isinstance(attachment_id, str) or not CHAT_ATTACHMENT_ID.fullmatch(attachment_id):
+        raise KeyError("unknown chat attachment")
+    _, messages, _, _ = _read_desktop_metadata_readonly(run_path, redact_paths=True)
+    matched: dict[str, Any] | None = None
+    for msg in messages:
+        for att in msg.get("attachments") or ():
+            if isinstance(att, Mapping) and att.get("id") == attachment_id:
+                matched = dict(att)
+                break
+        if matched is not None:
+            break
+    if matched is None:
+        raise KeyError("chat attachment not found")
+    raw, meta = read_chat_attachment_bytes(run_path, attachment_id, expected_meta=matched)
+    encoded = base64.b64encode(raw).decode("ascii")
+    return {
+        **meta,
+        "data_url": f"data:{meta['mime_type']};base64,{encoded}",
+    }
 
 
 def _normalize_stage_state(state: str) -> str:
@@ -297,6 +342,7 @@ def signature_of_run_detail(detail: Mapping[str, Any]) -> tuple[Any, ...]:
     budget = detail.get("budget") if isinstance(detail.get("budget"), Mapping) else {}
     unblock = detail.get("unblock_action") if isinstance(detail.get("unblock_action"), Mapping) else {}
     driver = detail.get("driver_health") if isinstance(detail.get("driver_health"), Mapping) else {}
+    bootstrap = detail.get("bootstrap") if isinstance(detail.get("bootstrap"), Mapping) else {}
     stages = detail.get("stages") if isinstance(detail.get("stages"), Mapping) else {}
     stage_sig = tuple(
         (
@@ -317,6 +363,7 @@ def signature_of_run_detail(detail: Mapping[str, Any]) -> tuple[Any, ...]:
         for n in graph
         if isinstance(n, Mapping)
     )
+    supervisor = detail.get("supervisor") if isinstance(detail.get("supervisor"), Mapping) else {}
     return (
         detail.get("status") or detail.get("state"),
         detail.get("sdk_state"),
@@ -327,9 +374,13 @@ def signature_of_run_detail(detail: Mapping[str, Any]) -> tuple[Any, ...]:
         detail.get("notice"),
         detail.get("error"),
         budget.get("used_tokens"),
+        bool(supervisor.get("busy")),
         len(messages) if isinstance(messages, list) else 0,
         last_msg.get("id") if isinstance(last_msg, Mapping) else None,
         last_msg.get("state") if isinstance(last_msg, Mapping) else None,
+        last_msg.get("thread_id") if isinstance(last_msg, Mapping) else None,
+        last_msg.get("error_code") if isinstance(last_msg, Mapping) else None,
+        len(last_msg.get("attachments") or ()) if isinstance(last_msg, Mapping) else 0,
         len(live) if isinstance(live, list) else 0,
         live[0].get("id") if isinstance(live, list) and live and isinstance(live[0], Mapping) else None,
         live[0].get("state") if isinstance(live, list) and live and isinstance(live[0], Mapping) else None,
@@ -339,6 +390,10 @@ def signature_of_run_detail(detail: Mapping[str, Any]) -> tuple[Any, ...]:
         unblock.get("block_kind"),
         driver.get("status"),
         driver.get("lease_held"),
+        bootstrap.get("active"),
+        bootstrap.get("phase"),
+        bootstrap.get("revision"),
+        bootstrap.get("error"),
         stage_sig,
         graph_sig,
     )
@@ -372,6 +427,9 @@ class DesktopProjectionProvider:
 
     def read_artifact(self, run_id: str, filename: str) -> dict[str, Any]:
         return self.application.state.read_run_artifact(run_id, filename)
+
+    def read_chat_attachment(self, run_id: str, attachment_id: str) -> dict[str, Any]:
+        return self.application.state.read_chat_attachment(run_id, attachment_id)
 
     def submit_rework(
         self,
@@ -586,6 +644,16 @@ class StandaloneProjectionProvider:
         if run_path is None:
             raise KeyError(run_id)
         return read_run_artifact_safe(run_path, filename, redact_paths=True)
+
+    def read_chat_attachment(self, run_id: str, attachment_id: str) -> dict[str, Any]:
+        if not self._is_real_store:
+            if hasattr(self.store, "read_chat_attachment"):
+                return self.store.read_chat_attachment(run_id, attachment_id)
+            raise KeyError("chat attachment not found")
+        run_path = self._discover_path(run_id)
+        if run_path is None:
+            raise KeyError(run_id)
+        return read_chat_attachment_safe(run_path, attachment_id)
 
     def submit_rework(
         self,

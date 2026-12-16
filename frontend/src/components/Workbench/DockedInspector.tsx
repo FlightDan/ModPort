@@ -2,7 +2,12 @@ import { ArrowRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Capabilities, LiveEvent, RunDetail } from '../../api/types';
 import { formatClock } from '../../lib/format';
-import { extractMixinDiff, isFaultState, type WorkbenchTask } from '../../lib/stageMap';
+import {
+  BOOTSTRAP_NODE0_ID,
+  extractMixinDiff,
+  isFaultState,
+  type WorkbenchTask,
+} from '../../lib/stageMap';
 import { Button, StatusPill, cn } from '../ui/Primitives';
 
 const KNOWN_ALLOWLISTED_ARTIFACTS = new Set([
@@ -72,6 +77,8 @@ export function DockedInspector({
   const pillTone = fault ? 'oxide' : task.state === 'running' ? 'patina' : 'neutral';
   const statusText = t(`status.${task.state}`, { defaultValue: task.state });
 
+  const isBootstrapTask = task.id === BOOTSTRAP_NODE0_ID;
+  const bootstrapLogs = isBootstrapTask ? (run.bootstrap?.logs ?? []) : [];
   const allEvents: LiveEvent[] = run.live_events ?? [];
   const relatedEvents = allEvents.filter(
     (ev) =>
@@ -196,10 +203,52 @@ export function DockedInspector({
 
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between text-[11.5px] text-ink-muted">
-                <span>{t('inspector.recentInvocations')}</span>
-                <span className="font-mono">{t('inspector.eventCount', { count: shownEvents.length })}</span>
+                <span>
+                  {isBootstrapTask
+                    ? t('bootstrapStage.consoleHeading')
+                    : t('inspector.recentInvocations')}
+                </span>
+                <span className="font-mono">
+                  {t('inspector.eventCount', {
+                    count: isBootstrapTask ? bootstrapLogs.length : shownEvents.length,
+                  })}
+                </span>
               </div>
-              {shownEvents.length === 0 ? (
+              {isBootstrapTask ? (
+                bootstrapLogs.length === 0 ? (
+                  <div className="rounded-[4px] border border-rule bg-bench px-3 py-2.5 text-[12px] text-ink-muted">
+                    {t('bootstrapStage.waitingOutput')}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1.5">
+                    {bootstrapLogs.slice(-8).map((entry) => (
+                      <div
+                        key={entry.seq}
+                        className={cn(
+                          'flex items-start justify-between gap-2 rounded-[4px] border px-2.5 py-2 text-[11.5px]',
+                          entry.level === 'error'
+                            ? 'border-oxide-rule bg-oxide-tint'
+                            : entry.level === 'success'
+                              ? 'border-patina-rule bg-patina-tint'
+                              : 'border-rule bg-bench',
+                        )}
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span className="rounded-[3px] border border-rule bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary shrink-0">
+                            {entry.step}
+                          </span>
+                          <span className="font-mono text-ink-primary break-words">
+                            {entry.text}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] text-ink-muted shrink-0 tabular-nums">
+                          {formatClock(entry.timestamp)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : shownEvents.length === 0 ? (
                 <div className="rounded-[4px] border border-rule bg-bench px-3 py-2.5 text-[12px] text-ink-muted">
                   {t('inspector.noEvents')}
                 </div>
@@ -288,7 +337,7 @@ export function DockedInspector({
                 : t('inspector.viewHistoryInSession')}
             </Button>
           )}
-          {capabilities.rework_run && (
+          {capabilities.rework_run && !isBootstrapTask && (
             <Button size="sm" variant="primary" onClick={() => onOpenRework(task)}>
               {t('inspector.submitTargetedRework')}
             </Button>

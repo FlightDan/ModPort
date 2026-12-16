@@ -464,7 +464,7 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
     handoff_changed_paths: list[str] = []
     with TemporaryDirectory(prefix="modport-src-import-") as tmp:
         stage_repo = Path(tmp) / "checkout"
-        clone_cmd = ["git", "clone", *(["--no-checkout"] if request.get("source_snapshot") is True else []), clone_source, str(stage_repo)]
+        clone_cmd = ["git", "-c", "core.longpaths=true", "clone", *(["--no-checkout"] if request.get("source_snapshot") is True else []), clone_source, str(stage_repo)]
         clone_res = _exec(
             clone_cmd,
             cwd=root, log=root / "logs" / "source-clone.log", timeout=900, env=git_env, cancel_check=ctx._cancel_check,
@@ -479,7 +479,7 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
         checkout_rev = str(handoff["source"]["target_commit"]) if handoff is not None else revision
         commit = _resolve_source_commit(stage_repo, checkout_rev, from_handoff=handoff is not None, root=root, git_env=git_env)
         co_res = _exec(
-            ["git", "-C", str(stage_repo), "checkout", "--detach", commit],
+            ["git", "-c", "core.longpaths=true", "-C", str(stage_repo), "checkout", "--detach", commit],
             cwd=root, log=root / "logs" / "source-checkout.log", timeout=120, env=git_env,
         )
         if co_res.returncode:

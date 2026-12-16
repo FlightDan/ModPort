@@ -690,6 +690,31 @@ class JavaDiscoveryAndInstallerTests(unittest.TestCase):
             app.java_installer.shutdown()
             app.remote_monitor.stop()
 
+    def test_windows_short_jdks_dir_and_custom_instances_marker_discovery(self):
+        from modport.java_installer import managed_jdks_dir
+
+        with patch("modport.java_installer.sys.platform", "win32"):
+            self.assertEqual(managed_jdks_dir(self.data_root), self.data_root / "jdks")
+        managed_jdk = _write_fake_jdk(self.data_root / "jdks" / "temurin-21", 21)
+        custom_instances = self.base / "short-instances"
+        custom_run = custom_instances / "desktop-abcdef0123456789abcdef0123456789"
+        custom_run.mkdir(parents=True)
+        (custom_run / "desktop-instance.json").write_text(
+            json.dumps({"id": custom_run.name, "application_root": str(self.data_root)}),
+            encoding="utf-8",
+        )
+        found = discover_java_runtime(
+            custom_run,
+            which_fn=lambda _: None,
+            home_dir=self.home_dir,
+            include_system_dirs=False,
+            environ={},
+        )
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.java_home, managed_jdk.resolve())
+        self.assertEqual(found.source, "modport")
+
 
 if __name__ == "__main__":
     unittest.main()

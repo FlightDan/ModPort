@@ -81,9 +81,18 @@ def _git(cwd: Path | None, *args: str) -> str:
             "GIT_OPTIONAL_LOCKS": "0",
         }
     )
-    command = ["git", *(["-C", str(cwd)] if cwd is not None else []), *args]
+    command = ["git", "-c", "core.longpaths=true", *(["-C", str(cwd)] if cwd is not None else []), *args]
+    run_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
     result = subprocess.run(
-        command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False
+        command,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=120,
+        check=False,
+        **run_extra,
     )
     if result.returncode:
         raise ValueError(f"git operation failed: {args[0]}")

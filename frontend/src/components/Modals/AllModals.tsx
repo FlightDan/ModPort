@@ -1,20 +1,18 @@
-import { Copy, ExternalLink, RefreshCw } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { CheckCircle2, Copy, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { api } from '../../api/client';
-import { getBridge } from '../../api/transport';
 import type {
-  GitHubLoginResponse,
-  GitHubStatusResponse,
   ModelConfig,
   ModelSelection,
   ProviderSpec,
   RunArtifactResponse,
   RunDetail,
+  WikiDistillSessionResponse,
   WikiDraftDetail,
   WikiDraftSummary,
 } from '../../api/types';
-import { generateUuidHex, safeContributionUrl } from '../../lib/format';
+import { generateUuidHex } from '../../lib/format';
 import {
   buildModelCatalog,
   canonicalizeModelId,
@@ -22,7 +20,7 @@ import {
   findCatalogEntry,
   isValidSelectionBase,
 } from '../../lib/modelSettings';
-import { Button, FoundryModal, Input, Select, StatusPill, Textarea, cn } from '../ui/Primitives';
+import { Button, FoundryModal, Select, StatusPill, Textarea, cn } from '../ui/Primitives';
 
 /* 1. Rework Modal */
 export function ReworkModal({
@@ -143,15 +141,17 @@ export function ReworkModal({
           )}
         </div>
 
-        <label className="flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer">
-          <input
-            type="checkbox"
-            checked={resumeOnly}
-            onChange={(e) => setResumeOnly(e.target.checked)}
-            className="accent-patina"
-          />
-          <span>{t('modals.reworkResumeOnly')}</span>
-        </label>
+        {run?.status !== 'succeeded' && (
+          <label className="flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer">
+            <input
+              type="checkbox"
+              checked={resumeOnly}
+              onChange={(e) => setResumeOnly(e.target.checked)}
+              className="accent-patina"
+            />
+            <span>{t('modals.reworkResumeOnly')}</span>
+          </label>
+        )}
 
         <div className="flex flex-col gap-1.5">
           <label htmlFor="rework-instructions" className="text-[12px] font-medium text-ink-secondary">
@@ -434,87 +434,64 @@ export function StageOverridesModal({
   );
 }
 
-/* 5. Community Wiki Research Contributions Modal */
+/* 5. Community Wiki Dual-Pane Distillation & Pure-JSON Contribution Modal */
 export function WikiModal({
   open,
   onOpenChange,
   onNotify,
+  activeRunId = null,
+  autoDistillNonce = 0,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onNotify: (kind: 'info' | 'success' | 'error' | 'warning', text: string) => void;
+  activeRunId?: string | null;
+  autoDistillNonce?: number;
 }) {
   const { t } = useTranslation();
-  const [ghStatus, setGhStatus] = useState<GitHubStatusResponse | null>(null);
-  const [ghLogin, setGhLogin] = useState<GitHubLoginResponse | null>(null);
+  const [session, setSession] = useState<WikiDistillSessionResponse | null>(null);
   const [drafts, setDrafts] = useState<WikiDraftSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<WikiDraftDetail | null>(null);
-  const [editTitle, setEditTitle] = useState('');
-  const [editBody, setEditBody] = useState('');
-  const [editContent, setEditContent] = useState('');
   const [busy, setBusy] = useState(false);
+  const handledNonceRef = useRef(0);
 
-  async function loadAll() {
+  async function loadDrafts() {
     try {
-      const [status, list] = await Promise.all([api.githubStatus(), api.listWikiDrafts()]);
-      setGhStatus(status);
+      const list = await api.listWikiDrafts();
       setDrafts(list.drafts ?? []);
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : String(err));
+    } catch {
+      // Keep current drafts view on transient poll failures
     }
   }
-
-  useEffect(() => {
-    if (open) void loadAll();
-  }, [open]);
 
   async function selectDraft(id: string) {
     setSelectedId(id);
     try {
       const d = await api.getWikiDraft(id);
       setDetail(d);
-      setEditTitle(d.title || '');
-      setEditBody(d.body || '');
-      setEditContent(d.content || '');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
     }
   }
 
-  async function handleStartLogin() {
-    try {
-      const res = await api.githubStartLogin();
-      setGhLogin(res);
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : String(err));
+  async function handleStartDistill(forceRestart = false) {
+    if (!activeRunId) {
+      onNotify('warning', t('modals.wikiNoActiveRun'));
+      return;
     }
-  }
-
-  async function handlePollLogin() {
-    try {
-      const res = await api.githubLoginStatus();
-      setGhLogin(res);
-      if (res.state === 'authenticated') {
-        await loadAll();
-      }
-    } catch {
-      // Ignore poll errors
-    }
-  }
-
-  async function handleSaveDraft() {
-    if (!selectedId || busy) return;
     setBusy(true);
     try {
-      const saved = await api.updateWikiDraft(selectedId, {
-        title: editTitle,
-        body: editBody,
-        content: editContent,
+      const started = await api.startWikiDistill({
+        instance_id: activeRunId,
+        force_restart: forceRestart,
       });
-      setDetail(saved);
-      onNotify('success', t('modals.wikiSaved'));
-      await loadAll();
+      setSession(started);
+      if (started.draft_id) {
+        setSelectedId(started.draft_id);
+        setDetail(null);
+      }
+      await loadDrafts();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -522,14 +499,116 @@ export function WikiModal({
     }
   }
 
-  async function handleSubmitPr() {
-    if (!selectedId || !ghStatus?.login || busy) return;
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    async function init() {
+      if (autoDistillNonce > handledNonceRef.current && activeRunId) {
+        handledNonceRef.current = autoDistillNonce;
+        await handleStartDistill(false);
+        return;
+      }
+      try {
+        const [latest, list] = await Promise.all([api.getLatestWikiDistill(), api.listWikiDrafts()]);
+        if (cancelled) return;
+        setSession(latest);
+        const rows = list.drafts ?? [];
+        setDrafts(rows);
+        if (latest.draft_id) {
+          setSelectedId(latest.draft_id);
+        } else if (rows.length > 0 && !selectedId) {
+          await selectDraft(rows[0].id);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          onNotify('error', err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, autoDistillNonce, activeRunId]);
+
+  useEffect(() => {
+    if (!open || session?.state !== 'running' || !session.session_id) return;
+    const sid = session.session_id;
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.getWikiDistillSession(sid);
+        setSession(next);
+        if (next.state !== 'running') {
+          if (next.draft_id) {
+            setSelectedId(next.draft_id);
+            setDetail(null);
+          }
+          await loadDrafts();
+        }
+      } catch {
+        // Ignore transient poll glitches
+      }
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [open, session?.state, session?.session_id]);
+
+  const usingSessionDraft = Boolean(
+    session?.draft_id && (!selectedId || selectedId === session.draft_id) && !detail,
+  );
+  const activeDraftId = usingSessionDraft ? session?.draft_id ?? null : detail?.id ?? selectedId;
+  const activeJsonContent = usingSessionDraft
+    ? session?.json_content ?? ''
+    : detail?.content ?? (session?.draft_id === selectedId ? session?.json_content ?? '' : '');
+  const activeStatus = usingSessionDraft
+    ? session?.submission_status ?? 'draft'
+    : detail?.status ?? 'draft';
+  const activeReceipt = usingSessionDraft
+    ? session?.receipt_id ?? null
+    : detail?.receipt_id ?? null;
+
+  let codemodCount = session?.codemod_count ?? 0;
+  let entryCount = session?.entry_count ?? 0;
+  if (!usingSessionDraft && activeJsonContent) {
+    try {
+      const parsed = JSON.parse(activeJsonContent) as {
+        codemod_rules?: unknown[];
+        entries?: unknown[];
+      };
+      codemodCount = Array.isArray(parsed.codemod_rules) ? parsed.codemod_rules.length : 0;
+      entryCount = Array.isArray(parsed.entries) ? parsed.entries.length : 0;
+    } catch {
+      // Keep previous counts
+    }
+  }
+
+  async function handleCopyJson() {
+    if (!activeJsonContent) return;
+    try {
+      await navigator.clipboard.writeText(activeJsonContent);
+      onNotify('success', t('modals.wikiCopiedJson'));
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleSubmitPureJson() {
+    if (!activeDraftId || busy) return;
     setBusy(true);
     try {
-      await api.submitWikiDraft(selectedId, ghStatus.login);
-      onNotify('success', t('modals.wikiSubmitted'));
-      await loadAll();
-      await selectDraft(selectedId);
+      const res = await api.submitWikiDraftJson(activeDraftId);
+      if (res.status === 'submitted') {
+        onNotify('success', t('modals.wikiSubmitted'));
+      } else {
+        onNotify('info', t('modals.wikiQueuedLocal'));
+      }
+      if (session?.session_id) {
+        const refreshed = await api.getWikiDistillSession(session.session_id);
+        setSession(refreshed);
+      }
+      if (detail && detail.id === activeDraftId) {
+        await selectDraft(activeDraftId);
+      }
+      await loadDrafts();
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -549,8 +628,23 @@ export function WikiModal({
     }
   }
 
-  const safeDeviceUrl = safeContributionUrl(ghLogin?.verification_url);
-  const safePrUrl = safeContributionUrl(detail?.pr_url);
+  const sessionState = session?.state ?? 'idle';
+  const sessionTone: 'patina' | 'oxide' | 'brass' | 'neutral' =
+    sessionState === 'completed'
+      ? 'patina'
+      : sessionState === 'failed'
+        ? 'oxide'
+        : sessionState === 'running'
+          ? 'brass'
+          : 'neutral';
+  const sessionLabel =
+    sessionState === 'running'
+      ? t('modals.wikiSessionRunning')
+      : sessionState === 'completed'
+        ? t('modals.wikiSessionCompleted')
+        : sessionState === 'failed'
+          ? t('modals.wikiSessionFailed')
+          : t('modals.wikiSessionIdle');
 
   return (
     <FoundryModal
@@ -558,7 +652,7 @@ export function WikiModal({
       onOpenChange={onOpenChange}
       title={t('modals.wikiTitle')}
       description={t('modals.wikiDesc')}
-      maxWidthClass="max-w-[820px]"
+      maxWidthClass="max-w-[960px]"
       footer={
         <>
           <Button size="sm" disabled={busy} onClick={() => void handleUpdateLocalWiki()}>
@@ -571,119 +665,177 @@ export function WikiModal({
         </>
       }
     >
-      <div className="flex flex-col gap-4">
-        <div className="rounded-[6px] border border-rule bg-canvas p-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="text-[12px] font-semibold text-ink-primary">{t('modals.wikiGithubAccount')}</div>
-            <div className="mt-0.5 text-[12px] text-ink-secondary">
-              {ghStatus?.authenticated && ghStatus.login
-                ? t('modals.wikiSignedIn', { login: ghStatus.login })
-                : ghStatus?.error || t('modals.wikiNotSignedIn')}
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!ghStatus?.authenticated && ghStatus?.available && (
-              <Button size="sm" onClick={() => void handleStartLogin()}>
-                {t('modals.wikiSignIn')}
-              </Button>
-            )}
-            {ghLogin?.user_code && (
-              <span className="rounded-[4px] border border-patina-rule bg-patina-tint px-2.5 py-1 font-mono text-[12px] font-bold text-patina">
-                {ghLogin.user_code}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+        {/* LEFT PANE: Live Extraction Session */}
+        <section
+          data-testid="wiki-session-pane"
+          className="rounded-[6px] border border-rule bg-canvas p-3.5 flex flex-col gap-3 min-h-[380px]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule pb-2.5">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 text-patina shrink-0" />
+              <span className="text-[12.5px] font-semibold text-ink-primary">
+                {t('modals.wikiSessionPaneTitle')}
               </span>
-            )}
-            {safeDeviceUrl && (
+              <StatusPill tone={sessionTone} dot pulse={sessionState === 'running'}>
+                {sessionLabel}
+              </StatusPill>
+            </div>
+            {activeRunId && (
               <Button
                 size="sm"
-                variant="primary"
-                onClick={() => void getBridge().openContributionLink(safeDeviceUrl)}
+                disabled={busy || sessionState === 'running'}
+                onClick={() => void handleStartDistill(sessionState === 'completed' || sessionState === 'failed')}
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                {t('modals.wikiOpenDevice')}
-              </Button>
-            )}
-            {ghLogin?.state === 'waiting' && (
-              <Button size="sm" onClick={() => void handlePollLogin()}>
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className={cn('h-3 w-3', sessionState === 'running' && 'animate-spin')} />
+                {sessionState === 'completed' || sessionState === 'failed'
+                  ? t('modals.wikiRestartDistill')
+                  : t('modals.wikiStartDistill')}
               </Button>
             )}
           </div>
-        </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] gap-4">
-          <div className="flex flex-col gap-2">
-            <div className="text-[12px] font-medium text-ink-secondary">{t('modals.wikiDrafts')}</div>
-            {drafts.length === 0 ? (
-              <div className="rounded-[4px] border border-rule bg-canvas p-3 text-[12px] text-ink-muted">
-                {t('modals.wikiNoDrafts')}
+          <div className="flex-1 overflow-y-auto rounded-[4px] border border-rule bg-bench p-3 font-mono text-[11.5px] leading-relaxed">
+            {(session?.events?.length ?? 0) === 0 ? (
+              <div className="text-ink-muted font-sans text-[12px]">
+                {activeRunId ? t('modals.wikiSessionEmpty') : t('modals.wikiNoActiveRun')}
               </div>
             ) : (
-              <div className="flex flex-col gap-1.5">
+              <ol className="flex flex-col gap-2">
+                {session!.events!.map((ev) => (
+                  <li key={ev.seq} className="flex items-start gap-2 text-ink-secondary">
+                    <span className="text-patina font-semibold shrink-0">
+                      [{String(ev.seq).padStart(2, '0')}]
+                    </span>
+                    <span
+                      className={cn(
+                        'break-words',
+                        ev.phase === 'failed'
+                          ? 'text-oxide-text'
+                          : ev.phase === 'completed'
+                            ? 'text-ink-primary font-medium'
+                            : 'text-ink-secondary',
+                      )}
+                    >
+                      {ev.message}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+
+          {drafts.length > 0 && (
+            <div className="flex flex-col gap-1.5 pt-1 border-t border-rule">
+              <div className="text-[11px] font-medium text-ink-muted">
+                {t('modals.wikiHistoryLabel')}
+              </div>
+              <div className="flex flex-col gap-1 max-h-[108px] overflow-y-auto">
                 {drafts.map((d) => (
                   <button
                     key={d.id}
                     type="button"
                     onClick={() => void selectDraft(d.id)}
-                    className={`rounded-[4px] border p-2.5 text-left text-[12px] ${
-                      selectedId === d.id
+                    className={cn(
+                      'rounded-[4px] border px-2.5 py-1.5 text-left text-[11.5px] flex items-center justify-between gap-2',
+                      activeDraftId === d.id
                         ? 'border-patina-rule bg-patina-tint text-ink-primary'
-                        : 'border-rule bg-canvas text-ink-secondary hover:border-rule-strong'
-                    }`}
+                        : 'border-rule bg-bench text-ink-secondary hover:border-rule-strong',
+                    )}
                   >
-                    <div className="font-medium truncate">{d.title || d.id}</div>
-                    <div className="mt-0.5 font-mono text-[11px] text-ink-muted">
+                    <span className="truncate font-medium">{d.title || d.id}</span>
+                    <span className="font-mono text-[10.5px] text-ink-muted shrink-0">
                       {d.status || 'draft'}
-                    </div>
+                    </span>
                   </button>
                 ))}
               </div>
+            </div>
+          )}
+        </section>
+
+        {/* RIGHT PANE: Extraction Scope, Zero-User-Data Guarantee & Pure JSON Submit */}
+        <section
+          data-testid="wiki-privacy-json-pane"
+          className="rounded-[6px] border border-rule bg-canvas p-3.5 flex flex-col gap-3 min-h-[380px]"
+        >
+          <div className="rounded-[5px] border border-patina-rule bg-patina-tint/40 p-3 flex flex-col gap-2">
+            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-patina">
+              <ShieldCheck className="h-4 w-4 shrink-0" />
+              <span>{t('modals.wikiPrivacyTitle')}</span>
+            </div>
+            <ul className="flex flex-col gap-1.5 text-[11.5px] text-ink-secondary leading-relaxed pl-1">
+              <li>• {t('modals.wikiPrivacyItem1')}</li>
+              <li>• {t('modals.wikiPrivacyItem2')}</li>
+              <li className="font-medium text-ink-primary">• {t('modals.wikiPrivacyItem3')}</li>
+            </ul>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusPill tone="patina">
+                {t('modals.wikiTrackCodemod', { count: codemodCount })}
+              </StatusPill>
+              <StatusPill tone="neutral">
+                {t('modals.wikiTrackGraph', { count: entryCount })}
+              </StatusPill>
+            </div>
+            {activeJsonContent && (
+              <Button size="sm" onClick={() => void handleCopyJson()}>
+                <Copy className="h-3 w-3" />
+                {t('modals.wikiCopyJson')}
+              </Button>
             )}
           </div>
 
-          {detail && (
-            <div className="flex flex-col gap-3">
-              <div className="flex flex-col gap-1">
-                <label className="text-[11.5px] text-ink-secondary">{t('modals.wikiDraftTitle')}</label>
-                <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[11.5px] text-ink-secondary">{t('modals.wikiDraftBody')}</label>
-                <Textarea rows={2} value={editBody} onChange={(e) => setEditBody(e.target.value)} />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[11.5px] text-ink-secondary">{t('modals.wikiDraftContent')}</label>
-                <Textarea
-                  rows={8}
-                  value={editContent}
-                  onChange={(e) => setEditContent(e.target.value)}
-                  className="font-mono text-[11.5px]"
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                {safePrUrl && (
-                  <Button
-                    size="sm"
-                    onClick={() => void getBridge().openContributionLink(safePrUrl)}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    {t('modals.wikiViewPr')}
-                  </Button>
-                )}
-                <Button size="sm" disabled={busy} onClick={() => void handleSaveDraft()}>
-                  {t('modals.wikiSaveDraft')}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={busy || !ghStatus?.authenticated}
-                  onClick={() => void handleSubmitPr()}
-                >
-                  {t('modals.wikiSubmitPr')}
-                </Button>
-              </div>
+          <div className="flex-1 flex flex-col gap-1">
+            <label className="text-[11.5px] font-medium text-ink-secondary">
+              {t('modals.wikiJsonPreviewLabel')}
+            </label>
+            <Textarea
+              readOnly
+              rows={9}
+              value={activeJsonContent}
+              placeholder={t('modals.wikiJsonPlaceholder')}
+              className="flex-1 font-mono text-[11px] bg-bench"
+            />
+          </div>
+
+          {activeStatus === 'submitted' && (
+            <div className="rounded-[4px] border border-patina-rule bg-patina-tint px-3 py-2 text-[11.5px] text-patina flex items-center gap-2">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {t('modals.wikiSubmittedReceipt', {
+                  receipt: activeReceipt || activeDraftId?.slice(0, 12) || 'ok',
+                })}
+              </span>
             </div>
           )}
-        </div>
+
+          {activeStatus === 'queued_local' && (
+            <div className="rounded-[4px] border border-brass-rule bg-brass-tint/70 px-3 py-2 text-[11.5px] text-ink-primary">
+              {t('modals.wikiQueuedLocal')}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end pt-1">
+            <Button
+              size="md"
+              variant="primary"
+              disabled={
+                busy ||
+                !activeDraftId ||
+                !activeJsonContent ||
+                sessionState === 'running' ||
+                activeStatus === 'submitted'
+              }
+              onClick={() => void handleSubmitPureJson()}
+              className="w-full justify-center"
+            >
+              {t('modals.wikiSubmitJson')}
+            </Button>
+          </div>
+        </section>
       </div>
     </FoundryModal>
   );

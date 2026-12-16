@@ -114,6 +114,20 @@ class RoleEntry(BaseModel):
     selection: ModelSelection
 
 
+class UtcTimeWindowSpec(BaseModel):
+    start_utc: str
+    end_utc: str
+    weekdays: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5, 6, 7])
+
+
+class ModelOffPeakPriceSpec(BaseModel):
+    windows: list[UtcTimeWindowSpec] = Field(default_factory=list)
+    input: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+    output: float = 0.0
+
+
 class ModelPriceTierSpec(BaseModel):
     min_context_tokens: int = Field(ge=1, le=100_000_000)
     input: float = 0.0
@@ -128,6 +142,7 @@ class ModelPriceSpec(BaseModel):
     cache_write: float = 0.0
     output: float = 0.0
     tiers: list[ModelPriceTierSpec] = Field(default_factory=list)
+    off_peak: ModelOffPeakPriceSpec | None = None
 
 
 class BillingSettings(BaseModel):
@@ -371,12 +386,33 @@ class UnblockAction(BaseModel):
     available_targets: list[UnblockTarget] = Field(default_factory=list)
 
 
+class ChatAttachmentMeta(BaseModel):
+    id: str
+    name: str
+    mime_type: str
+    size_bytes: int = 0
+
+
+class ChatAttachmentResponse(ChatAttachmentMeta):
+    data_url: str
+
+
+class ChatImageUpload(BaseModel):
+    name: str = ""
+    mime_type: str = ""
+    data_base64: str
+
+
 class ChatMessage(BaseModel):
     id: str
     role: Literal["user", "supervisor"]
     content: str
     state: str
     created: float | None = None
+    thread_id: str = "default"
+    attachments: list[ChatAttachmentMeta] = Field(default_factory=list)
+    error_code: str | None = None
+    error_model: str | None = None
 
 
 class SupervisorState(BaseModel):
@@ -401,6 +437,31 @@ class RunRequestInfo(BaseModel):
     target_loader_version: str | None = None
     validation_scope: str | None = None
     workflow_mode: str | None = None
+
+
+class BootstrapStep(BaseModel):
+    id: Literal["validate", "workspace", "artifacts", "git_store", "driver"]
+    state: Literal["pending", "running", "completed", "failed"] = "pending"
+    detail: str | None = None
+    updated_at: float | None = None
+
+
+class BootstrapLogEntry(BaseModel):
+    seq: int
+    step: str
+    level: Literal["info", "success", "warning", "error"] = "info"
+    text: str
+    timestamp: float
+
+
+class BootstrapProgress(BaseModel):
+    active: bool = False
+    phase: str = "preparing"
+    revision: int = 0
+    current_step: str | None = None
+    error: str | None = None
+    steps: list[BootstrapStep] = Field(default_factory=list)
+    logs: list[BootstrapLogEntry] = Field(default_factory=list)
 
 
 class RunDetail(BaseModel):
@@ -438,7 +499,9 @@ class RunDetail(BaseModel):
     supervisor: SupervisorState = Field(default_factory=SupervisorState)
     workspace: WorkspaceSpec | None = None
     workspace_branch: str | None = None
+    artifacts_dir: str | None = None
     model_policy: ModelConfig | None = None
+    bootstrap: BootstrapProgress | None = None
     groups: list[dict[str, Any]] | None = None
 
 
@@ -469,8 +532,16 @@ class ReworkResponse(BaseModel):
     run: RunDetail | None = None
 
 
+class ChatModelOverride(BaseModel):
+    model: str
+    reasoning_effort: str | None = None
+
+
 class ChatRequest(BaseModel):
-    message: str
+    message: str = ""
+    images: list[ChatImageUpload] = Field(default_factory=list)
+    thread_id: str | None = None
+    model_override: ChatModelOverride | None = None
 
 
 class ChatResponse(BaseModel):
@@ -478,6 +549,9 @@ class ChatResponse(BaseModel):
     role: Literal["user"] = "user"
     content: str
     state: str
+    thread_id: str = "default"
+    attachments: list[ChatAttachmentMeta] = Field(default_factory=list)
+    model_override: ChatModelOverride | None = None
 
 
 class CancelRequest(BaseModel):
@@ -508,6 +582,7 @@ class CreateRunRequest(BaseModel):
     validation_scope: Literal["full", "compile_package"] = "full"
     workflow_mode: Literal["migration", "artifact_verification"] | None = None
     start_stage: str | None = None
+    async_submit: bool = False
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -559,6 +634,19 @@ class LocalJavaResponse(BaseModel):
     environment: EnvironmentStatus
 
 
+class LocalInstancesRequest(BaseModel):
+    path: str
+
+
+class LocalInstancesResponse(BaseModel):
+    cancelled: bool = False
+    instances_dir: str
+    source: Literal["default", "custom"] = "custom"
+    detail: str
+    message: str
+    environment: EnvironmentStatus
+
+
 class SetupRequest(BaseModel):
     action: Literal["prepare_workspace", "check_environment", "install_java_modport", "install_java_global"]
     mirror: Literal["auto", "tuna", "adoptium"] | None = None
@@ -587,6 +675,7 @@ class ProviderModelSpec(BaseModel):
     context_window: int
     max_output_tokens: int
     reasoning_efforts: list[str]
+    off_peak_pricing: bool = False
 
 
 class ProviderSpec(BaseModel):
@@ -666,6 +755,7 @@ class PriceLookupModelItem(BaseModel):
     provider_id: str
     model_id: str
     base_url: str | None = None
+    off_peak_pricing: bool = False
 
 
 class PriceLookupRequest(BaseModel):
@@ -701,6 +791,17 @@ class ModelUsageBucket(BaseModel):
     model_turns: int = 0
 
 
+class UsageRunBucket(BaseModel):
+    model: str
+    created_at: float | None = None
+    input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    model_turns: int = 0
+
+
 class UsageSummaryResponse(BaseModel):
     days: int = 7
     total_tokens: int = 0
@@ -714,6 +815,7 @@ class UsageSummaryResponse(BaseModel):
     runs_incomplete: int = 0
     cache_hit_ratio: float | None = None
     by_model: dict[str, ModelUsageBucket] = Field(default_factory=dict)
+    by_run: list[UsageRunBucket] = Field(default_factory=list)
 
 
 class CachePruneResponse(BaseModel):
@@ -743,10 +845,13 @@ class WikiDraftSummary(BaseModel):
     id: str
     title: str
     kind: str | None = None
-    source: str | None = None
-    target: str | None = None
+    source: dict[str, str] | str | None = None
+    target: dict[str, str] | str | None = None
     status: str | None = None
     pr_url: str | None = None
+    schema_version: int | None = None
+    receipt_id: str | None = None
+    submission_mode: str | None = None
 
 
 class WikiDraftListResponse(BaseModel):
@@ -762,6 +867,9 @@ class WikiDraftDetail(BaseModel):
     content: str = ""
     status: str | None = None
     pr_url: str | None = None
+    schema_version: int | None = None
+    receipt_id: str | None = None
+    submission_mode: str | None = None
 
 
 class WikiDraftUpdateRequest(BaseModel):
@@ -782,6 +890,52 @@ class WikiUpdateRequest(BaseModel):
 
 class WikiSubmitRequest(BaseModel):
     expected_login: str
+
+
+class WikiDistillStartRequest(BaseModel):
+    instance_id: str
+    force_restart: bool = False
+
+
+class WikiDistillEvent(BaseModel):
+    seq: int
+    ts: str
+    phase: str
+    message: str
+
+
+class WikiDistillSessionResponse(BaseModel):
+    session_id: str | None = None
+    instance_id: str | None = None
+    state: str = "idle"
+    events: list[WikiDistillEvent] = Field(default_factory=list)
+    privacy_contract: list[str] = Field(default_factory=list)
+    worker_configured: bool = False
+    draft_id: str | None = None
+    kind: str | None = None
+    source: dict[str, str] | None = None
+    target: dict[str, str] | None = None
+    applies_to: dict[str, dict[str, str]] | None = None
+    json_content: str = ""
+    codemod_count: int = 0
+    entry_count: int = 0
+    submission_status: str | None = None
+    receipt_id: str | None = None
+    error: str | None = None
+
+
+class WikiJsonSubmitRequest(BaseModel):
+    worker_url: str | None = None
+
+
+class WikiJsonSubmitResponse(BaseModel):
+    id: str
+    status: str
+    submission_mode: str
+    worker_configured: bool = False
+    receipt_id: str | None = None
+    bytes_sent: int | None = None
+    bytes_queued: int | None = None
 
 
 class LoginRequest(BaseModel):

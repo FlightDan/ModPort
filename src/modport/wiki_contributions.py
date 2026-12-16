@@ -22,11 +22,20 @@ import threading
 from urllib.parse import quote, urlencode, urlsplit
 import uuid
 
-from .knowledge_library import project_entries
+from .http_transport import open_bounded_stream
+from .knowledge_library import (
+    infer_applies_to_from_observations,
+    project_codemod_rules,
+    project_entries,
+    project_entries_v2,
+    validate_applies_to,
+)
 from .platform_files import (FileLock, assert_host_owned, atomic_write,
                              make_private_directory, safe_open)
 
 UPSTREAM = 'FlightDan/modport-wiki-for-agents'
+WIKI_WORKER_URL_ENV = 'MODPORT_WIKI_WORKER_URL'
+DEFAULT_WIKI_WORKER_URL = 'https://modport-wiki.devdan.cc'
 MAX_DRAFT_BYTES = 512 * 1024
 MAX_OUTPUT_BYTES = 2_097_152
 LOGIN_TIMEOUT = 900
@@ -99,20 +108,69 @@ def _identity(kind, value):
 
 
 def _content(identifier, value):
-    if not isinstance(value, dict) or set(value) != {'schema_version', 'id', 'kind', 'source', 'target', 'entries'}:
-        raise ValueError('Contribution requires schema_version/id/kind/source/target/entries only')
-    if type(value['schema_version']) is not int or value['schema_version'] != 1 or value['id'] != identifier:
+    if not isinstance(value, dict):
+        raise ValueError('Contribution must be a JSON object')
+    sv = value.get('schema_version')
+    if type(sv) is not int or sv not in {1, 2} or value.get('id') != identifier:
         raise ValueError('Contribution schema or draft ID does not match')
-    kind = value['kind']
+    kind = value.get('kind')
     if kind not in {'java', 'platform'}:
         raise ValueError('Contribution kind must be java or platform')
-    result = {'schema_version': 1, 'id': identifier, 'kind': kind,
-              'source': _identity(kind, value['source']), 'target': _identity(kind, value['target']),
-              'entries': project_entries(value['entries'])}
+    if sv == 1:
+        if set(value) != {'schema_version', 'id', 'kind', 'source', 'target', 'entries'}:
+            raise ValueError('Contribution requires schema_version/id/kind/source/target/entries only')
+        result = {
+            'schema_version': 1,
+            'id': identifier,
+            'kind': kind,
+            'source': _identity(kind, value['source']),
+            'target': _identity(kind, value['target']),
+            'entries': project_entries(value['entries']),
+        }
+    else:
+        allowed_v2 = {'schema_version', 'id', 'kind', 'source', 'target', 'applies_to', 'codemod_rules', 'entries'}
+        if set(value) - allowed_v2 or not ({'schema_version', 'id', 'kind', 'source', 'target'} <= set(value)):
+            raise ValueError('Schema v2 contribution contains unsupported or missing header fields')
+        src_id = _identity(kind, value['source'])
+        dst_id = _identity(kind, value['target'])
+        raw_rules = value.get('codemod_rules') if value.get('codemod_rules') is not None else []
+        raw_entries = value.get('entries') if value.get('entries') is not None else []
+        codemod_rules = project_codemod_rules(raw_rules, kind_domain=kind)
+        entries = project_entries_v2(raw_entries, kind_domain=kind, allow_empty=bool(codemod_rules))
+        if not codemod_rules and not entries:
+            raise ValueError('Contribution requires at least one codemod rule or SPO graph entry')
+        applies = (
+            validate_applies_to(kind, value['applies_to'])
+            if value.get('applies_to') is not None
+            else infer_applies_to_from_observations(kind, [{'source': src_id, 'target': dst_id}])
+        )
+        result = {
+            'schema_version': 2,
+            'id': identifier,
+            'kind': kind,
+            'source': src_id,
+            'target': dst_id,
+            'applies_to': applies,
+            'codemod_rules': codemod_rules,
+            'entries': entries,
+        }
     _portable(result)
     if len(_json(result).encode('utf-8')) > MAX_DRAFT_BYTES:
         raise ValueError('Contribution exceeds its size limit')
     return result
+
+
+def _validate_worker_url(raw_url: str) -> str:
+    cleaned = str(raw_url or '').strip().rstrip('/')
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or '').lower()
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError('Wiki Worker URL must not embed credentials, query parameters or fragments')
+    if parsed.scheme == 'https' and host:
+        return cleaned
+    if parsed.scheme == 'http' and host in {'127.0.0.1', 'localhost', '::1'}:
+        return cleaned
+    raise ValueError('Wiki Worker URL must use HTTPS (or loopback HTTP for local testing)')
 
 
 class ContributionStore:
@@ -120,6 +178,7 @@ class ContributionStore:
         self.root = make_private_directory(Path(data_root).expanduser().absolute() / 'wiki-contributions')
         self.drafts = make_private_directory(self.root / 'drafts')
         self.metadata = make_private_directory(self.root / 'private')
+        self.outbox = make_private_directory(self.root / 'outbox')
         self.lock_path = self.root / 'store.lock'
 
     def _id(self, identifier):
@@ -155,7 +214,19 @@ class ContributionStore:
         assert_host_owned(self.drafts)
         return [self.read(path.stem) for path in sorted(self.drafts.glob('*.json'))]
 
-    def create(self, kind, source, target, entries, *, origin=None):
+    def create(
+        self,
+        kind,
+        source,
+        target,
+        entries,
+        *,
+        origin=None,
+        schema_version=1,
+        codemod_rules=None,
+        applies_to=None,
+        replace_origin=False,
+    ):
         # Only references needed for host replay are accepted; no free-form Run data.
         if origin is not None:
             if (not isinstance(origin, dict) or not origin or set(origin) - {'run_id', 'command_id', 'kind', 'instance_id'}
@@ -167,13 +238,38 @@ class ContributionStore:
                 raise ValueError('Private draft origin kind does not match the contribution')
             origin['kind'] = kind
         with FileLock(self.lock_path):
+            existing_id = None
             if origin is not None:
                 for path in self.metadata.glob('*.json'):
-                    if self._meta(path.stem).get('origin') == origin:
-                        return self.read(path.stem)
-            identifier = str(uuid.uuid4())
-            value = _content(identifier, {'schema_version': 1, 'id': identifier, 'kind': kind,
-                'source': source, 'target': target, 'entries': entries})
+                    meta_row = self._meta(path.stem)
+                    if meta_row.get('origin') == origin:
+                        if not replace_origin or meta_row.get('status') not in {None, 'draft', 'queued_local'}:
+                            return self.read(path.stem)
+                        existing_id = path.stem
+                        break
+            identifier = existing_id or str(uuid.uuid4())
+            if schema_version == 2 or codemod_rules is not None or applies_to is not None:
+                raw_payload = {
+                    'schema_version': 2,
+                    'id': identifier,
+                    'kind': kind,
+                    'source': source,
+                    'target': target,
+                    'codemod_rules': codemod_rules or [],
+                    'entries': entries or [],
+                }
+                if applies_to is not None:
+                    raw_payload['applies_to'] = applies_to
+            else:
+                raw_payload = {
+                    'schema_version': 1,
+                    'id': identifier,
+                    'kind': kind,
+                    'source': source,
+                    'target': target,
+                    'entries': entries,
+                }
+            value = _content(identifier, raw_payload)
             pair = lambda item: ', '.join(f'{key} {version}' for key, version in sorted(item.items()))
             title = f'Add {kind} migration knowledge: {pair(source)} to {pair(target)}'
             body = ('Generic version-specific migration knowledge for ' + pair(source) + ' to ' + pair(target)
@@ -194,10 +290,28 @@ class ContributionStore:
         self._text(saved['body'], 'body', 16000)
         meta = self._meta(draft_id)
         encoded = _json(value)
-        return {'id': draft_id, 'title': saved['title'], 'body': saved['body'], 'content': encoded,
-                'kind': value['kind'], 'source': value['source'], 'target': value['target'],
-                'entries': value['entries'], 'files': {f'contributions/{value["kind"]}/{draft_id}.json': encoded},
-                'status': meta.get('status', 'draft'), 'pr_url': meta.get('pr_url')}
+        result = {
+            'id': draft_id,
+            'title': saved['title'],
+            'body': saved['body'],
+            'content': encoded,
+            'kind': value['kind'],
+            'source': value['source'],
+            'target': value['target'],
+            'entries': value['entries'],
+            'files': {f'contributions/{value["kind"]}/{draft_id}.json': encoded},
+            'status': meta.get('status', 'draft'),
+            'pr_url': meta.get('pr_url'),
+        }
+        if value.get('schema_version') == 2:
+            result['schema_version'] = 2
+            result['codemod_rules'] = value.get('codemod_rules', [])
+            result['applies_to'] = value.get('applies_to')
+        if meta.get('receipt_id'):
+            result['receipt_id'] = meta['receipt_id']
+        if meta.get('submission_mode'):
+            result['submission_mode'] = meta['submission_mode']
+        return result
 
     def _text(self, value, label, limit):
         if not isinstance(value, str) or not value.strip() or len(value) > limit or '\x00' in value:
@@ -229,6 +343,109 @@ class ContributionStore:
         payload = {key: draft[key] for key in ('id', 'title', 'body', 'content', 'files')}
         atomic_write(destination, _json(payload).encode('utf-8'))
         return {'id': draft['id'], 'path': str(destination), 'files': draft['files']}
+
+    def configured_worker_url(self, explicit_url=None) -> str | None:
+        if explicit_url is not None:
+            raw = str(explicit_url).strip()
+            if not raw or raw.lower() in {'off', 'none', 'local'}:
+                return None
+            return _validate_worker_url(raw)
+        if WIKI_WORKER_URL_ENV in os.environ:
+            env_raw = os.environ.get(WIKI_WORKER_URL_ENV, '').strip()
+            if not env_raw or env_raw.lower() in {'off', 'none', 'local'}:
+                return None
+            return _validate_worker_url(env_raw)
+        cfg = self._read_json(self.metadata, 'worker-config.json', missing={})
+        if isinstance(cfg, dict) and 'worker_url' in cfg:
+            cfg_raw = str(cfg.get('worker_url') or '').strip()
+            if not cfg_raw or cfg_raw.lower() in {'off', 'none', 'local'}:
+                return None
+            return _validate_worker_url(cfg_raw)
+        return _validate_worker_url(DEFAULT_WIKI_WORKER_URL)
+
+    def submit_pure_json(self, draft_id, *, worker_url=None, sender=None):
+        """Submit ONLY the portable, sanitized JSON document (zero user metadata/identity)."""
+        draft_id = self._id(draft_id)
+        with FileLock(self.lock_path):
+            saved = self._read_json(self.drafts, draft_id + '.json')
+            if saved is None:
+                raise FileNotFoundError('Contribution draft does not exist')
+            pure_doc = _content(draft_id, saved['content'])
+            _portable(pure_doc)
+            pure_bytes = _json(pure_doc).encode('utf-8')
+            meta = self._meta(draft_id)
+            if meta.get('status') == 'submitted' and meta.get('receipt_id'):
+                return {
+                    'id': draft_id,
+                    'status': 'submitted',
+                    'submission_mode': meta.get('submission_mode', 'worker_json'),
+                    'receipt_id': meta.get('receipt_id'),
+                    'worker_configured': True,
+                    'bytes_sent': len(pure_bytes),
+                }
+            eff_url = self.configured_worker_url(worker_url)
+            if not eff_url:
+                atomic_write(self.outbox / (draft_id + '.json'), pure_bytes)
+                meta.update(status='queued_local', submission_mode='local_outbox')
+                self._save(self.metadata, draft_id, meta)
+                return {
+                    'id': draft_id,
+                    'status': 'queued_local',
+                    'submission_mode': 'local_outbox',
+                    'worker_configured': False,
+                    'bytes_queued': len(pure_bytes),
+                }
+
+        endpoint = eff_url + '/v1/contributions'
+        if sender is not None:
+            response_doc = sender(endpoint, pure_bytes)
+        else:
+            import time as _time
+
+            deadline = _time.monotonic() + 15.0
+            with open_bounded_stream(
+                endpoint,
+                method='POST',
+                headers={
+                    'User-Agent': 'ModPort-Wiki-JSON/2.0',
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Accept': 'application/json',
+                },
+                content=pure_bytes,
+                timeout=15.0,
+                deadline=deadline,
+                max_redirects=0,
+                raise_for_status=False,
+            ) as stream:
+                raw_resp = stream.read(65536)
+                if stream.status not in {200, 201, 202}:
+                    detail = raw_resp.decode('utf-8', errors='replace')[:400]
+                    raise GitHubContributionError(
+                        f'Wiki Worker rejected submission (HTTP {stream.status}): {detail}',
+                        status_code=int(stream.status),
+                    )
+                response_doc = json.loads(raw_resp.decode('utf-8')) if raw_resp else {}
+
+        receipt = str(
+            (response_doc.get('receipt_id') if isinstance(response_doc, dict) else None)
+            or f'worker-{draft_id[:12]}'
+        )[:128]
+        with FileLock(self.lock_path):
+            meta = self._meta(draft_id)
+            meta.update(status='submitted', submission_mode='worker_json', receipt_id=receipt)
+            meta.pop('last_error', None)
+            self._save(self.metadata, draft_id, meta)
+            queued_file = self.outbox / (draft_id + '.json')
+            if queued_file.is_file() and not queued_file.is_symlink():
+                queued_file.unlink()
+        return {
+            'id': draft_id,
+            'status': 'submitted',
+            'submission_mode': 'worker_json',
+            'receipt_id': receipt,
+            'worker_configured': True,
+            'bytes_sent': len(pure_bytes),
+        }
 
 
 class GitHubContributionError(RuntimeError):

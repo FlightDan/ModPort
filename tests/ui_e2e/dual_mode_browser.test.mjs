@@ -575,6 +575,8 @@ test('Desktop mode E2E: all 9 Precision Foundry views, SSE live push, drafts acr
       if (p === '/api/model-settings') return json({ providers: fx.providers, model_config: fx.modelConfig, unlimited_budget: false, billing: fx.billing, preferences: fx.preferences });
       if (p === '/api/model-settings/probe') return json({ ok: true, status: 200, latency_ms: 42, models: ['gpt-5.4', 'gpt-5.4-mini'], detail: '连接成功' });
       if (p === '/api/billing-settings/fetch-prices') {
+        const reqModels = Array.isArray(body?.models) ? body.models : [];
+        const opEnabled = new Set(reqModels.filter((m) => m.off_peak_pricing).map((m) => m.key));
         return json({
           prices: {
             'openai/gpt-5.4': {
@@ -585,6 +587,17 @@ test('Desktop mode E2E: all 9 Precision Foundry views, SSE live push, drafts acr
               tiers: [
                 { min_context_tokens: 272000, input: 5.0, cache_read: 0.5, cache_write: 5.0, output: 22.5 },
               ],
+              ...(opEnabled.has('openai/gpt-5.4')
+                ? {
+                    off_peak: {
+                      windows: [{ start_utc: '14:00', end_utc: '00:00', weekdays: [1, 2, 3, 4, 5, 6, 7] }],
+                      input: 1.25,
+                      cache_read: 0.125,
+                      cache_write: 1.25,
+                      output: 7.5,
+                    },
+                  }
+                : {}),
             },
             'openai/gpt-5.4-mini': { input: 0.4, cache_read: 0.1, cache_write: 0.4, output: 1.6 },
             'bailian/qwen3-coder': {
@@ -728,6 +741,9 @@ test('Desktop mode E2E: all 9 Precision Foundry views, SSE live push, drafts acr
       return { h, n };
     })()`);
     const chromeProviders = await measureSettingsChrome();
+    // Enable UTC off-peak pricing for gpt-5.4 in API & Models tab
+    await cdp.evalJs("document.querySelector('button[aria-label=\"为 gpt-5.4 启用 UTC 闲时不同价\"]')?.click()");
+    await cdp.waitFor("document.querySelector('button[aria-label=\"为 gpt-5.4 启用 UTC 闲时不同价\"]')?.getAttribute('aria-checked') === 'true'");
     await cdp.shot('04a-settings-providers');
 
     await cdp.evalJs("Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.trim() === '角色模型分配').click()");
@@ -783,10 +799,11 @@ test('Desktop mode E2E: all 9 Precision Foundry views, SSE live push, drafts acr
       } : null;
     })()`);
     assert.deepEqual(billingCardOrder, { ledgerAboveBudget: true, budgetAbovePricing: true });
-    // Click online price lookup -> verify API sync (including context tiers), banner visibility & zero overlap with header
+    // Click online price lookup -> verify API sync (including context tiers + UTC off-peak), banner visibility & zero overlap with header
     await cdp.evalJs("Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('从公开 API 查询单价')).click()");
     await cdp.waitFor("document.body.innerText.includes('models.dev / openrouter / litellm')");
     await cdp.waitFor("document.querySelectorAll('tr[data-price-tier]').length === 3");
+    await cdp.waitFor("document.querySelectorAll('tr[data-off-peak-row=\"openai/gpt-5.4\"]').length === 1");
     await new Promise((r) => setTimeout(r, 260));
     const bannerLayout = await cdp.evalJs(`(() => {
       const banner = document.querySelector('.foundry-banner');

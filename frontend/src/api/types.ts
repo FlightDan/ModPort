@@ -11,10 +11,13 @@ export type JavaInstallStatus = Schemas['JavaInstallStatus'];
 export type JavaInstallStartRequest = Schemas['JavaInstallStartRequest'];
 export type JavaInstallStartResponse = Schemas['JavaInstallStartResponse'];
 export type LocalJavaResponse = Schemas['LocalJavaResponse'];
+export type LocalInstancesResponse = Schemas['LocalInstancesResponse'];
 export type ModelSelectionBase = Schemas['ModelSelectionBase'];
 export type ModelSelection = Schemas['ModelSelection'];
 export type ModelConfig = Schemas['ModelConfig'];
 export type RoleEntry = Schemas['RoleEntry'];
+export type UtcTimeWindowSpec = Schemas['UtcTimeWindowSpec'];
+export type ModelOffPeakPriceSpec = Schemas['ModelOffPeakPriceSpec'];
 export type ModelPriceTierSpec = Schemas['ModelPriceTierSpec'];
 export type ModelPriceSpec = Schemas['ModelPriceSpec'];
 export type BillingSettings = Schemas['BillingSettings'];
@@ -39,10 +42,16 @@ export type DeliverySummary = Schemas['DeliverySummary'];
 export type DriverHealthSummary = Schemas['DriverHealthSummary'];
 export type UnblockTarget = Schemas['UnblockTarget'];
 export type UnblockAction = Schemas['UnblockAction'];
+export type ChatAttachmentMeta = Schemas['ChatAttachmentMeta'];
+export type ChatAttachmentResponse = Schemas['ChatAttachmentResponse'];
+export type ChatImageUpload = Schemas['ChatImageUpload'];
 export type ChatMessage = Schemas['ChatMessage'];
 export type SupervisorState = Schemas['SupervisorState'];
 export type WorkspaceSpec = Schemas['WorkspaceSpec'];
 export type RunRequestInfo = Schemas['RunRequestInfo'];
+export type BootstrapStep = Schemas['BootstrapStep'];
+export type BootstrapLogEntry = Schemas['BootstrapLogEntry'];
+export type BootstrapProgress = Schemas['BootstrapProgress'];
 export type RunDetail = Schemas['RunDetail'];
 export type RunArtifactResponse = Schemas['RunArtifactResponse'];
 
@@ -73,6 +82,7 @@ export type PriceLookupRequest = Schemas['PriceLookupRequest'];
 export type PriceLookupResponse = Schemas['PriceLookupResponse'];
 export type PreferencesResponse = Schemas['PreferencesResponse'];
 export type RemoteMonitorRequest = Schemas['RemoteMonitorRequest'];
+export type UsageRunBucket = Schemas['UsageRunBucket'];
 export type UsageSummaryResponse = Schemas['UsageSummaryResponse'];
 export type CachePruneResponse = Schemas['CachePruneResponse'];
 
@@ -82,6 +92,11 @@ export type WikiDraftSummary = Schemas['WikiDraftSummary'];
 export type WikiDraftListResponse = Schemas['WikiDraftListResponse'];
 export type WikiDraftDetail = Schemas['WikiDraftDetail'];
 export type WikiDraftUpdateRequest = Schemas['WikiDraftUpdateRequest'];
+export type WikiDistillStartRequest = Schemas['WikiDistillStartRequest'];
+export type WikiDistillEvent = Schemas['WikiDistillEvent'];
+export type WikiDistillSessionResponse = Schemas['WikiDistillSessionResponse'];
+export type WikiJsonSubmitRequest = Schemas['WikiJsonSubmitRequest'];
+export type WikiJsonSubmitResponse = Schemas['WikiJsonSubmitResponse'];
 
 export interface UpdateStatus {
   status: 'idle' | 'checking' | 'current' | 'available' | 'error';
@@ -99,3 +114,7 @@ export type LocalSourceSelection =
 export type LocalJavaSelection =
   | { cancelled: true }
   | (LocalJavaResponse & { cancelled?: false });
+
+export type LocalInstancesSelection =
+  | { cancelled: true }
+  | (LocalInstancesResponse & { cancelled?: false });

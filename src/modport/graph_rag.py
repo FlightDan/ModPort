@@ -31,7 +31,34 @@ _STOPWORDS = frozenset({
     "Minecraft", "NeoForge", "Forge", "Client", "Server", "Main", "Test", "Tests",
 })
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _BRIDGE_PREFIXES = ("symbol:", "concept:", "category:", "version_pair:")
+
+
+def expand_code_tokens(text: str, *, limit: int = 64) -> list[str]:
+    """Split dotted/hash/CamelCase identifiers into searchable lexical sub-tokens for FTS5 BM25."""
+    if not isinstance(text, str) or not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in re.findall(r"[A-Za-z_][A-Za-z0-9_.#$]*", text):
+        cleaned = raw.strip(".#$")
+        if not cleaned:
+            continue
+        for seg in re.split(r"[.#$/_]+", cleaned):
+            if len(seg) >= 3 and seg not in _STOPWORDS and seg.lower() not in seen:
+                seen.add(seg.lower())
+                out.append(seg)
+                if len(out) >= limit:
+                    return out
+            for sub in _CAMEL_SPLIT_RE.findall(seg):
+                low = sub.lower()
+                if len(low) >= 3 and sub not in _STOPWORDS and low not in seen:
+                    seen.add(low)
+                    out.append(low)
+                    if len(out) >= limit:
+                        return out
+    return out
 
 
 def run_graph_path(root: Path | str) -> Path:
@@ -323,11 +350,25 @@ def _ingest_wiki_pages_conn(
             if isinstance(triples, list):
                 for tr in triples:
                     if isinstance(tr, Mapping):
-                        body_parts.append(
-                            f"{tr.get('subject', '')} {tr.get('predicate', '')} {tr.get('object', '')}"
-                        )
+                        tr_text = f"{tr.get('subject', '')} {tr.get('predicate', '')} {tr.get('object', '')}"
+                        body_parts.append(tr_text)
+                        expanded = expand_code_tokens(tr_text, limit=32)
+                        if expanded:
+                            body_parts.append(" ".join(expanded))
+            err_sigs = [
+                str(s).strip()
+                for s in (entry.get("error_signatures") or ())
+                if isinstance(s, str) and str(s).strip()
+            ]
+            if err_sigs:
+                body_parts.extend(err_sigs)
+            before_pat = str(entry.get("before_pattern") or "").strip()
+            after_pat = str(entry.get("after_pattern") or "").strip()
+            extra_tokens = expand_code_tokens("\n".join([summary, applicability, migration, *err_sigs]), limit=48)
+            if extra_tokens:
+                body_parts.append(" ".join(extra_tokens))
             body = "\n".join(part for part in body_parts if part)
-            props = {
+            props: dict[str, Any] = {
                 "page_id": page_id,
                 "kind": kind,
                 "entry_id": entry_id,
@@ -340,6 +381,30 @@ def _ingest_wiki_pages_conn(
                 "verification": verification,
                 "evidence": list(entry.get("evidence") or []),
             }
+            if isinstance(triples, list) and triples:
+                props["triples"] = [
+                    {
+                        "subject": str(t.get("subject") or "").strip(),
+                        "predicate": str(t.get("predicate") or "").strip(),
+                        "object": str(t.get("object") or "").strip(),
+                    }
+                    for t in triples
+                    if isinstance(t, Mapping) and t.get("subject") and t.get("predicate") and t.get("object")
+                ]
+            if err_sigs:
+                props["error_signatures"] = err_sigs
+            if before_pat:
+                props["before_pattern"] = before_pat
+            if after_pat:
+                props["after_pattern"] = after_pat
+            if isinstance(entry.get("applies_to"), Mapping):
+                props["applies_to"] = dict(entry["applies_to"])
+            elif isinstance(page.get("applies_to"), Mapping):
+                props["applies_to"] = dict(page["applies_to"])
+            if isinstance(entry.get("corroborations"), int):
+                props["corroborations"] = int(entry["corroborations"])
+            if isinstance(entry.get("confidence"), str):
+                props["confidence"] = entry["confidence"]
             _upsert_node(
                 conn,
                 node_id=nid,
@@ -363,9 +428,19 @@ def _ingest_wiki_pages_conn(
                 has_fts=has_fts,
             )
             _upsert_edge(conn, nid, "in_category", cat_id)
-            sym_source = "\n".join([entry_id, summary, applicability, migration])
-            for sym in extract_symbols(sym_source, limit=16):
+            sym_chunks = [entry_id, summary, applicability, migration, *err_sigs]
+            if isinstance(triples, list):
+                for tr in triples:
+                    if isinstance(tr, Mapping):
+                        sym_chunks.append(str(tr.get("subject") or "").replace("#", "."))
+                        sym_chunks.append(str(tr.get("object") or "").replace("#", "."))
+            sym_source = "\n".join(sym_chunks)
+            for sym in extract_symbols(sym_source, limit=24):
                 _ensure_symbol_edge(conn, nid, sym, domain="wiki", has_fts=has_fts)
+                if "." in sym:
+                    leaf = sym.rsplit(".", 1)[-1]
+                    if len(leaf) >= 4 and leaf not in _STOPWORDS:
+                        _ensure_symbol_edge(conn, nid, leaf, domain="wiki", has_fts=has_fts)
             if isinstance(triples, list):
                 for tr in triples:
                     if not isinstance(tr, Mapping):
@@ -383,7 +458,7 @@ def _ingest_wiki_pages_conn(
                         domain="wiki",
                         kind="concept",
                         title=subj,
-                        body=subj,
+                        body=" ".join([subj, *expand_code_tokens(subj, limit=16)]),
                         props={"name": subj},
                         has_fts=has_fts,
                     )
@@ -393,7 +468,7 @@ def _ingest_wiki_pages_conn(
                         domain="wiki",
                         kind="concept",
                         title=obj,
-                        body=obj,
+                        body=" ".join([obj, *expand_code_tokens(obj, limit=16)]),
                         props={"name": obj},
                         has_fts=has_fts,
                     )
@@ -565,6 +640,9 @@ def _search_fts_seeds(
     limit: int,
 ) -> list[str]:
     tokens = _FTS_TOKEN_RE.findall(query)
+    for extra in expand_code_tokens(query, limit=16):
+        if extra not in tokens:
+            tokens.append(extra)
     if not tokens:
         return []
     distinct_tokens: list[str] = []
@@ -719,3 +797,205 @@ def query_context_graph(
             "stats": graph_stats(path),
             "truncated": len(visited) > len(kept_ids),
         }
+
+
+_IMPORT_LINE_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_.*]*)\s*;?", re.MULTILINE)
+_METHOD_CALL_RE = re.compile(r"\.([a-z][A-Za-z0-9_]{3,})\s*\(")
+_ANNOTATION_USE_RE = re.compile(r"@([A-Z][A-Za-z0-9_.]{2,})")
+
+
+def _path_matches_patterns(rel_posix: str, patterns: Sequence[str]) -> bool:
+    import fnmatch
+
+    for raw in patterns:
+        pat = str(raw or "").strip().lstrip("./")
+        if not pat:
+            continue
+        if pat in {"*", "**", "**/*"} or rel_posix == pat:
+            return True
+        if pat.endswith("/**") and (rel_posix == pat[:-3] or rel_posix.startswith(pat[:-2])):
+            return True
+        if fnmatch.fnmatch(rel_posix, pat):
+            return True
+    return False
+
+
+def match_wiki_pitfalls_for_unit(
+    db_path: Path | str,
+    *,
+    workspace: Path | str | None = None,
+    owned_paths: Sequence[str] = ("**",),
+    compiler_errors: Sequence[Any] = (),
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Zero-turn deterministic matcher: intersect source AST/imports & compiler errors with Wiki SPO entries."""
+    path = Path(db_path)
+    if not path.is_file() or path.is_symlink() or limit < 1:
+        return []
+
+    source_symbols: set[str] = set()
+    method_tokens: set[str] = set()
+    error_lines: list[str] = []
+
+    if workspace is not None:
+        ws = Path(workspace)
+        if ws.is_dir() and not ws.is_symlink():
+            patterns = [str(p) for p in owned_paths if isinstance(p, str) and p.strip()] or ["**"]
+            excluded = {".git", ".gradle", ".modport", "build", "out", "target", "run", "runs"}
+            scanned_files = 0
+            for candidate in sorted(ws.rglob("*")):
+                if scanned_files >= 60:
+                    break
+                if candidate.is_symlink() or not candidate.is_file() or candidate.suffix not in {".java", ".kt", ".toml", ".json"}:
+                    continue
+                rel_parts = candidate.relative_to(ws).parts
+                if any(part in excluded for part in rel_parts):
+                    continue
+                rel_posix = candidate.relative_to(ws).as_posix()
+                if not _path_matches_patterns(rel_posix, patterns):
+                    continue
+                try:
+                    raw_text = candidate.read_text(encoding="utf-8", errors="replace")[:96_000]
+                except OSError:
+                    continue
+                scanned_files += 1
+                if candidate.suffix in {".java", ".kt"}:
+                    for imp in _IMPORT_LINE_RE.findall(raw_text):
+                        clean_imp = imp.rstrip(".*")
+                        source_symbols.add(clean_imp)
+                        leaf = clean_imp.rsplit(".", 1)[-1]
+                        if len(leaf) >= 3 and leaf not in _STOPWORDS:
+                            source_symbols.add(leaf)
+                    for ann in _ANNOTATION_USE_RE.findall(raw_text):
+                        source_symbols.add(ann)
+                        source_symbols.add(f"@{ann}")
+                        leaf = ann.rsplit(".", 1)[-1]
+                        source_symbols.add(leaf)
+                        source_symbols.add(f"@{leaf}")
+                    for mname in _METHOD_CALL_RE.findall(raw_text):
+                        if len(mname) >= 5:
+                            method_tokens.add(mname)
+                for sym in extract_symbols(raw_text, limit=32):
+                    source_symbols.add(sym)
+                    if "." in sym:
+                        leaf = sym.rsplit(".", 1)[-1]
+                        if len(leaf) >= 4 and leaf not in _STOPWORDS:
+                            source_symbols.add(leaf)
+
+    for item in list(compiler_errors)[:80]:
+        if isinstance(item, str) and item.strip():
+            line = item.strip()
+        elif isinstance(item, Mapping):
+            line = " ".join(
+                str(item.get(k) or "").strip()
+                for k in ("summary", "message", "detail", "match", "symbol")
+                if item.get(k)
+            ).strip()
+        else:
+            continue
+        if line:
+            error_lines.append(line)
+            for sym in extract_symbols(line, limit=12):
+                source_symbols.add(sym)
+                if "." in sym:
+                    source_symbols.add(sym.rsplit(".", 1)[-1])
+            for m_sym in re.findall(r"\bmethod\s+([A-Za-z_][A-Za-z0-9_]*)", line):
+                method_tokens.add(m_sym)
+
+    if not (source_symbols or method_tokens or error_lines):
+        return []
+
+    lower_errors = "\n".join(error_lines).lower()
+    lower_symbols = {s.lower() for s in source_symbols}
+    lower_methods = {m.lower() for m in method_tokens}
+
+    scored: list[tuple[int, int, str, dict[str, Any]]] = []
+    try:
+        with _open_graph_db(path, readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT node_id, title, props_json FROM nodes WHERE domain='wiki' AND kind='wiki_entry'"
+            ).fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return []
+
+    for row in rows:
+        try:
+            props = json.loads(row["props_json"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(props, Mapping):
+            continue
+        score = 0
+        matched_on: list[str] = []
+        triples = props.get("triples") if isinstance(props.get("triples"), list) else []
+        for tr in triples:
+            if not isinstance(tr, Mapping):
+                continue
+            subj = str(tr.get("subject") or "").strip()
+            if not subj:
+                continue
+            subj_low = subj.lower()
+            if subj_low in lower_symbols:
+                score += 12
+                matched_on.append(f"subject:{subj}")
+                continue
+            if "#" in subj:
+                cls_part, meth_part = subj.split("#", 1)
+                meth_clean = meth_part.split("(", 1)[0].strip().lower()
+                cls_leaf = cls_part.rsplit(".", 1)[-1].strip().lower()
+                if cls_leaf in lower_symbols and meth_clean in lower_methods:
+                    score += 11
+                    matched_on.append(f"member:{subj}")
+                    continue
+                if meth_clean and len(meth_clean) >= 7 and meth_clean in lower_methods:
+                    score += 6
+                    matched_on.append(f"method:{meth_clean}")
+                    continue
+            leaf = re.split(r"[.#]", subj)[-1].lstrip("@").strip()
+            if len(leaf) >= 4 and leaf not in _STOPWORDS and leaf.lower() in lower_symbols:
+                score += 7
+                matched_on.append(f"symbol:{leaf}")
+
+        for sig in props.get("error_signatures") or ():
+            if isinstance(sig, str) and sig.strip() and lower_errors:
+                sig_clean = sig.strip().lower()
+                if sig_clean in lower_errors:
+                    score += 10
+                    matched_on.append(f"error:{sig.strip()[:80]}")
+
+        if score <= 0:
+            # Fallback check: entry title/applicability symbols
+            entry_syms = extract_symbols(
+                f"{props.get('entry_id', '')} {row['title']} {props.get('applicability', '')}",
+                limit=8,
+            )
+            for es in entry_syms:
+                if es.lower() in lower_symbols:
+                    score += 4
+                    matched_on.append(f"symbol:{es}")
+                    break
+
+        if score <= 0:
+            continue
+
+        corr = int(props.get("corroborations") or 1)
+        entry_id = str(props.get("entry_id") or row["node_id"])
+        card: dict[str, Any] = {
+            "id": entry_id,
+            "category": str(props.get("category") or "general"),
+            "summary": str(row["title"] or entry_id)[:280],
+            "migration": str(props.get("migration") or "")[:480],
+            "matched_on": matched_on[:4],
+        }
+        if triples:
+            card["triples"] = triples[:6]
+        if props.get("error_signatures"):
+            card["error_signatures"] = list(props["error_signatures"])[:4]
+        if props.get("before_pattern"):
+            card["before_pattern"] = str(props["before_pattern"])[:600]
+        if props.get("after_pattern"):
+            card["after_pattern"] = str(props["after_pattern"])[:600]
+        scored.append((score, corr, entry_id, card))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [item[3] for item in scored[: min(limit, 16)]]

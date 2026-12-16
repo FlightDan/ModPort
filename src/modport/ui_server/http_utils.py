@@ -17,9 +17,11 @@ from ..desktop_i18n import t, validation_message
 
 MAX_BODY_DEFAULT = 65536
 MAX_BODY_WIKI = 2 * 1024 * 1024
+MAX_BODY_CHAT = 20 * 1024 * 1024
 MAX_BODY_WEB_AUTH = 8192
 MAX_BODY_WEB_REWORK = 32768
 MAX_RESPONSE = 4 * 1024 * 1024
+MAX_RESPONSE_CHAT_ATTACHMENT = 8 * 1024 * 1024
 
 
 class RequestBodyError(Exception):

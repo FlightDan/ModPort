@@ -204,6 +204,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -211,7 +212,7 @@ def probe(argv):
     if not shutil.which(argv[0]):
         return {"status": "unknown", "reason": "probe_tool_missing"}
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
         return {"status": "available" if result.returncode == 0 else "unavailable", "exit_code": result.returncode, "output": (result.stdout + result.stderr)[-8192:]}
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "unknown", "reason": type(exc).__name__}
@@ -242,6 +243,15 @@ def main():
             xvfb={"status": "not_applicable", "started_by_preflight": False},
             audio_devices={"status": "unknown", "reason": "requires_actual_native_audio_initialization"},
             platform="windows")
+    elif sys.platform == "darwin":
+        # macOS Cocoa/Metal display and CoreAudio availability are established
+        # by the actual game, not Linux X11/ALSA utility presence.
+        report.update(
+            display={"status": "unknown", "reason": "requires_actual_native_window_initialization"},
+            opengl={"status": "unknown", "reason": "requires_actual_game_lwjgl_initialization"},
+            xvfb={"status": "not_applicable", "started_by_preflight": False},
+            audio_devices={"status": "unknown", "reason": "requires_actual_native_audio_initialization"},
+            platform="macos")
     print("MODPORT_CLIENT_PREFLIGHT " + json.dumps(report, sort_keys=True), flush=True)
 
 
@@ -461,6 +471,7 @@ def interrupted(signum, frame):
 
 
 def spawn(argv, **kwargs):
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
     if os.name == "nt":
         # Children retain the outer AppContainer token and host-owned Job.
         # The host verifies Job cleanup after this wrapper exits.

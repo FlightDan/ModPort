@@ -471,9 +471,12 @@ def convert_workspace_paths(value: str, source, destination, *, windows=False) -
                   flags=re.IGNORECASE if windows else 0)
 
 
-def _build_staged_command(root, stage, args, options, *, windows):
+def _build_staged_command(root, stage, args, options, *, windows, macos=False):
     if windows:
         from .windows_build import build_command
+        return build_command(root, stage, args, _workspace_staged=True, **options)
+    if macos:
+        from .macos_build import build_command
         return build_command(root, stage, args, _workspace_staged=True, **options)
     from .handlers import _sandboxed_build_command
     return _sandboxed_build_command(root, stage, args, **options)
@@ -495,7 +498,7 @@ def _synthetic_build_git(root, source, stage, private):
     environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                        GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0', GIT_ATTR_NOSYSTEM='1')
     deadline = time.monotonic() + INVENTORY_SECONDS
-    flags = ['-c', 'core.hooksPath=' + os.devnull, '-c', 'core.fsmonitor=false',
+    flags = ['-c', 'core.longpaths=true', '-c', 'core.hooksPath=' + os.devnull, '-c', 'core.fsmonitor=false',
              '-c', 'core.untrackedCache=false', '-c', 'credential.helper=',
              '-c', 'commit.gpgsign=false', '-c', 'user.name=ModPort',
              '-c', 'user.email=modport@localhost']
@@ -567,15 +570,17 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
         return None
     started = time.monotonic()
     windows = sandbox_kwargs.pop('_native_windows', os.name == 'nt')
+    macos = sandbox_kwargs.pop('_native_macos', (not windows) and sys.platform == 'darwin')
+    native_host_paths = windows or macos
     private = make_private_directory(Path(root).absolute() / 'toolchains' / 'local-build-stages' / uuid4().hex)
     stage, baseline = create_build_stage(Path(worktree), private)
     git_directory = _synthetic_build_git(root, Path(worktree), stage, private)
-    destination = stage if windows else '/workspace'
+    destination = stage if native_host_paths else '/workspace'
     options = dict(sandbox_kwargs)
     # The caller holds one environment lease around staging, execution and
     # output synchronization. A nested wrapper here would wait on its parent.
     options['_defer_shared_lease'] = True
-    if windows and git_directory is not None:
+    if native_host_paths and git_directory is not None:
         options['_project_git'] = git_directory
     values = [convert_workspace_paths(value, worktree, destination, windows=windows) for value in args]
     options['environment'] = {key: convert_workspace_paths(value, worktree, destination, windows=windows)
@@ -584,8 +589,8 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
         options['timeout_seconds'] -= time.monotonic() - started
         if options['timeout_seconds'] <= 0:
             raise TimeoutError('build deadline exhausted while preparing isolated workspace')
-    native = _build_staged_command(root, stage, values, options, windows=windows)
-    if not windows and git_directory is not None:
+    native = _build_staged_command(root, stage, values, options, windows=windows, macos=macos)
+    if not native_host_paths and git_directory is not None:
         boundary = native.index('--chdir') if '--chdir' in native else native.index('--')
         native[boundary:boundary] = ['--ro-bind', str(git_directory), '/project-git',
             '--setenv', 'GIT_DIR', '/project-git', '--setenv', 'GIT_WORK_TREE', '/workspace',
@@ -593,7 +598,7 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
             '--setenv', 'GIT_CONFIG_NOSYSTEM', '1', '--setenv', 'GIT_ATTR_NOSYSTEM', '1',
             '--setenv', 'GIT_OPTIONAL_LOCKS', '0']
     timeout = options.get('timeout_seconds')
-    if windows:
+    if native_host_paths:
         timeout = float(native[native.index('--timeout') + 1])
     elif timeout is None:
         op_opts = getattr(options.get('operation'), 'options', None)
@@ -604,7 +609,7 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
     request = {'root': str(Path(root).absolute()), 'source': str(Path(worktree).absolute()),
                'stage': str(stage), 'baseline': str(baseline), 'argv': native,
                'timeout_seconds': timeout, 'deadline_epoch': time.time() + timeout,
-               'windows': windows}
+               'windows': windows, 'macos': macos}
     path = private / 'request.json'
     atomic_write(path, (json.dumps(request) + '\n').encode())
     source_root = Path(__file__).absolute().parents[1]
@@ -615,6 +620,10 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
 
 def windows_stage_command(root, worktree, args, **options):
     return prepare_external_build(root, worktree, args, _native_windows=True, **options)
+
+
+def macos_stage_command(root, worktree, args, **options):
+    return prepare_external_build(root, worktree, args, _native_windows=False, _native_macos=True, **options)
 
 
 def main(argv=None):
@@ -640,7 +649,7 @@ def main(argv=None):
             stream.write(data)
             stream.flush()
         result = capture_process(request['argv'], cwd=stage, timeout=timeout, on_chunk=output)
-        if request['windows']:
+        if request.get('windows') or request.get('macos'):
             native = request['argv']
             spec_path = Path(native[native.index('--spec') + 1])
             lifecycle = json.loads((spec_path.parent / 'sandbox-lifecycle.json').read_text())

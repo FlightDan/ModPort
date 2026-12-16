@@ -5,7 +5,9 @@ import os
 import json
 from pathlib import Path
 import re
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 from urllib.parse import urlsplit
@@ -349,11 +351,12 @@ def bailian_provider_config() -> dict:
     }}
 
 
-def managed_provider_config() -> dict:
+def managed_provider_config(env: Mapping[str, str] | None = None) -> dict:
     """Expose both authorized providers to a single managed assignment."""
     from .desktop_model_settings import (MAX_SETTINGS_BYTES, PROVIDER_CONFIG_ENV,
                                          provider_key_environment, validate_providers)
-    configured = os.environ.get(PROVIDER_CONFIG_ENV)
+    eff_env = os.environ if env is None else {**os.environ, **{str(k): str(v) for k, v in env.items()}}
+    configured = eff_env.get(PROVIDER_CONFIG_ENV)
     if configured is not None:
         if len(configured.encode('utf-8')) > MAX_SETTINGS_BYTES:
             raise ValueError('Desktop provider configuration exceeds its size limit')
@@ -367,7 +370,7 @@ def managed_provider_config() -> dict:
             options = {'baseURL': provider['base_url']}
             # An absent key leaves local/no-auth endpoints and existing OpenCode
             # OAuth logins available; never manufacture placeholder credentials.
-            if os.environ.get(credential):
+            if eff_env.get(credential):
                 options['apiKey'] = '{env:' + credential + '}'
             elif provider['api_type'] == 'openai' and provider['id'] != 'openai':
                 # The OpenAI SDK falls back to OPENAI_API_KEY only when its
@@ -528,6 +531,289 @@ def is_quota_exhausted_error(error: Any) -> bool:
     if provider_failure_kind(error) == 'provider_quota':
         return True
     return is_quota_exhausted_text(str(error))
+
+
+ACTIVE_CHAT_IMAGES: ContextVar[tuple[dict[str, Any], ...]] = ContextVar(
+    "modport_active_chat_images", default=()
+)
+ACTIVE_CHAT_USE_LIVE_SETTINGS: ContextVar[bool] = ContextVar(
+    "modport_active_chat_use_live_settings", default=False
+)
+
+
+@contextmanager
+def bind_chat_multimodal_context(
+    *,
+    images: Sequence[Mapping[str, Any]] = (),
+    use_live_settings: bool = False,
+) -> Iterator[None]:
+    """Bind per-invocation Supervisor chat images and live-settings lookup without mutating os.environ."""
+    img_tuple = tuple(dict(item) for item in images if isinstance(item, Mapping))
+    tok_imgs = ACTIVE_CHAT_IMAGES.set(img_tuple)
+    tok_live = ACTIVE_CHAT_USE_LIVE_SETTINGS.set(bool(use_live_settings))
+    try:
+        yield
+    finally:
+        ACTIVE_CHAT_IMAGES.reset(tok_imgs)
+        ACTIVE_CHAT_USE_LIVE_SETTINGS.reset(tok_live)
+
+
+_MULTIMODAL_UNSUPPORTED_MARKERS = (
+    "unknown variant `image_url`",
+    "unknown variant 'image_url'",
+    'unknown variant "image_url"',
+    "unknown variant `image`",
+    "unknown variant 'image'",
+    'unknown variant "image"',
+    "image_url is only supported",
+    "image_url is not supported",
+    "image_url not supported",
+    "does not support image",
+    "doesn't support image",
+    "do not support image",
+    "not support image",
+    "does not support vision",
+    "doesn't support vision",
+    "vision is not supported",
+    "vision not supported",
+    "vision is not enabled",
+    "not a vision model",
+    "non-vision",
+    "does not support multimodal",
+    "doesn't support multimodal",
+    "multimodal is not supported",
+    "multimodal not supported",
+    "multimodal input is not supported",
+    "not a multimodal model",
+    "not multimodal",
+    "image input is not supported",
+    "image input not supported",
+    "image inputs are not supported",
+    "image inputs not supported",
+    "images are not supported",
+    "no endpoints found that support image",
+    "cannot read images",
+    "cannot process images",
+    "cannot accept images",
+    "unable to process images",
+    "unable to read images",
+    "only supports text",
+    "only support text",
+    "text-only model",
+    "text only model",
+    "unsupported content type",
+    "invalid content type",
+    "unsupported content block",
+    "unknown block type",
+    "content must be a string",
+    "content field must be a string",
+    "expected a string",
+    "expected string, received array",
+    "input should be a valid string",
+    "missing mmproj",
+    "mmproj",
+    "不支持图片",
+    "不支持图像",
+    "不支持多模态",
+    "不支持视觉",
+    "非视觉模型",
+    "非多模态",
+    "仅支持文本",
+    "不支持传入图片",
+    "不支持图像输入",
+    "不支持图片输入",
+    "未开启视觉",
+    "模型不支持图",
+)
+
+_IMAGE_PAYLOAD_ONLY_ERROR_MARKERS = (
+    "image exceeds",
+    "image is too large",
+    "image size exceeds",
+    "maximum image size",
+    "image too large",
+    "invalid base64",
+    "corrupt image",
+    "image dimensions",
+    "too many images",
+)
+
+_IMAGE_TOPIC_TERMS = (
+    "image_url",
+    "image",
+    "vision",
+    "multimodal",
+    "multi-modal",
+    "图片",
+    "图像",
+    "多模态",
+    "视觉",
+)
+
+_UNSUPPORTED_CAPABILITY_TERMS = (
+    "not support",
+    "unsupported",
+    "doesn't support",
+    "does not support",
+    "not allowed",
+    "expected `text`",
+    "expected 'text'",
+    "expected text",
+    "not enabled",
+    "cannot ",
+    "unable to",
+    "不支持",
+    "不允许",
+    "仅支持文本",
+)
+
+
+def _collect_error_texts_and_codes(error: Any) -> tuple[str, set[str]]:
+    parts: list[str] = []
+    codes: set[str] = set()
+    seen: set[int] = set()
+    stack: list[Any] = [error]
+    while stack:
+        cur = stack.pop()
+        if cur is None:
+            continue
+        oid = id(cur)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        if isinstance(cur, str):
+            if cur.strip():
+                parts.append(cur)
+            continue
+        if isinstance(cur, Mapping):
+            raw_code = cur.get("code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                codes.add(raw_code.strip().casefold())
+            try:
+                parts.append(json.dumps(dict(cur), ensure_ascii=False, default=str))
+            except Exception:
+                parts.append(str(cur))
+            continue
+        raw_code = getattr(cur, "code", None)
+        if isinstance(raw_code, str) and raw_code.strip():
+            codes.add(raw_code.strip().casefold())
+        details = getattr(cur, "details", None)
+        if details is not None:
+            stack.append(details)
+        if isinstance(cur, BaseException):
+            txt = str(cur)
+            if txt.strip():
+                parts.append(txt)
+            if cur.__cause__ is not None:
+                stack.append(cur.__cause__)
+            if cur.__context__ is not None:
+                stack.append(cur.__context__)
+            nested_errs = getattr(cur, "errors", None)
+            if isinstance(nested_errs, list):
+                stack.extend(nested_errs[-4:])
+        else:
+            parts.append(str(cur))
+    return "\n".join(parts), codes
+
+
+def is_multimodal_unsupported_error(error: Any, *, has_images: bool = True) -> bool:
+    """Return True when an upstream model error indicates the selected model lacks image/multimodal support."""
+    if error is None:
+        return False
+    combined, codes = _collect_error_texts_and_codes(error)
+    if "multimodal_unsupported" in codes:
+        return True
+    if not has_images:
+        return False
+    lower = combined.casefold()
+    if not lower.strip():
+        return False
+    if is_quota_exhausted_error(error) or is_quota_exhausted_text(lower):
+        return False
+    failure_kind = provider_failure_kind(error)
+    if failure_kind in {
+        "provider_authentication",
+        "provider_rate_limit",
+        "provider_unavailable",
+        "provider_protocol_error",
+        "provider_quota",
+    }:
+        return False
+    if any(
+        tok in lower
+        for tok in (
+            "context_length_exceeded",
+            "maximum context length",
+            "prompt is too long",
+            "too many tokens",
+        )
+    ):
+        return False
+    if any(marker in lower for marker in _MULTIMODAL_UNSUPPORTED_MARKERS):
+        return True
+    if any(marker in lower for marker in _IMAGE_PAYLOAD_ONLY_ERROR_MARKERS):
+        return False
+    if any(topic in lower for topic in _IMAGE_TOPIC_TERMS) and any(
+        term in lower for term in _UNSUPPORTED_CAPABILITY_TERMS
+    ):
+        return True
+    return False
+
+
+def _inject_multimodal_images(
+    messages: Sequence[Mapping[str, Any]],
+    images: Sequence[Mapping[str, Any]],
+    *,
+    wire: str,
+) -> list[dict[str, Any]]:
+    """Attach multimodal image blocks to the initial Supervisor chat user message for the target wire protocol."""
+    copied = [dict(m) for m in messages]
+    if not images:
+        return copied
+    image_blocks: list[dict[str, Any]] = []
+    for img in images:
+        mime = str(img.get("mime_type") or "").strip()
+        b64 = str(img.get("base64") or "").strip()
+        if not mime or not b64:
+            continue
+        if wire == "anthropic":
+            image_blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": b64,
+                },
+            })
+        else:
+            image_blocks.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            })
+    if not image_blocks:
+        return copied
+    target_idx: int | None = None
+    for idx, msg in enumerate(copied):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and '"desktop_chat"' in content:
+            target_idx = idx
+            break
+        if target_idx is None:
+            target_idx = idx
+    if target_idx is None:
+        return copied
+    msg = dict(copied[target_idx])
+    content = msg.get("content")
+    if isinstance(content, list):
+        blocks = [dict(b) if isinstance(b, Mapping) else {"type": "text", "text": str(b)} for b in content]
+    else:
+        text = str(content or "").strip() or "Please inspect the attached image(s)."
+        blocks = [{"type": "text", "text": text}]
+    msg["content"] = [*blocks, *image_blocks]
+    copied[target_idx] = msg
+    return copied
 
 
 def _classify_http_status_and_body(status: Any, body: Any) -> str | None:
@@ -749,31 +1035,82 @@ class ModPortModelClient:
         base_url: str | None = None,
         api_key: str | None = None,
         default_timeout: float = 120.0,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._model_policy = dict(model_policy or {})
         self._base_url = base_url
         self._api_key = api_key
         self._default_timeout = float(default_timeout)
+        self._env: dict[str, str] | None = (
+            {str(k): str(v) for k, v in env.items()} if env is not None else None
+        )
 
     @staticmethod
     def _resolve_option_api_key(
         options: Mapping[str, Any],
         env_names: list[str] | tuple[str, ...],
+        *,
+        env: Mapping[str, str] | None = None,
     ) -> str | None:
+        eff_env = os.environ if env is None else {**os.environ, **dict(env)}
         if 'apiKey' in options:
             raw_key = options.get('apiKey')
             if isinstance(raw_key, str):
                 env_match = re.fullmatch(r'\{env:([A-Za-z_][A-Za-z0-9_]*)\}', raw_key.strip())
                 if env_match:
-                    val = os.environ.get(env_match.group(1), '').strip()
+                    val = eff_env.get(env_match.group(1), '').strip()
                     return val if val else None
                 return raw_key.strip()
             if raw_key is None:
                 return None
         for var_name in env_names:
-            val = os.environ.get(str(var_name), '').strip()
+            val = eff_env.get(str(var_name), '').strip()
             if val:
                 return val
+        return None
+
+    def _resolve_live_desktop_target(
+        self,
+        provider: str,
+        model_id: str,
+    ) -> tuple[str | None, str | None, str, int | None] | None:
+        data_root = (
+            (self._env.get("MODPORT_DATA_ROOT", "") if self._env is not None else "")
+            or os.environ.get("MODPORT_DATA_ROOT", "")
+        ).strip()
+        if not data_root:
+            return None
+        settings_file = Path(data_root) / "model-settings" / "settings.json"
+        if not settings_file.is_file() or settings_file.is_symlink():
+            return None
+        try:
+            from .desktop_model_settings import ModelSettingsStore
+
+            store = ModelSettingsStore(data_root)
+            cfg = store.read()
+            for item in cfg.get("providers") or ():
+                if not isinstance(item, Mapping) or item.get("id") != provider:
+                    continue
+                base_url = str(item.get("base_url") or "").strip().rstrip("/")
+                if not base_url:
+                    return None
+                api_type = str(item.get("api_type") or "openai-compatible")
+                wire = "anthropic" if api_type == "anthropic" else "openai"
+                key = (
+                    self._api_key
+                    if self._api_key is not None
+                    else store.resolve_provider_key(provider)
+                )
+                max_out: int | None = None
+                for m in item.get("models") or ():
+                    if isinstance(m, Mapping) and m.get("id") == model_id:
+                        raw_out = m.get("max_output_tokens")
+                        if isinstance(raw_out, int) and raw_out > 0:
+                            max_out = raw_out
+                        break
+                return base_url, key, f"{wire}/{model_id}", max_out
+        except Exception:
+            return None
         return None
 
     def _resolve_model_target(self, model: str) -> tuple[str | None, str | None, str, int | None]:
@@ -782,7 +1119,11 @@ class ModPortModelClient:
         provider, model_id = parse_model_spec(model)
         if self._base_url is not None:
             return self._base_url.rstrip('/'), self._api_key, model, None
-        catalog = managed_provider_config()
+        if ACTIVE_CHAT_USE_LIVE_SETTINGS.get():
+            live_target = self._resolve_live_desktop_target(provider, model_id)
+            if live_target is not None:
+                return live_target
+        catalog = managed_provider_config(env=self._env)
         p_cfg = catalog.get(provider)
         if not isinstance(p_cfg, Mapping):
             return None, self._api_key, model, None
@@ -793,7 +1134,7 @@ class ModPortModelClient:
         key = (
             self._api_key
             if self._api_key is not None
-            else self._resolve_option_api_key(options, p_cfg.get('env') or ())
+            else self._resolve_option_api_key(options, p_cfg.get('env') or (), env=self._env)
         )
         wire = 'anthropic' if provider == 'anthropic' or p_cfg.get('npm') == '@ai-sdk/anthropic' else 'openai'
         models = p_cfg.get('models') or {}
@@ -879,6 +1220,9 @@ class ModPortModelClient:
         wire_messages = _sanitize_messages_for_wire(bounded_messages)
         orig_provider, _ = parse_model_spec(model)
         wire_provider, _ = parse_model_spec(wire_model)
+        active_images = ACTIVE_CHAT_IMAGES.get()
+        if active_images:
+            wire_messages = _inject_multimodal_images(wire_messages, active_images, wire=wire_provider)
         sse_api_key = "" if (api_key is None and orig_provider != wire_provider) else api_key
         client = _HardQuotaGuardedSSEClient(base_url=base_url, api_key=sse_api_key, default_timeout=self._default_timeout)
 
@@ -896,6 +1240,16 @@ class ModPortModelClient:
                         cancel_check=cancel_check,
                     )
                 except AdapterError as adapter_exc:
+                    if active_images and is_multimodal_unsupported_error(adapter_exc, has_images=True):
+                        raw_details = getattr(adapter_exc, "details", None)
+                        merged_details = dict(raw_details) if isinstance(raw_details, Mapping) else {}
+                        merged_details["code"] = "multimodal_unsupported"
+                        merged_details["model"] = model
+                        raise AdapterError(
+                            str(adapter_exc),
+                            code="multimodal_unsupported",
+                            details=merged_details,
+                        ) from adapter_exc
                     if is_quota_exhausted_error(adapter_exc):
                         msg = str(adapter_exc)
                         if not is_hard_quota_exhausted(msg):
@@ -923,14 +1277,14 @@ class ModPortModelClient:
         try:
             return _invoke_with_protocol_guard(wire_messages)
         except AdapterError as exc:
-            if is_quota_exhausted_error(exc):
+            if getattr(exc, "code", None) == "multimodal_unsupported" or is_quota_exhausted_error(exc):
                 raise
-            est_cur = estimate_messages_tokens(wire_messages, tools)
+            est_cur = estimate_messages_tokens(bounded_messages, tools)
             if not is_context_length_error(exc, estimated_tokens=est_cur) or est_cur <= 1024:
                 raise
             emergency_budget = max(4096, min(max_in // 2, est_cur // 2))
             compacted, did_compact = compact_messages_for_budget(
-                wire_messages,
+                bounded_messages,
                 max_input_tokens=emergency_budget,
                 reserved_tokens=min(reserved, emergency_budget // 4),
                 tools=tools,
@@ -938,4 +1292,7 @@ class ModPortModelClient:
             )
             if not did_compact:
                 raise
-            return _invoke_with_protocol_guard(_sanitize_messages_for_wire(compacted))
+            retry_messages = _sanitize_messages_for_wire(compacted)
+            if active_images:
+                retry_messages = _inject_multimodal_images(retry_messages, active_images, wire=wire_provider)
+            return _invoke_with_protocol_guard(retry_messages)

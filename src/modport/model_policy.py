@@ -25,6 +25,11 @@ ROLE_STAGES = {
     "summary": frozenset({"prompt_summary"}),
     "subagent": frozenset(),
 }
+ROLE_PARENTS = {
+    "subagent": "coder",
+    "contract_review": "planner",
+    "supervisor": "planner",
+}
 
 
 def _clean_text(value: str, label: str) -> str:
@@ -218,16 +223,38 @@ def load_model_config(path: str | Path | None = None) -> dict[str, Any]:
     return validate_model_config(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
 
 
+def _resolve_role_chain(validated: dict[str, Any], role: str | None) -> dict[str, Any]:
+    current = role
+    seen: set[str] = set()
+    while current is not None and current not in seen:
+        seen.add(current)
+        role_selection = validated["roles"].get(current)
+        if role_selection is not None:
+            return role_selection
+        current = ROLE_PARENTS.get(current)
+    return validated["default"]
+
+
+def resolve_role_selection(config: Any, role: str) -> dict[str, Any]:
+    """Select frozen settings for a role, following parent role inheritance and default."""
+    validated = validate_model_config(config)
+    if role == "default":
+        return validated["default"]
+    if role not in ROLE_STAGES:
+        raise ValueError("unknown model configuration role")
+    return _resolve_role_chain(validated, role)
+
+
 def resolve_model_selection(config: Any, stage: str | None = None) -> dict[str, Any]:
     """Select frozen provider/model settings, including an optional fallback."""
     validated = validate_model_config(config)
-    if stage == "subagent":
-        return validated["roles"].get("subagent") or resolve_model_selection(validated, "coder")
+    if stage is None:
+        return validated["default"]
     selection = validated["stages"].get(stage)
-    if selection is None:
-        role = next((r for r, stages in ROLE_STAGES.items() if stage in stages), None)
-        selection = validated["roles"].get(role, validated["default"])
-    return selection
+    if selection is not None:
+        return selection
+    role = stage if stage in ROLE_STAGES else next((r for r, stages in ROLE_STAGES.items() if stage in stages), None)
+    return _resolve_role_chain(validated, role)
 
 
 def resolve_model(config: Any, stage: str | None = None) -> tuple[str, str]:

@@ -211,6 +211,7 @@ def git_command(
         "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ATTR_NOSYSTEM": "1",
     })
     opts = [
+        "-c", "core.longpaths=true",
         "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
         "-c", "core.untrackedCache=false", "-c", f"core.attributesFile={os.devnull}",
         "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
@@ -223,6 +224,12 @@ def git_command(
 
 def git_probe(arguments: list[str] | tuple[str, ...], **options: Any) -> subprocess.CompletedProcess[Any]:
     argv, env = git_command(arguments, cwd=options.get("cwd"), environment=options.get("env"))
+    if argv and Path(argv[0]).name.lower() in {"git", "git.exe"} and "core.longpaths=true" not in argv:
+        argv = [argv[0], "-c", "core.longpaths=true", *argv[1:]]
     if env is not None:
         options["env"] = env
+    if "input" not in options and "stdin" not in options:
+        options["stdin"] = subprocess.DEVNULL
+    if os.name == "nt" and "creationflags" not in options:
+        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.run(argv, **options)

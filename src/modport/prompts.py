@@ -40,7 +40,8 @@ STAGE_PROMPTS: dict[str, str] = {
         "coder[__integrate__] owns ALL repository files directly and must edit any failing source, mixin, descriptor, or "
         "resource file in place without deferring to historical plan unit names) against .modport/in/locked-manifest.json. "
         "Inspect initial_compile_errors, deterministic_hints / _modport_deterministic_hints (rule-scan recommendations, "
-        "missing rule coverage notices, and target-JAR @Mixin class/member/descriptor mismatches), topology_warnings, "
+        "missing rule coverage notices, and target-JAR @Mixin class/member/descriptor mismatches), _modport_wiki_pitfalls "
+        "(pre-matched SPO migration pitfalls and replacement patterns), topology_warnings, "
         "_sdk_rework_feedback, _modport_unit_compile_diagnostics, and _modport_gate_diagnostics, run "
         "'./gradlew --no-daemon compileJava' via build (use glob/grep/read/edit rather than shell python/sed scripts for code edits) to fix "
         "all owned compile errors and broken @Mixin targets in one turn (host target_verify runs the automated self-halting runtime probes after you "
@@ -92,7 +93,8 @@ STAGE_PROMPTS: dict[str, str] = {
     ),
     "supervisor": (
         "Inspect branch fault diagnostics, pre-park escalation/stagnation audits, periodic progress summaries, or "
-        "operator questions. For workflow incidents and audits, call decide; for desktop_chat questions, "
+        "operator questions. For workflow incidents and audits, call decide; for desktop_chat questions (which may "
+        "include operator-attached screenshots/images alongside workspace and diagnostic evidence), "
         "reply directly in plain text. When kind=='periodic', call action='ok' (never action='wait' on internal tickets). "
         "Use unit_ownership, failing_file_owners, settled_handoffs, last_decisions, and proposed_decision (plus "
         "proof, which can also read host artifacts/diagnostics/* and logs/neoforge-*-probe*.log): "

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import re
@@ -24,8 +24,16 @@ from .build_preparation import (
     authenticate_target_config,
     draft_build_preparation,
 )
-from .codemod import VersionIdentity, apply_codemod, audited_import_rules, loader_transition_rules, plan_codemod
-from .mixin_target_check import verify_mixin_targets
+from .codemod import (
+    CodemodRule,
+    RuleEvidence,
+    VersionIdentity,
+    apply_codemod,
+    audited_import_rules,
+    loader_transition_rules,
+    plan_codemod,
+)
+from .mixin_target_check import LazyJarClassIndex, resolve_target_platform_jars, verify_mixin_targets
 from .models import LockedManifest
 from .skill_runtime import resolve_and_freeze_skills
 from .triad_contracts import run_dir_from_ctx, triad_step
@@ -166,6 +174,7 @@ def build_deterministic_hints_doc(
     resolved_doc: Mapping[str, Any] | None,
     scan_doc: Mapping[str, Any] | None,
     mixin_doc: Mapping[str, Any] | None,
+    wiki_pitfalls: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble bounded, read-only deterministic scan & @Mixin target hints for architect/coder."""
     scan_map = dict(scan_doc) if isinstance(scan_doc, Mapping) else {}
@@ -225,7 +234,7 @@ def build_deterministic_hints_doc(
     if not missing_kinds and isinstance(resolved_map.get("missing_kinds"), list):
         missing_kinds = [str(k) for k in resolved_map["missing_kinds"]]
 
-    return {
+    out_doc: dict[str, Any] = {
         "schema_version": 1,
         "workflow_mode": workflow_mode,
         "candidate_commit": candidate_sha,
@@ -239,6 +248,163 @@ def build_deterministic_hints_doc(
         "mixin_target_check": mixin_map,
         "acceptance_evidence": False,
     }
+    if wiki_pitfalls:
+        out_doc["wiki_pitfalls"] = [dict(item) for item in list(wiki_pitfalls)[:16]]
+    return out_doc
+
+
+def _target_jar_accepts_import(index: LazyJarClassIndex, dotted_class: str, target_loader: str) -> bool:
+    """Return False ONLY when target platform/loader JARs cover the namespace and the class is missing."""
+    internal = dotted_class.strip().replace(".", "/")
+    if not internal:
+        return False
+    if index.has_class(internal):
+        return True
+    parts = internal.split("/")
+    for split_idx in range(len(parts) - 1, 0, -1):
+        cand = "/".join(parts[:split_idx]) + "/" + "$".join(parts[split_idx:])
+        if index.has_class(cand):
+            return True
+    if index.covers_platform_class(internal, target_loader=target_loader):
+        return False
+    return True
+
+
+def _prepare_and_load_wiki_codemod_rules(
+    root: Path,
+    ws: Path,
+    *,
+    src_id: VersionIdentity,
+    tgt_id: VersionIdentity,
+    resolved_doc: Mapping[str, Any],
+    src_data: Mapping[str, Any],
+) -> tuple[list[CodemodRule], list[dict[str, str]]]:
+    """Prepare local-cache Wiki references and convert target-JAR-verified Track-1 rules into CodemodRules."""
+    from .wiki_knowledge import REPOSITORY_URL, load_run_wiki_codemod_rules, prepare_references
+
+    req_doc: dict[str, Any] = {}
+    for candidate_p in (root / "run.json", root / "request.json", ws / ".modport/in/source.json"):
+        if candidate_p.is_file() and not candidate_p.is_symlink():
+            try:
+                loaded = json.loads(candidate_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    inner = loaded.get("request") if isinstance(loaded.get("request"), Mapping) else loaded
+                    req_doc = {**dict(inner), **req_doc}
+            except (OSError, ValueError):
+                continue
+    req_doc = {**dict(src_data), **req_doc}
+    if req_doc.get("wiki_enabled") is False:
+        return [], []
+
+    identities: dict[str, Any] = {}
+    raw_ids = resolved_doc.get("identities") if isinstance(resolved_doc.get("identities"), Mapping) else {}
+    if isinstance(raw_ids.get("platform"), Mapping):
+        identities["platform"] = dict(raw_ids["platform"])
+    else:
+        identities["platform"] = {
+            "source": src_id.to_dict(),
+            "target": tgt_id.to_dict(),
+        }
+    if isinstance(raw_ids.get("java"), Mapping):
+        identities["java"] = dict(raw_ids["java"])
+
+    if root.is_dir() and not root.is_symlink():
+        try:
+            prepare_references(
+                root,
+                identities,
+                revision=req_doc.get("wiki_revision"),
+                enabled=True,
+                offline=True,
+            )
+        except Exception:
+            return [], []
+
+    raw_wiki_rules = load_run_wiki_codemod_rules(root, kind="platform")
+    if not raw_wiki_rules:
+        return [], []
+
+    manifest_doc = _read_in_json(ws, ".modport/in/locked-manifest.json") or _read_in_json(root, "artifacts/locked-manifest.json")
+    resolved_jars: list[Path] = []
+    if root.is_dir() and any(r.get("kind") == "java_import" for r in raw_wiki_rules):
+        try:
+            jar_info = resolve_target_platform_jars(root, ws, manifest_doc or None, req_doc)
+            resolved_jars = list(jar_info.get("all_jars") or [])
+        except Exception:
+            resolved_jars = []
+
+    accepted: list[CodemodRule] = []
+    skipped: list[dict[str, str]] = []
+    ev = (
+        RuleEvidence(
+            source=REPOSITORY_URL,
+            locator="codemod-rules.json",
+            supports="Community Wiki pre-agent mechanical migration rule",
+        ),
+    )
+
+    if resolved_jars:
+        with LazyJarClassIndex(resolved_jars) as jar_index:
+            has_entries = bool(jar_index.entry_by_internal)
+            for idx, item in enumerate(raw_wiki_rules):
+                rkind = item["kind"]
+                s_val = item["source_value"]
+                t_val = item["target_value"]
+                if rkind == "java_import" and has_entries and not _target_jar_accepts_import(jar_index, t_val, tgt_id.loader):
+                    skipped.append({
+                        "id": str(item.get("id") or f"wiki-{idx + 1}"),
+                        "source_value": s_val,
+                        "target_value": t_val,
+                        "reason": "target_class_missing_in_locked_jars",
+                    })
+                    continue
+                try:
+                    accepted.append(
+                        CodemodRule(
+                            rule_id=f"wiki-{item.get('id') or (idx + 1)}",
+                            kind=rkind,
+                            source_identity=src_id,
+                            target_identity=tgt_id,
+                            source_value=s_val,
+                            target_value=t_val,
+                            evidence=ev,
+                            mode="transform",
+                            files=tuple(item.get("files") or ()),
+                            object_path=tuple(item.get("object_path") or ()),
+                        )
+                    )
+                except ValueError as exc:
+                    skipped.append({
+                        "id": str(item.get("id") or f"wiki-{idx + 1}"),
+                        "source_value": s_val,
+                        "target_value": t_val,
+                        "reason": str(exc)[:160],
+                    })
+    else:
+        for idx, item in enumerate(raw_wiki_rules):
+            try:
+                accepted.append(
+                    CodemodRule(
+                        rule_id=f"wiki-{item.get('id') or (idx + 1)}",
+                        kind=item["kind"],
+                        source_identity=src_id,
+                        target_identity=tgt_id,
+                        source_value=item["source_value"],
+                        target_value=item["target_value"],
+                        evidence=ev,
+                        mode="transform",
+                        files=tuple(item.get("files") or ()),
+                        object_path=tuple(item.get("object_path") or ()),
+                    )
+                )
+            except ValueError as exc:
+                skipped.append({
+                    "id": str(item.get("id") or f"wiki-{idx + 1}"),
+                    "source_value": item["source_value"],
+                    "target_value": item["target_value"],
+                    "reason": str(exc)[:160],
+                })
+    return accepted, skipped
 
 
 def run_deterministic_codemod(
@@ -290,20 +456,39 @@ def run_deterministic_codemod(
         symbols = {"scope": "empty", "artifacts": [], "diagnostics": []}
     _write_out_json(ws, ".modport/out/dependency-symbols.json", symbols)
 
-    rules = loader_transition_rules(src_id, tgt_id, mode="transform", workspace=ws) or audited_import_rules(mode="transform")
+    base_rules = list(loader_transition_rules(src_id, tgt_id, mode="transform", workspace=ws) or audited_import_rules(mode="transform"))
+    wiki_rules, skipped_wiki_rules = _prepare_and_load_wiki_codemod_rules(
+        root,
+        ws,
+        src_id=src_id,
+        tgt_id=tgt_id,
+        resolved_doc=eff_resolved,
+        src_data=src_data,
+    )
+    existing_sources = {(r.kind, r.source_value) for r in base_rules}
+    merged_wiki_count = 0
+    for w_rule in wiki_rules:
+        if (w_rule.kind, w_rule.source_value) not in existing_sources:
+            existing_sources.add((w_rule.kind, w_rule.source_value))
+            base_rules.append(w_rule)
+            merged_wiki_count += 1
+    rules = tuple(base_rules)
     plan = plan_codemod(ws, source_identity=src_id, target_identity=tgt_id, rules=rules)
     _write_out_json(ws, ".modport/out/codemod-plan.json", plan.to_dict())
     applied = apply_codemod(ws, plan)
     product_state = "produced" if applied.applied_changes > 0 else "empty_valid"
-    report = {
+    report: dict[str, Any] = {
         "schema_version": 1,
         "before_commit": before_sha,
         "after_commit": before_sha,
         "product_state": product_state,
         "applied_changes": applied.applied_changes,
         "changed_paths": list(applied.changed_paths),
+        "wiki_codemod_rules_loaded": merged_wiki_count,
         "acceptance_evidence": False,
     }
+    if skipped_wiki_rules:
+        report["wiki_codemod_skipped_rules"] = skipped_wiki_rules
     _write_out_json(ws, ".modport/out/codemod.json", report)
     return {
         "product_state": product_state,
@@ -422,12 +607,27 @@ def step_codemod_prepare(ctx: StepContext, *, source: Any, env: Any) -> dict[str
     _write_out_json(ws, ".modport/out/mixin-target-check.json", mixin_doc)
     scan_doc = _read_in_json(ws, ".modport/out/mod-scan.json")
     candidate_sha = ctx.base_sha or str(_unwrap_data(source).get("source_commit") or ("0" * 40))
+    wiki_pitfalls: list[dict[str, Any]] = []
+    if root.is_dir() and not root.is_symlink():
+        try:
+            from .graph_rag import match_wiki_pitfalls_for_unit, run_graph_path, sync_run_graph
+
+            sync_run_graph(root, workspace=ws)
+            wiki_pitfalls = match_wiki_pitfalls_for_unit(
+                run_graph_path(root),
+                workspace=ws,
+                owned_paths=["**"],
+                limit=12,
+            )
+        except Exception:
+            wiki_pitfalls = []
     hints_doc = build_deterministic_hints_doc(
         workflow_mode=str((req_doc or {}).get("workflow_mode") or "migration") if isinstance(req_doc, Mapping) else "migration",
         candidate_sha=candidate_sha,
         resolved_doc=resolved_doc,
         scan_doc=scan_doc,
         mixin_doc=mixin_doc,
+        wiki_pitfalls=wiki_pitfalls,
     )
     _write_out_json(ws, ".modport/out/deterministic-hints.json", hints_doc)
     if root.is_dir():

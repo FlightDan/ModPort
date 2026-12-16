@@ -664,10 +664,11 @@ def integrate_coder_units(
     merged_sha = ctx.base_sha or dev_base_sha
     distinct_heads = list(dict.fromkeys(h for h in coder_heads if h and h != dev_base_sha))
     if distinct_heads:
+        safe_tid = re.sub(r"[^A-Za-z0-9_-]+", "_", ctx.ticket_id).strip("_-")[-20:] or "integrate"
         merge_res = ctx.git.merge_commits(
             None,
             distinct_heads,
-            ref_name=f"refs/sdk/integrate/{ctx.ticket_id.replace(':', '_')}/r{ctx.rev}",
+            ref_name=f"refs/sdk/integrate/{safe_tid}/r{ctx.rev}",
             message=f"Integrate coder units: {', '.join(units)}",
         )
         assert merge_res.merged_commit is not None

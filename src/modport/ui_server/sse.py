@@ -37,13 +37,19 @@ async def build_run_sse_response(
         nonlocal last_sig
         yield _format_sse_frame("run_snapshot", initial)
         last_activity = time.monotonic()
-        sleep_step = max(0.02, float(poll_interval))
+        base_step = max(0.02, float(poll_interval))
         keepalive = max(0.05, float(keepalive_interval))
+        current: Any = initial
         while True:
             if shutdown_event is not None and shutdown_event.is_set():
                 break
             if await request.is_disconnected():
                 break
+            boot_active = isinstance(current, dict) and (
+                str(current.get("status") or "") in {"preparing", "preparing_workspace", "submitting", "launching"}
+                or bool((current.get("bootstrap") or {}).get("active"))
+            )
+            sleep_step = min(base_step, 0.2) if boot_active else base_step
             if shutdown_event is not None:
                 try:
                     await asyncio.wait_for(shutdown_event.wait(), timeout=sleep_step)

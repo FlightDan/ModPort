@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 from typing import Any
 
 from .client_harness import (
@@ -2806,7 +2807,7 @@ def _safe_execution_token(execution_id: str) -> str:
 
 
 def _sandbox_wiring_path(root: Path, relative_under_wiring: str) -> str:
-    if os.name == "nt":
+    if os.name == "nt" or sys.platform == "darwin":
         return str((root / "artifacts" / "harness-wiring" / relative_under_wiring).resolve())
     return "/modport-wiring/" + relative_under_wiring.lstrip("/")
 
@@ -3270,7 +3271,7 @@ def _run_probe_side(
         use_locked_probe=use_locked_probe,
     )
     launch_script = _stage_client_launch_support(root, execution_id) if side == "client" else None
-    binary_sandbox = (str(binary_classes_dir.resolve()) if os.name == "nt" else "/modport-artifact/classes") if binary_classes_dir is not None else None
+    binary_sandbox = (str(binary_classes_dir.resolve()) if (os.name == "nt" or sys.platform == "darwin") else "/modport-artifact/classes") if binary_classes_dir is not None else None
     eff_root = Path(root).resolve()
     manifest_doc = (
         manifest.to_dict()
@@ -3279,7 +3280,7 @@ def _run_probe_side(
     )
     init_name = f"{_safe_execution_token(execution_id)}-{side}-probe.init.gradle"
     init_path = root / "artifacts" / "harness-wiring" / init_name
-    init_arg = str(init_path.resolve()) if os.name == "nt" else f"/modport-wiring/{init_name}"
+    init_arg = str(init_path.resolve()) if (os.name == "nt" or sys.platform == "darwin") else f"/modport-wiring/{init_name}"
 
     if side == "server":
         tasks = [":runServer", *((":runGameTestServer",) if run_gametest else ())]
