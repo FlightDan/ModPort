@@ -22,6 +22,7 @@ export interface DagLayoutResult {
 export interface DagThemeColors {
   running: string;
   fault: string;
+  waiting?: string;
   defaultEdge: string;
 }
 
@@ -33,7 +34,8 @@ const DEFAULT_DAG_COLORS: DagThemeColors = {
 
 function edgeColorForState(state: NormalizedTaskState, colors: DagThemeColors): string {
   if (state === 'running') return colors.running;
-  if (state === 'failed' || state === 'blocked') return colors.fault;
+  if (state === 'failed') return colors.fault;
+  if (state === 'blocked' || state === 'queued') return colors.waiting ?? 'var(--boundary-brass)';
   return colors.defaultEdge;
 }
 

@@ -1,4 +1,4 @@
-"""Declarative ModPort 2.0.0 converged workflow orchestration over 11 @step gates and 6 AI Roles."""
+"""Declarative ModPort orchestration of deterministic steps and managed AI roles."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from dispatcher_sdk.workflows import (
 )
 
 from .agent_runtime import _matches_owned_path
+from .environment_repair import ACTIONS
 from .probe_contract import MAX_PROBE_ADAPT_ATTEMPTS, format_probe_validation_feedback
 from .sdk_compat import sdk_state_dir
 from .triad_contracts import AGENT_ROLES, STEPS, ensure_steps_loaded
@@ -59,6 +60,7 @@ ensure_steps_loaded()
     role_skill_diff,
     role_skill_review,
     role_probe_adapter,
+    role_environment_repair,
     role_supervisor,
 ) = (
     AGENT_ROLES["architect"],
@@ -67,6 +69,7 @@ ensure_steps_loaded()
     AGENT_ROLES["skill_diff"],
     AGENT_ROLES["skill_review"],
     AGENT_ROLES["probe_adapter"],
+    AGENT_ROLES["environment_repair"],
     AGENT_ROLES["supervisor"],
 )
 
@@ -594,6 +597,46 @@ async def subwf_probe_prepare(ctx: WorkflowContext, *, env: Any, source: Any) ->
     raise RuntimeError("probe_prepare_pipeline exited without locking or parking")
 
 
+async def _environment_with_repair(ctx: WorkflowContext, src: Any, rework_limit: int):
+    """Apply only new host-approved changes and revalidate before downstream work."""
+    attempted: list[str] = []
+    with ctx.inline_faults(True):
+        env = await step_environment(source=src)
+    while not env.ok:
+        error = env.fault.error or {}
+        diagnostic = str(error.get("message", ""))
+        match = re.match(r"environment_([a-z_]+): ", diagnostic)
+        if error.get("type") != "EnvironmentFailure" or not match:
+            await ctx.dispatch_fault(env.fault)
+        category = match.group(1)
+        allowed = [a for a in ACTIONS.get(category, ()) if a not in attempted]
+        if "repo.maven.apache.org" not in diagnostic:
+            allowed = [a for a in allowed if a != "central_mirror"]
+        if "offline_cache" in attempted:
+            allowed = [a for a in allowed if a in ("private_jdk", "alternate_launcher", "conservative_gradle")]
+        if "refresh_dependencies" in attempted and "offline_cache" in allowed:
+            allowed.remove("offline_cache")
+        if allowed and len(attempted) < min(rework_limit, 2):
+            key = f"e{ctx.reopen_epoch}_r{len(attempted) + 1}"
+            choice = await role_environment_repair[key](
+                diagnostic=diagnostic[:3000], attempted=list(attempted), allowed_actions=allowed,
+            )
+            action = choice.data.get("action")
+            if action in allowed:
+                attempted.append(action)
+                with ctx.inline_faults(True):
+                    env = await step_environment[key](source=src, repairs=list(attempted))
+                continue
+
+        decision = await ctx.supervise(env.fault)
+        await ctx.park(
+            f"environment preparation blocked ({category})",
+            report={"blocker": "environment_" + category, "attempted": attempted, "diagnostic": diagnostic},
+            fault=env.fault, decision=decision,
+        )
+    return env
+
+
 @workflow(
     supervision=SupervisionPolicy(
         supervisor=role_supervisor,
@@ -621,7 +664,7 @@ async def modport_migration_workflow(ctx: WorkflowContext, request: dict[str, An
 
     if mode == "artifact_verification":
         src = await step_source(req_map)
-        env = await step_environment(source=src)
+        env = await _environment_with_repair(ctx, src, rework_limit)
         probe_kwargs: dict[str, Any] = {}
         if adaptive_probe:
             probe_kwargs["probe"] = await subwf_probe_prepare(env=env, source=src)
@@ -631,7 +674,7 @@ async def modport_migration_workflow(ctx: WorkflowContext, request: dict[str, An
 
     if mode == "skill_generation":
         src = await step_source(req_map)
-        env = await step_environment(source=src)
+        env = await _environment_with_repair(ctx, src, rework_limit)
         lookup = await step_skill_lookup(source=src, env=env)
         req_skill = str(req_map.get("skill_kind") or "").strip()
         raw_kinds = lookup.data.get("requested_kinds") if isinstance(lookup.data, Mapping) else None
@@ -681,7 +724,7 @@ async def modport_migration_workflow(ctx: WorkflowContext, request: dict[str, An
         return published.data
 
     src = await step_source(req_map)
-    env = await step_environment(source=src)
+    env = await _environment_with_repair(ctx, src, rework_limit)
     # Launch target-version probe preparation concurrently after environment; join only before target_verify.
     probe_ticket = subwf_probe_prepare(env=env, source=src) if adaptive_probe else None
 

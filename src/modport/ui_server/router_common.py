@@ -22,6 +22,7 @@ from .http_utils import (
 from .projection import redact_error_paths
 from .schemas import (
     ChatAttachmentResponse,
+    InvocationDetailResponse,
     ReworkRequest,
     ReworkResponse,
     RunArtifactResponse,
@@ -47,14 +48,29 @@ def _authorize(request: Request, *, is_post: bool = False) -> Response | None:
     return None
 
 
-def _validate_web_rework_body(body: dict[str, Any]) -> tuple[list[str] | None, str | None, bool, str | None] | Response:
-    allowed = {"target_ticket_ids", "instructions", "resume_only", "operation_id"}
+def _validate_web_rework_body(
+    body: dict[str, Any],
+) -> tuple[list[str] | None, str | None, bool, str | None, dict[str, Any]] | Response:
+    allowed = {
+        "target_ticket_ids",
+        "instructions",
+        "resume_only",
+        "operation_id",
+        "additional_seconds",
+        "additional_tokens",
+        "additional_agent_assignments",
+        "unlimited_budget",
+    }
     if set(body) - allowed:
         return json_reply(400, {"error": "请求包含不支持的参数"})
     targets = body.get("target_ticket_ids")
     instructions = body.get("instructions")
     resume_only = body.get("resume_only", False)
     operation_id = body.get("operation_id")
+    additional_seconds = body.get("additional_seconds")
+    additional_tokens = body.get("additional_tokens")
+    additional_agent_assignments = body.get("additional_agent_assignments")
+    unlimited_budget = body.get("unlimited_budget")
     if targets is not None and (
         not isinstance(targets, list)
         or not 1 <= len(targets) <= 16
@@ -69,7 +85,27 @@ def _validate_web_rework_body(body: dict[str, Any]) -> tuple[list[str] | None, s
         not isinstance(operation_id, str) or not operation_id.strip() or len(operation_id) > 160
     ):
         return json_reply(400, {"error": "operation_id 格式不正确"})
-    return targets, instructions, resume_only, operation_id
+    if unlimited_budget is not None and type(unlimited_budget) is not bool:
+        return json_reply(400, {"error": "unlimited_budget 必须为布尔值"})
+    if additional_seconds is not None and (
+        type(additional_seconds) is not int or not 0 <= additional_seconds <= 31_536_000
+    ):
+        return json_reply(400, {"error": "additional_seconds 参数范围无效"})
+    if additional_tokens is not None and (
+        type(additional_tokens) is not int or not 0 <= additional_tokens <= 100_000_000_000
+    ):
+        return json_reply(400, {"error": "additional_tokens 参数范围无效"})
+    if additional_agent_assignments is not None and (
+        type(additional_agent_assignments) is not int or not 0 <= additional_agent_assignments <= 1_000_000
+    ):
+        return json_reply(400, {"error": "additional_agent_assignments 参数范围无效"})
+    budget_kwargs = {
+        "additional_seconds": additional_seconds,
+        "additional_tokens": additional_tokens,
+        "additional_agent_assignments": additional_agent_assignments,
+        "unlimited_budget": unlimited_budget,
+    }
+    return targets, instructions, resume_only, operation_id, budget_kwargs
 
 
 def build_common_router() -> APIRouter:
@@ -122,6 +158,30 @@ def build_common_router() -> APIRouter:
             if mode == "desktop":
                 return desktop_error_reply(exc)
             return json_reply(503, {"error": "暂时无法读取进度，请稍后重试"})
+
+    @router.get(
+        "/api/runs/{run_id}/invocations/{invocation_id}",
+        openapi_extra=openapi_extra_for(response_model=InvocationDetailResponse),
+    )
+    async def get_invocation(request: Request, run_id: str, invocation_id: str) -> Response:
+        denied = _authorize(request)
+        if denied is not None:
+            return denied
+        try:
+            if request.app.state.mode == "desktop":
+                data = await run_shielded_sync(
+                    request, request.app.state.application.request, "GET",
+                    f"/api/runs/{run_id}/invocations/{invocation_id}", None,
+                )
+            else:
+                data = await run_shielded_sync(
+                    request, request.app.state.provider.read_invocation_detail, run_id, invocation_id,
+                )
+            return json_reply(200, data)
+        except (KeyError, FileNotFoundError):
+            return json_reply(404, {"error": "未找到该调用记录"})
+        except Exception:
+            return json_reply(503, {"error": "暂时无法读取调用记录"})
 
     @router.get(
         "/api/runs/{run_id}/artifact/{filename}",
@@ -256,7 +316,7 @@ def build_common_router() -> APIRouter:
         validated = _validate_web_rework_body(body)
         if isinstance(validated, Response):
             return validated
-        targets, instructions, resume_only, operation_id = validated
+        targets, instructions, resume_only, operation_id, budget_kwargs = validated
         try:
             data = await run_shielded_sync(
                 request,
@@ -266,6 +326,7 @@ def build_common_router() -> APIRouter:
                 instructions=instructions,
                 resume_only=resume_only,
                 operation_id=operation_id,
+                **budget_kwargs,
             )
             return json_reply(200, data)
         except (KeyError, FileNotFoundError):

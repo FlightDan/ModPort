@@ -112,6 +112,9 @@ def _cli(
             java_installer = getattr(application, "java_installer", None)
             if java_installer is not None:
                 java_installer.shutdown()
+            git_installer = getattr(application, "git_installer", None)
+            if git_installer is not None:
+                git_installer.shutdown()
             remote_monitor = getattr(application, "remote_monitor", None)
             if remote_monitor is not None:
                 remote_monitor.stop()

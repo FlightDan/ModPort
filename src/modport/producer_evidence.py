@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -28,7 +29,9 @@ _SECRET_NAMES = re.compile(r"(?i)(?:credential|secret|password|token|private|\.e
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _SAFE_REPO_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
-_HOST_PROBE_LOG_RE = re.compile(r"^(?:target-build|neoforge-(?:server|client)-probe(?:-[A-Za-z0-9_.-]+)?)\.log$")
+_HOST_PROBE_LOG_RE = re.compile(
+    r"^(?:target-build|mdk-java-toolchain(?:-[0-9a-f]{32})?|neoforge-(?:server|client)-probe(?:-[A-Za-z0-9_.-]+)?)\.log$"
+)
 
 
 def _list_host_diagnostics_readonly(root: Path) -> list[str]:

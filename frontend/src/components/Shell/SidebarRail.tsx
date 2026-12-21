@@ -1,3 +1,4 @@
+import { StatusMark, statusColor } from '../Workbench/StatusMark';
 import {
   AlertCircle,
   AlertTriangle,
@@ -14,27 +15,13 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { BootstrapResponse, Capabilities, JavaInstallStatus, RunSummary } from '../../api/types';
+import type { BootstrapResponse, Capabilities, GitInstallStatus, JavaInstallStatus, RunSummary } from '../../api/types';
 import type { SettingsTabId } from '../Settings/SettingsView';
 import { cn } from '../ui/Primitives';
 
 export type ActiveView = 'workbench' | 'supervisor' | 'launchpad' | 'settings';
 
-function dotColorForRun(status: string | null | undefined): string {
-  switch (status) {
-    case 'running':
-    case 'succeeded':
-    case 'completed':
-      return 'bg-patina';
-    case 'failed':
-    case 'blocked':
-    case 'waiting':
-    case 'interrupted':
-      return 'bg-oxide';
-    default:
-      return 'bg-ink-muted';
-  }
-}
+
 
 export function SidebarRail({
   bootstrap,
@@ -44,6 +31,7 @@ export function SidebarRail({
   activeView,
   locale,
   javaInstall,
+  gitInstall,
   mobileOpen,
   onCloseMobile,
   onSelectRun,
@@ -63,6 +51,7 @@ export function SidebarRail({
   activeView: ActiveView;
   locale: 'zh-CN' | 'en';
   javaInstall?: JavaInstallStatus | null;
+  gitInstall?: GitInstallStatus | null;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onSelectRun: (runId: string, view: 'workbench' | 'supervisor') => void;
@@ -94,6 +83,23 @@ export function SidebarRail({
     Number.isFinite(effectiveJavaInstall.percent)
       ? `${Math.round(effectiveJavaInstall.percent)}%`
       : null;
+  const effectiveGitInstall = gitInstall ?? bootstrap?.environment?.git_install ?? null;
+  const gitInstalling = Boolean(
+    effectiveGitInstall &&
+      (effectiveGitInstall.active ||
+        effectiveGitInstall.state === 'running' ||
+        effectiveGitInstall.state === 'cancelling'),
+  );
+  const gitInstallPct =
+    gitInstalling &&
+    typeof effectiveGitInstall?.percent === 'number' &&
+    Number.isFinite(effectiveGitInstall.percent)
+      ? `${Math.round(effectiveGitInstall.percent)}%`
+      : null;
+  const anyToolchainInstalling = javaInstalling || gitInstalling;
+  const activeToolchainStalled = javaInstalling
+    ? Boolean(effectiveJavaInstall?.stalled)
+    : Boolean(effectiveGitInstall?.stalled);
   const remoteMon = bootstrap?.remote_monitor;
 
   return (
@@ -203,13 +209,7 @@ export function SidebarRail({
                       )}
                     >
                       <span className="inline-flex items-center gap-2 min-w-0">
-                        <span
-                          className={cn(
-                            'h-1.5 w-1.5 shrink-0 rounded-full',
-                            dotColorForRun(run.status),
-                            run.status === 'running' && 'status-dot-running',
-                          )}
-                        />
+                        <StatusMark state={run.status} run />
                         <span className="truncate">{run.project_name || run.mod_id || run.id}</span>
                       </span>
                       {run.target_minecraft && (
@@ -238,9 +238,7 @@ export function SidebarRail({
                           <span
                             className={cn(
                               'text-[11px]',
-                              run.status === 'failed' || run.status === 'blocked'
-                                ? 'text-oxide'
-                                : 'text-patina',
+                              statusColor(run.status, true),
                             )}
                           >
                             {statusText}
@@ -292,10 +290,10 @@ export function SidebarRail({
                 <span
                   className={cn(
                     'h-1.5 w-1.5 rounded-full',
-                    javaInstalling
+                    anyToolchainInstalling
                       ? cn(
                           'status-dot-running',
-                          effectiveJavaInstall?.stalled ? 'bg-brass' : 'bg-patina',
+                          activeToolchainStalled ? 'bg-brass' : 'bg-patina',
                         )
                       : envAllReady
                         ? 'bg-patina'
@@ -304,8 +302,8 @@ export function SidebarRail({
                 />
                 <span
                   className={
-                    javaInstalling
-                      ? effectiveJavaInstall?.stalled
+                    anyToolchainInstalling
+                      ? activeToolchainStalled
                         ? 'text-brass'
                         : 'text-patina'
                       : envAllReady
@@ -315,9 +313,11 @@ export function SidebarRail({
                 >
                   {javaInstalling
                     ? t('sidebar.installingJava')
-                    : envAllReady
-                      ? t('sidebar.envReady')
-                      : t('sidebar.envNeedsSetup')}
+                    : gitInstalling
+                      ? t('sidebar.installingGit')
+                      : envAllReady
+                        ? t('sidebar.envReady')
+                        : t('sidebar.envNeedsSetup')}
                 </span>
               </span>
               <span className="font-mono text-[11px] tabular-nums text-ink-muted">
@@ -325,7 +325,11 @@ export function SidebarRail({
                   ? effectiveJavaInstall?.stalled
                     ? t('sidebar.installingJavaSlow')
                     : javaInstallPct || '…'
-                  : `${readyRequired}/${requiredChecks.length || 4}`}
+                  : gitInstalling
+                    ? effectiveGitInstall?.stalled
+                      ? t('sidebar.installingJavaSlow')
+                      : gitInstallPct || '…'
+                    : `${readyRequired}/${requiredChecks.length || 4}`}
               </span>
             </button>
           )}

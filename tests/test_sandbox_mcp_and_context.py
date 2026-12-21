@@ -1226,6 +1226,25 @@ class SandboxSpecTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows AppContainer/Job/NTFS APIs")
 class NativeWindowsSecurityTests(unittest.TestCase):
+    def test_appcontainer_temp_is_writable_and_nested_pipes_reach_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self._spec(root, """
+import os, sys, subprocess, tempfile
+from pathlib import Path
+expected = Path(os.environ['MODPORT_SANDBOX_TEMP'])
+assert expected == Path(os.environ['TEMP']) == Path(os.environ['TMP']) == Path(tempfile.gettempdir())
+assert expected.is_dir()
+with tempfile.NamedTemporaryFile(dir=expected) as stream:
+    stream.write(b'test')
+subprocess.run([sys.executable, '-I', '-S', '-c',
+                'import sys; print("nested-out"); print("nested-err", file=sys.stderr)'],
+               stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr, check=True)
+""")
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn(b"nested-out", result.stdout)
+            self.assertIn(b"nested-err", result.stderr)
+
     def _spec(self, root, program, *, timeout=10):
         workspace = root / "workspace"
         workspace.mkdir()

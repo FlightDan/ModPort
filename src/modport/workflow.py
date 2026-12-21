@@ -15,7 +15,7 @@ PLANNER_REASONING_EFFORT = "xhigh"
 
 SUPERVISOR_STAGE = "supervisor"
 PARTIAL_TARGET_BUILD_STAGE = "target_partial_build"
-PLANNER_STAGES = frozenset({"architect", "skill_diff"})
+PLANNER_STAGES = frozenset({"architect", "skill_diff", "environment_repair"})
 CLEANUP_STAGES: tuple[str, ...] = ()
 
 REPAIR_POLICY = {
@@ -41,10 +41,11 @@ ARTIFACT_VERIFICATION_STAGES = ("source", "environment", "target_verify", "artif
 SKILL_GENERATION_STAGES = (
     "source", "environment", "skill_lookup", "skill_diff", "skill_review", "skill_publish",
 )
-SUPPORT_STAGES = (SUPERVISOR_STAGE,)
+SUPPORT_STAGES = ("environment_repair", SUPERVISOR_STAGE)
 STAGE_IDS = tuple(dict.fromkeys(MAIN_STAGES + PROBE_STAGES + ARTIFACT_VERIFICATION_STAGES + SKILL_GENERATION_STAGES + SUPPORT_STAGES))
 
 AGENT_STAGES = frozenset({
+    "environment_repair",
     "architect", "coder", "code_review", "skill_diff", "skill_review", "probe_adapter", SUPERVISOR_STAGE,
 })
 REVIEW_STAGES = frozenset({"code_review", "skill_review"})
@@ -52,6 +53,7 @@ REVIEW_STAGES = frozenset({"code_review", "skill_review"})
 DEPENDENCIES = {
     "source": (),
     "environment": ("source",),
+    "environment_repair": ("environment",),
     "probe_prepare": ("environment",),
     "probe_adapter": ("probe_prepare",),
     "probe_validate": ("probe_adapter",),
@@ -157,7 +159,7 @@ class WorkflowDefinition:
 
         stages = [
             {"stage_id": s, "handler_id": f"modport.{s}", "depends_on": list(deps.get(s, DEPENDENCIES.get(s, ()))), "agent": s in AGENT_STAGES}
-            for s in stage_list
+            for s in (*stage_list, "environment_repair")
         ]
         return {
             "format_version": FORMAT_VERSION, "workflow_type": "modport." + mode,
@@ -215,6 +217,12 @@ def validate_frozen_definition(header):
     compat_pre_probe["request"] = canonical_request
     version = source.get("workflow_version")
     source_dict = dict(source)
-    if type(version) is not int or version != WORKFLOW_VERSION or (source_dict != current and source_dict != compat_pre_probe):
+    supported = [current, compat_pre_probe]
+    for definition in (current, compat_pre_probe):
+        policy = definition["agent_model_policy"]
+        overrides = {k: v for k, v in policy["stage_overrides"].items() if k != "environment_repair"}
+        supported.append({**definition, "stages": definition["stages"][:-1],
+                          "agent_model_policy": {**policy, "stage_overrides": overrides}})
+    if type(version) is not int or version != WORKFLOW_VERSION or source_dict not in supported:
         raise ValueError("only the current workflow definition (v1) is supported by this host")
     return source_dict

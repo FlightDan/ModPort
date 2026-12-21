@@ -671,16 +671,39 @@ class ReworkModal(ModalScreen[bool]):
         avail = unblock.get("available_targets") or []
         rec_ids = set(unblock.get("recommended_targets") or [])
         rec_inst = str(unblock.get("recommended_instructions") or "")
+        if rec_inst == "user_cancelled":
+            rec_inst = ""
+        run_status = str(self.run_detail.get("status") or self.run_detail.get("state") or "")
+        block_kind = str(unblock.get("block_kind") or "")
+        budget_info = self.run_detail.get("budget") if isinstance(self.run_detail.get("budget"), Mapping) else {}
+        is_budget_block = block_kind == "budget_exhausted" or unblock.get("disabled_reason") == "budget_or_quota_exhausted"
+        time_exhausted = bool(budget_info.get("time_exhausted") or unblock.get("time_exhausted")) or (
+            is_budget_block and not (budget_info.get("token_exhausted") or unblock.get("token_exhausted"))
+        )
+        token_exhausted = bool(budget_info.get("token_exhausted") or unblock.get("token_exhausted")) or (
+            is_budget_block and not (budget_info.get("time_exhausted") or unblock.get("time_exhausted"))
+        )
+        default_add_hours = "4" if time_exhausted else "0"
+        default_add_tokens = "5000000" if token_exhausted else "0"
+        default_resume = (
+            run_status != "succeeded"
+            and not self.preferred_hint
+            and not rec_ids
+            and (
+                run_status == "cancelled"
+                or block_kind in {"user_cancelled", "driver_interrupted", "watchdog_breaker", "budget_exhausted"}
+            )
+        )
 
         with Vertical(id="rw-dialog"):
             yield Label(tr("rework.title", self.language), id="rw-title")
             if unblock.get("block_reason"):
                 yield Label(f"当前原因: {unblock['block_reason']}", classes="text-muted")
             yield Checkbox(
-                "仅恢复中断执行（不回退已有节点，resume_only）"
+                "原地继续执行（不回退已完成节点，resume_only）"
                 if zh
-                else "Resume interrupted execution only (resume_only)",
-                value=False,
+                else "Resume in place (keep completed nodes, resume_only)",
+                value=default_resume,
                 id="rw-resume-only",
             )
             with VerticalScroll(id="rw-targets-scroll"):
@@ -692,12 +715,28 @@ class ReworkModal(ModalScreen[bool]):
                         if not tid:
                             continue
                         disp = str(tgt.get("display") or tgt.get("label") or tid)
-                        checked = tid in rec_ids or (
-                            bool(self.preferred_hint)
-                            and (self.preferred_hint == tid or self.preferred_hint in disp)
+                        role = str(tgt.get("role") or "")
+                        ikey = tgt.get("instance_key")
+                        canonical = f"{role}.{ikey}" if ikey else role
+                        is_reworkable = bool(tgt.get("reworkable"))
+                        kind_tag = (
+                            ("Agent·多选" if zh else "Agent·multi")
+                            if is_reworkable
+                            else ("阶段重置·单选" if zh else "Stage reset·single")
+                        )
+                        checked = (not default_resume) and (
+                            tid in rec_ids
+                            or (
+                                bool(self.preferred_hint)
+                                and (
+                                    self.preferred_hint == tid
+                                    or self.preferred_hint == canonical
+                                    or self.preferred_hint == disp
+                                )
+                            )
                         )
                         cb = Checkbox(
-                            f"{disp}  [{tgt.get('state') or 'unknown'}]",
+                            f"{disp}  [{kind_tag} · {tgt.get('state') or 'unknown'}]",
                             value=checked,
                             id=f"rw-tgt-{idx}",
                         )
@@ -705,10 +744,22 @@ class ReworkModal(ModalScreen[bool]):
                         yield cb
                 else:
                     yield Static(
-                        "当前无单独列出的返工节点，可直接填写整体返工说明或勾选仅恢复执行。"
+                        "当前无单独列出的返工节点，可直接填写整体返工说明或勾选原地继续执行。"
                         if zh
                         else "No individual rework tickets listed; submit instructions or use resume_only."
                     )
+            yield Checkbox(
+                "切换为无限预算（不限时长与 Token）"
+                if zh
+                else "Switch to unlimited budget",
+                value=bool(budget_info.get("unlimited_budget")),
+                id="rw-unlimited-budget",
+            )
+            with Horizontal(classes="lp-row"):
+                yield Label("追加时长(h)" if zh else "Add hours", classes="lp-label")
+                yield Input(value=default_add_hours, placeholder="0", id="rw-add-hours", classes="lp-input")
+                yield Label("追加 Tokens" if zh else "Add tokens", classes="lp-label")
+                yield Input(value=default_add_tokens, placeholder="0", id="rw-add-tokens", classes="lp-input")
             yield Input(
                 value=rec_inst,
                 placeholder=(
@@ -739,12 +790,32 @@ class ReworkModal(ModalScreen[bool]):
         self.dismiss(False)
 
     def _submit(self) -> None:
+        zh = self.language.startswith("zh")
         run_id = str(self.run_detail.get("id") or "")
         resume_only = bool(self.query_one("#rw-resume-only", Checkbox).value)
         selected = [tid for tid, cb in self._checkboxes if cb.value]
         instructions = self.query_one("#rw-instructions", Input).value.strip()
+        unlimited_budget = bool(self.query_one("#rw-unlimited-budget", Checkbox).value)
+        try:
+            raw_hours = self.query_one("#rw-add-hours", Input).value.strip() or "0"
+            raw_tokens = self.query_one("#rw-add-tokens", Input).value.strip().replace("_", "").replace(",", "") or "0"
+            add_seconds = 0 if unlimited_budget else max(0, int(round(float(raw_hours) * 3600)))
+            add_tokens = 0 if unlimited_budget else max(0, int(raw_tokens))
+        except ValueError:
+            self.query_one("#rw-status", Label).update(
+                "✗ 追加时长或 Token 格式不正确" if zh else "✗ Invalid top-up hours or tokens"
+            )
+            return
         self.query_one("#rw-status", Label).update("正在提交返工请求…")
-        self._submit_worker(run_id, resume_only, selected, instructions)
+        self._submit_worker(
+            run_id,
+            resume_only,
+            selected,
+            instructions,
+            additional_seconds=add_seconds or None,
+            additional_tokens=add_tokens or None,
+            unlimited_budget=True if unlimited_budget else None,
+        )
 
     @work(thread=True, exclusive=True, group="rw-submit")
     def _submit_worker(
@@ -753,6 +824,10 @@ class ReworkModal(ModalScreen[bool]):
         resume_only: bool,
         selected: list[str],
         instructions: str,
+        *,
+        additional_seconds: int | None = None,
+        additional_tokens: int | None = None,
+        unlimited_budget: bool | None = None,
     ) -> None:
         status_lbl = self.query_one("#rw-status", Label)
         try:
@@ -761,6 +836,9 @@ class ReworkModal(ModalScreen[bool]):
                 target_ticket_ids=None if resume_only else (selected or None),
                 instructions=None if resume_only else (instructions or None),
                 resume_only=resume_only,
+                additional_seconds=additional_seconds,
+                additional_tokens=additional_tokens,
+                unlimited_budget=unlimited_budget,
             )
             self.app.call_from_thread(self.dismiss, True)
         except Exception as exc:

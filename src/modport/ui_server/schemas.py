@@ -71,6 +71,34 @@ class JavaInstallStatus(BaseModel):
     finished_at: float | None = None
 
 
+class GitInstallStatus(BaseModel):
+    active: bool = False
+    state: Literal["idle", "running", "cancelling", "succeeded", "failed", "cancelled"] = "idle"
+    stage: str = "idle"
+    scope: Literal["modport", "global"] | None = None
+    mirror_preference: Literal["auto", "npmmirror", "huaweicloud", "github"] = "auto"
+    mirror_id: Literal["npmmirror", "huaweicloud", "github"] | None = None
+    source_host: str | None = None
+    fallback_used: bool = False
+    attempt: int = 0
+    total_attempts: int = 0
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    percent: float | None = None
+    speed_bps: float | None = None
+    eta_seconds: float | None = None
+    elapsed_seconds: float = 0.0
+    extracted_entries: int = 0
+    total_entries: int | None = None
+    stalled: bool = False
+    message: str | None = None
+    error: str | None = None
+    error_stage: str | None = None
+    started_at: float | None = None
+    updated_at: float | None = None
+    finished_at: float | None = None
+
+
 class EnvironmentCheck(BaseModel):
     id: str
     label: str
@@ -88,6 +116,7 @@ class EnvironmentStatus(BaseModel):
     ready: bool
     checks: list[EnvironmentCheck] = Field(default_factory=list)
     java_install: JavaInstallStatus | None = None
+    git_install: GitInstallStatus | None = None
 
 
 class ModelSelectionBase(BaseModel):
@@ -255,8 +284,13 @@ class RunBudget(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     max_seconds: int | None = None
+    remaining_seconds: float | None = None
     max_tokens: int | None = None
     used_tokens: int | None = None
+    unlimited_budget: bool | None = None
+    time_exhausted: bool | None = None
+    token_exhausted: bool | None = None
+    deadline_paused: bool | None = None
     token_usage_complete: bool | None = None
     exhausted: bool | None = None
     token_breakdown: TokenBreakdown | None = None
@@ -317,6 +351,41 @@ class LiveEvent(BaseModel):
     agent: str = ""
     state: str = "unknown"
     created_at: float | None = None
+    updated_at: float | None = None
+    duration_seconds: float | None = None
+    target_task_id: str | None = None
+    target_stage_id: str | None = None
+    decision_action: str | None = None
+    summary: str = ""
+
+
+class InvocationDecision(BaseModel):
+    action: str
+    target_ticket_id: str | None
+    target_ticket_ids: list[str]
+    reason: str
+
+
+class InvocationTriggerError(BaseModel):
+    error_type: str
+    error_code: str
+    message: str
+    log_excerpt: str
+
+
+class InvocationError(BaseModel):
+    error_type: str
+    message: str
+    details: str
+
+
+class InvocationDetailResponse(LiveEvent):
+    trigger_kind: str | None
+    decision: InvocationDecision | None
+    trigger_error: InvocationTriggerError | None
+    invocation_error: InvocationError | None
+    input_preview: str
+    output_preview: str
 
 
 class DeliveryGate(BaseModel):
@@ -358,6 +427,9 @@ class DeliverySummary(BaseModel):
 
 
 class DriverHealthSummary(BaseModel):
+    driver_identity: str = "unknown"
+    worker_active: bool = False
+    stalled_without_worker: bool = False
     lease_held: bool = False
     status: str = "unknown"
     heartbeat_age_seconds: float | None = None
@@ -376,6 +448,9 @@ class UnblockTarget(BaseModel):
 
 class UnblockAction(BaseModel):
     can_unblock: bool = False
+    can_extend_budget: bool = False
+    time_exhausted: bool = False
+    token_exhausted: bool = False
     block_kind: str = "unknown"
     block_reason: str | None = None
     disabled_reason: str | None = None
@@ -517,6 +592,10 @@ class ReworkRequest(BaseModel):
     instructions: str | None = None
     resume_only: bool = False
     operation_id: str | None = None
+    additional_seconds: int | None = Field(default=None, ge=0, le=31_536_000)
+    additional_tokens: int | None = Field(default=None, ge=0, le=100_000_000_000)
+    additional_agent_assignments: int | None = Field(default=None, ge=0, le=1_000_000)
+    unlimited_budget: bool | None = None
 
 
 class ReworkResponse(BaseModel):
@@ -634,6 +713,20 @@ class LocalJavaResponse(BaseModel):
     environment: EnvironmentStatus
 
 
+class LocalGitRequest(BaseModel):
+    path: str
+
+
+class LocalGitResponse(BaseModel):
+    cancelled: bool = False
+    git_home: str
+    git_executable: str
+    version: str | None = None
+    detail: str
+    message: str
+    environment: EnvironmentStatus
+
+
 class LocalInstancesRequest(BaseModel):
     path: str
 
@@ -648,8 +741,15 @@ class LocalInstancesResponse(BaseModel):
 
 
 class SetupRequest(BaseModel):
-    action: Literal["prepare_workspace", "check_environment", "install_java_modport", "install_java_global"]
-    mirror: Literal["auto", "tuna", "adoptium"] | None = None
+    action: Literal[
+        "prepare_workspace",
+        "check_environment",
+        "install_java_modport",
+        "install_java_global",
+        "install_git_modport",
+        "install_git_global",
+    ]
+    mirror: Literal["auto", "tuna", "adoptium", "npmmirror", "huaweicloud", "github"] | None = None
 
 
 class SetupResponse(BaseModel):
@@ -667,6 +767,19 @@ class JavaInstallStartResponse(BaseModel):
     started: bool
     message: str
     java_install: JavaInstallStatus
+    environment: EnvironmentStatus
+
+
+class GitInstallStartRequest(BaseModel):
+    scope: Literal["modport", "global"]
+    mirror: Literal["auto", "npmmirror", "huaweicloud", "github"] = "auto"
+    replace_active: bool = False
+
+
+class GitInstallStartResponse(BaseModel):
+    started: bool
+    message: str
+    git_install: GitInstallStatus
     environment: EnvironmentStatus
 
 

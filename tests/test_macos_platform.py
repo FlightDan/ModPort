@@ -273,10 +273,49 @@ class MacOSPlatformSupportTests(unittest.TestCase):
         self.assertTrue((app / "Contents" / "Resources" / "runtime" / "dispatcher_sdk" / "__init__.py").is_file())
         pth = app / "Contents" / "Resources" / "python" / "lib" / "python3.13" / "site-packages" / "modport-runtime.pth"
         self.assertEqual(pth.read_text(encoding="utf-8"), "../../../../runtime\n")
+        first_open_note = (bundle / "首次打开说明-macOS.txt").read_text(encoding="utf-8")
+        self.assertIn("xattr -dr com.apple.quarantine .", first_open_note)
+        self.assertNotIn("xattr -cr ModPort.app", first_open_note)
         info = json.loads((bundle / "build-info.json").read_text(encoding="utf-8"))
         self.assertEqual(info["platform"], "macos-arm64")
         self.assertEqual(info["native_macos_acceptance"], "unverified")
         self.assertTrue((dest / "ModPort-macos-arm64.tar.gz").is_file())
+
+    def test_tauri_cargo_default_custom_protocol_and_embedded_asset_guard(self) -> None:
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            from setuptools._vendor import tomli as tomllib
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cargo_toml = tomllib.loads((repo_root / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8"))
+        features = cargo_toml.get("features", {})
+        self.assertIn("custom-protocol", features.get("default", []))
+        self.assertIn("tauri/custom-protocol", features.get("custom-protocol", []))
+
+        scripts_dir = repo_root / "scripts"
+        sys.path.insert(0, str(scripts_dir))
+        try:
+            import build_desktop
+        finally:
+            sys.path.remove(str(scripts_dir))
+
+        fake_root = self.root / "guard-repo"
+        assets_dir = fake_root / "src" / "modport" / "ui_static" / "assets"
+        assets_dir.mkdir(parents=True)
+        (assets_dir / "index-BHKBbw81.js").write_text("console.log('ok');\n", encoding="utf-8")
+        (assets_dir / "index-c5uvnup8.css").write_text("body{}\n", encoding="utf-8")
+
+        dev_binary = self.root / "modport-desktop-dev"
+        dev_binary.write_bytes(b"\xcf\xfa\xed\xfehttp://127.0.0.1:5173\x00")
+        with self.assertRaisesRegex(ValueError, "missing embedded frontend assets"):
+            build_desktop._verify_tauri_binary_embeds_frontend(dev_binary, fake_root)
+
+        prod_binary = self.root / "modport-desktop-prod"
+        prod_binary.write_bytes(
+            b"\xcf\xfa\xed\xfe/assets/index-BHKBbw81.js\x00/assets/index-c5uvnup8.css\x00"
+        )
+        build_desktop._verify_tauri_binary_embeds_frontend(prod_binary, fake_root)
 
 
 if __name__ == "__main__":

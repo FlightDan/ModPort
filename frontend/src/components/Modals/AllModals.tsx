@@ -1,18 +1,29 @@
-import { CheckCircle2, Copy, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import { CheckCircle2, Copy, Play, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { api } from '../../api/client';
 import type {
+  BillingSettings,
+  BootstrapDefaults,
   ModelConfig,
   ModelSelection,
   ProviderSpec,
   RunArtifactResponse,
   RunDetail,
+  UnblockTarget,
   WikiDistillSessionResponse,
   WikiDraftDetail,
   WikiDraftSummary,
 } from '../../api/types';
-import { generateUuidHex } from '../../lib/format';
+import {
+  estimateRunCost,
+  formatDuration,
+  formatMoney,
+  formatTokens,
+  generateUuidHex,
+  lookupPrice,
+} from '../../lib/format';
+import { normalizeState } from '../../lib/stageMap';
 import {
   buildModelCatalog,
   canonicalizeModelId,
@@ -20,7 +31,40 @@ import {
   findCatalogEntry,
   isValidSelectionBase,
 } from '../../lib/modelSettings';
-import { Button, FoundryModal, Select, StatusPill, Textarea, cn } from '../ui/Primitives';
+import { Button, FoundryModal, Input, Select, StatusPill, Switch, Textarea, cn } from '../ui/Primitives';
+
+const HOUR_PRESETS = [0, 2, 4, 8, 12] as const;
+const TOKEN_PRESETS = [0, 2_000_000, 5_000_000, 10_000_000, 20_000_000] as const;
+
+function resolveBlendedCostPerToken(
+  run: RunDetail | null,
+  billing: BillingSettings | null | undefined,
+): number | null {
+  if (!run || !billing?.prices) return null;
+  const usedTok = run.budget?.used_tokens;
+  const costEst = estimateRunCost(run, billing);
+  if (
+    typeof usedTok === 'number' &&
+    usedTok > 0 &&
+    costEst.totalUsd != null &&
+    Number.isFinite(costEst.totalUsd) &&
+    costEst.totalUsd > 0
+  ) {
+    return costEst.totalUsd / usedTok;
+  }
+  const refModel = run.model_policy?.roles?.coder?.model || run.model_policy?.default?.model;
+  const price = lookupPrice(refModel, billing.prices);
+  if (!price) return null;
+  const blended =
+    (0.25 * (price.input ?? 0) + 0.65 * (price.cache_read ?? 0) + 0.1 * (price.output ?? 0)) /
+    1_000_000;
+  return blended > 0 && Number.isFinite(blended) ? blended : null;
+}
+
+function formatCostInput(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  return value >= 1 ? value.toFixed(2) : value.toFixed(4);
+}
 
 /* 1. Rework Modal */
 export function ReworkModal({
@@ -29,6 +73,9 @@ export function ReworkModal({
   run,
   initialTargetIds,
   initialInstructions,
+  initialResumeOnly,
+  billing,
+  defaults,
   onSubmitted,
   onNotify,
 }: {
@@ -37,6 +84,9 @@ export function ReworkModal({
   run: RunDetail | null;
   initialTargetIds: string[];
   initialInstructions: string;
+  initialResumeOnly?: boolean;
+  billing?: BillingSettings | null;
+  defaults?: BootstrapDefaults | null;
   onSubmitted: () => void;
   onNotify: (kind: 'info' | 'success' | 'error' | 'warning', text: string) => void;
 }) {
@@ -44,41 +94,176 @@ export function ReworkModal({
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [instructions, setInstructions] = useState('');
   const [resumeOnly, setResumeOnly] = useState(false);
+  const [filterQuery, setFilterQuery] = useState('');
+  const [switchUnlimited, setSwitchUnlimited] = useState(false);
+  const [addHoursInput, setAddHoursInput] = useState('0');
+  const [addTokensInput, setAddTokensInput] = useState('0');
+  const [addCostInput, setAddCostInput] = useState('0');
   const [busy, setBusy] = useState(false);
 
   const targets = run?.unblock_action?.available_targets ?? [];
   const recommended = new Set(run?.unblock_action?.recommended_targets ?? []);
+  const runStatus = run?.status || run?.state || 'unknown';
+  const isSucceeded = runStatus === 'succeeded';
+  const blockKind = run?.unblock_action?.block_kind;
+  const isBudgetBlock =
+    blockKind === 'budget_exhausted' ||
+    run?.unblock_action?.disabled_reason === 'budget_or_quota_exhausted';
+  const explicitTimeExhausted = Boolean(
+    run?.budget?.time_exhausted || run?.unblock_action?.time_exhausted,
+  );
+  const explicitTokenExhausted = Boolean(
+    run?.budget?.token_exhausted || run?.unblock_action?.token_exhausted,
+  );
+  const timeExhausted =
+    explicitTimeExhausted || (isBudgetBlock && !explicitTimeExhausted && !explicitTokenExhausted);
+  const tokenExhausted =
+    explicitTokenExhausted || (isBudgetBlock && !explicitTimeExhausted && !explicitTokenExhausted);
+  const isCurrentlyUnlimited = Boolean(run?.budget?.unlimited_budget);
+  const defaultHours =
+    billing?.default_max_hours && billing.default_max_hours > 0
+      ? Math.round(billing.default_max_hours * 10) / 10
+      : defaults?.max_seconds
+        ? Math.round((defaults.max_seconds / 3600) * 10) / 10
+        : 4;
+  const defaultTokens =
+    billing?.default_max_tokens && billing.default_max_tokens > 0
+      ? Math.round(billing.default_max_tokens)
+      : defaults?.max_tokens && defaults.max_tokens > 0
+        ? Math.round(defaults.max_tokens)
+        : 5_000_000;
+  const currency = billing?.currency ?? 'USD';
+  const currencySymbol = currency === 'CNY' ? '¥' : '$';
+  const ratePerToken = resolveBlendedCostPerToken(run, billing);
+  const currentCostEst = estimateRunCost(run, billing);
+  const isCancelledOrInterrupted =
+    runStatus === 'cancelled' ||
+    blockKind === 'user_cancelled' ||
+    blockKind === 'driver_interrupted' ||
+    blockKind === 'watchdog_breaker' ||
+    blockKind === 'budget_exhausted';
 
   useEffect(() => {
     if (!open) return;
+    setFilterQuery('');
+    const recInst = run?.unblock_action?.recommended_instructions || '';
+    const safeRecInst = recInst === 'user_cancelled' ? '' : recInst;
+    setInstructions(initialInstructions || safeRecInst);
+
+    const initUnlimited = Boolean(run?.budget?.unlimited_budget);
+    const initHours = !initUnlimited && timeExhausted ? defaultHours : 0;
+    const initTokens = !initUnlimited && tokenExhausted ? defaultTokens : 0;
+    setSwitchUnlimited(initUnlimited);
+    setAddHoursInput(String(initHours));
+    setAddTokensInput(String(initTokens));
+    setAddCostInput(ratePerToken != null && initTokens > 0 ? formatCostInput(initTokens * ratePerToken) : '0');
+
     if (initialTargetIds.length > 0) {
+      setResumeOnly(false);
       setSelectedTargets(initialTargetIds);
+    } else if (!isSucceeded && initialResumeOnly === true) {
+      setResumeOnly(true);
+      setSelectedTargets([]);
+    } else if (!isSucceeded && initialResumeOnly === undefined && isCancelledOrInterrupted && !initialInstructions.trim()) {
+      setResumeOnly(true);
+      setSelectedTargets([]);
     } else if (run?.unblock_action?.recommended_targets?.length) {
+      setResumeOnly(false);
       setSelectedTargets([...run.unblock_action.recommended_targets]);
     } else {
+      setResumeOnly(false);
       setSelectedTargets([]);
     }
-    setInstructions(initialInstructions || run?.unblock_action?.recommended_instructions || '');
-    setResumeOnly(false);
-  }, [initialInstructions, initialTargetIds, open, run]);
+  }, [
+    defaultHours,
+    defaultTokens,
+    initialInstructions,
+    initialResumeOnly,
+    initialTargetIds,
+    isCancelledOrInterrupted,
+    isSucceeded,
+    open,
+    ratePerToken,
+    run,
+    timeExhausted,
+    tokenExhausted,
+  ]);
 
-  function toggleTarget(tid: string) {
-    setSelectedTargets((prev) =>
-      prev.includes(tid) ? prev.filter((id) => id !== tid) : [...prev, tid],
-    );
+  function handleHoursChange(raw: string) {
+    setAddHoursInput(raw);
   }
 
+  function handleTokensChange(raw: string) {
+    setAddTokensInput(raw);
+    const parsed = Math.max(0, Math.round(Number(raw.replace(/[_, ]/g, '')) || 0));
+    if (ratePerToken != null) {
+      setAddCostInput(parsed > 0 ? formatCostInput(parsed * ratePerToken) : '0');
+    }
+  }
+
+  function handleCostChange(raw: string) {
+    setAddCostInput(raw);
+    if (ratePerToken != null && ratePerToken > 0) {
+      const parsedCost = Math.max(0, Number(raw.replace(/[, ]/g, '')) || 0);
+      const estTokens = parsedCost > 0 ? Math.round(parsedCost / ratePerToken) : 0;
+      setAddTokensInput(String(estTokens));
+    }
+  }
+
+  const parsedHours = Number(addHoursInput.trim());
+  const parsedAddSeconds =
+    !switchUnlimited && Number.isFinite(parsedHours) && parsedHours > 0
+      ? Math.min(31_536_000, Math.round(parsedHours * 3600))
+      : 0;
+  const parsedTokensRaw = Number(addTokensInput.replace(/[_, ]/g, '').trim());
+  const parsedAddTokens =
+    !switchUnlimited && Number.isFinite(parsedTokensRaw) && parsedTokensRaw > 0
+      ? Math.min(100_000_000_000, Math.round(parsedTokensRaw))
+      : 0;
+  const budgetNeedsExtension =
+    !switchUnlimited &&
+    ((timeExhausted && parsedAddSeconds <= 0) || (tokenExhausted && parsedAddTokens <= 0));
+
+  function toggleTarget(tg: UnblockTarget) {
+    if (!tg.reworkable) {
+      setSelectedTargets((prev) => (prev.includes(tg.ticket_id) ? [] : [tg.ticket_id]));
+      return;
+    }
+    const reworkableIds = new Set(targets.filter((item) => item.reworkable).map((item) => item.ticket_id));
+    setSelectedTargets((prev) => {
+      const clean = prev.filter((id) => reworkableIds.has(id));
+      return clean.includes(tg.ticket_id)
+        ? clean.filter((id) => id !== tg.ticket_id)
+        : [...clean, tg.ticket_id];
+    });
+  }
+
+  const normalizedQuery = filterQuery.trim().toLowerCase();
+  const filteredTargets = normalizedQuery
+    ? targets.filter((tg) => {
+        const hay = `${tg.label || ''} ${tg.display || ''} ${tg.role || ''} ${tg.state || ''}`.toLowerCase();
+        return hay.includes(normalizedQuery);
+      })
+    : targets;
+
+  const hasStageResetSelected =
+    !resumeOnly &&
+    selectedTargets.some((tid) => targets.some((tg) => tg.ticket_id === tid && !tg.reworkable));
+
   async function handleSubmit() {
-    if (!run || busy) return;
+    if (!run || busy || budgetNeedsExtension) return;
     setBusy(true);
     try {
       await api.submitRework(run.id, {
         target_ticket_ids: !resumeOnly && selectedTargets.length > 0 ? selectedTargets : undefined,
-        instructions: instructions.trim() || undefined,
+        instructions: !resumeOnly && instructions.trim() ? instructions.trim() : undefined,
         resume_only: resumeOnly,
         operation_id: generateUuidHex(),
+        ...(switchUnlimited && !isCurrentlyUnlimited ? { unlimited_budget: true } : {}),
+        ...(!switchUnlimited && parsedAddSeconds > 0 ? { additional_seconds: parsedAddSeconds } : {}),
+        ...(!switchUnlimited && parsedAddTokens > 0 ? { additional_tokens: parsedAddTokens } : {}),
       });
-      onNotify('success', t('modals.reworkSubmitted'));
+      onNotify('success', resumeOnly ? t('modals.reworkResumed') : t('modals.reworkSubmitted'));
       onOpenChange(false);
       onSubmitted();
     } catch (err) {
@@ -87,6 +272,23 @@ export function ReworkModal({
       setBusy(false);
     }
   }
+
+  const submitLabel = resumeOnly
+    ? t('modals.reworkSubmitResume')
+    : hasStageResetSelected
+      ? t('modals.reworkSubmitReset')
+      : t('modals.reworkSubmit');
+
+  const timeSummaryText =
+    run?.budget?.max_seconds == null
+      ? t('modals.budgetUnlimitedTime')
+      : run?.budget?.remaining_seconds != null
+        ? t('modals.budgetRemainingTime', { time: formatDuration(run.budget.remaining_seconds) })
+        : `${Math.round((run.budget.max_seconds / 3600) * 10) / 10}h`;
+  const tokenSummaryText =
+    run?.budget?.max_tokens == null
+      ? t('modals.budgetUnlimitedTokens')
+      : `${formatTokens(run.budget.used_tokens ?? 0)} / ${formatTokens(run.budget.max_tokens)}`;
 
   return (
     <FoundryModal
@@ -97,74 +299,331 @@ export function ReworkModal({
       footer={
         <>
           <Button onClick={() => onOpenChange(false)}>{t('app.cancel')}</Button>
-          <Button variant="primary" disabled={busy || !run} onClick={() => void handleSubmit()}>
-            {t('modals.reworkSubmit')}
+          <Button
+            variant="primary"
+            disabled={busy || !run || budgetNeedsExtension}
+            onClick={() => void handleSubmit()}
+          >
+            {resumeOnly && <Play className="h-3.5 w-3.5" />}
+            {submitLabel}
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-4">
-        <div className="flex flex-col gap-2">
-          <div className="text-[12px] font-medium text-ink-secondary">{t('modals.reworkTargets')}</div>
-          {targets.length === 0 ? (
-            <div className="rounded-[4px] border border-rule bg-canvas px-3 py-2.5 text-[12px] text-ink-muted">
-              {t('modals.reworkDefaultStrategy')}
+        {!isSucceeded && (
+          <div className="flex flex-col gap-2">
+            <div className="text-[12px] font-medium text-ink-secondary">{t('modals.reworkModeLabel')}</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label={t('modals.reworkModeLabel')}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={resumeOnly}
+                onClick={() => setResumeOnly(true)}
+                className={cn(
+                  'flex flex-col items-start gap-1 rounded-[5px] border px-3 py-2.5 text-left transition-colors',
+                  resumeOnly
+                    ? 'border-patina bg-patina/10 text-ink-primary'
+                    : 'border-rule bg-canvas text-ink-secondary hover:border-rule-strong',
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink-primary">
+                  <Play className="h-3.5 w-3.5 text-patina shrink-0" />
+                  <span>{t('modals.reworkModeResume')}</span>
+                </span>
+                <span className="text-[11px] leading-snug text-ink-muted">
+                  {t('modals.reworkModeResumeDesc')}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!resumeOnly}
+                onClick={() => setResumeOnly(false)}
+                className={cn(
+                  'flex flex-col items-start gap-1 rounded-[5px] border px-3 py-2.5 text-left transition-colors',
+                  !resumeOnly
+                    ? 'border-patina bg-patina/10 text-ink-primary'
+                    : 'border-rule bg-canvas text-ink-secondary hover:border-rule-strong',
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink-primary">
+                  <RefreshCw className="h-3.5 w-3.5 text-patina shrink-0" />
+                  <span>{t('modals.reworkModeTargeted')}</span>
+                </span>
+                <span className="text-[11px] leading-snug text-ink-muted">
+                  {t('modals.reworkModeTargetedDesc')}
+                </span>
+              </button>
             </div>
-          ) : (
-            <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
-              {targets.map((tg) => {
-                const checked = selectedTargets.includes(tg.ticket_id);
-                const isRec = recommended.has(tg.ticket_id);
-                return (
-                  <label
-                    key={tg.ticket_id}
-                    className="flex items-center justify-between gap-2 rounded-[4px] border border-rule bg-canvas px-3 py-2 text-[12px] cursor-pointer hover:border-rule-strong"
-                  >
-                    <span className="inline-flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        disabled={resumeOnly}
-                        checked={checked}
-                        onChange={() => toggleTarget(tg.ticket_id)}
-                        className="accent-patina"
-                      />
-                      <span className="truncate text-ink-primary">{tg.label || tg.display}</span>
-                    </span>
-                    <span className="flex items-center gap-2 shrink-0">
-                      {isRec && <StatusPill tone="patina">{t('modals.reworkRecommended')}</StatusPill>}
-                      <span className="font-mono text-[11px] text-ink-muted">{tg.state}</span>
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {run?.status !== 'succeeded' && (
-          <label className="flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer">
-            <input
-              type="checkbox"
-              checked={resumeOnly}
-              onChange={(e) => setResumeOnly(e.target.checked)}
-              className="accent-patina"
-            />
-            <span>{t('modals.reworkResumeOnly')}</span>
-          </label>
+          </div>
         )}
 
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="rework-instructions" className="text-[12px] font-medium text-ink-secondary">
-            {t('modals.reworkInstructions')}
-          </label>
-          <Textarea
-            id="rework-instructions"
-            rows={4}
-            value={instructions}
-            onChange={(e) => setInstructions(e.target.value)}
-            placeholder={t('modals.reworkPlaceholder')}
-          />
-        </div>
+        {resumeOnly && !isSucceeded ? (
+          <div className="rounded-[5px] border border-patina/30 bg-patina/5 px-3.5 py-3 text-[12px] leading-relaxed text-ink-secondary">
+            {t('modals.reworkResumeSummary')}
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[12px] font-medium text-ink-secondary">{t('modals.reworkTargets')}</div>
+                {targets.length > 0 && (
+                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                    {selectedTargets.length}/{targets.length}
+                  </span>
+                )}
+              </div>
+              {targets.length > 0 && (
+                <p className="text-[11.5px] leading-relaxed text-ink-muted">
+                  {t('modals.reworkTargetsHint')}
+                </p>
+              )}
+              {targets.length > 6 && (
+                <Input
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder={t('modals.reworkSearchPlaceholder')}
+                  className="h-8 text-[12px]"
+                />
+              )}
+              {targets.length === 0 ? (
+                <div className="rounded-[4px] border border-rule bg-canvas px-3 py-2.5 text-[12px] text-ink-muted">
+                  {t('modals.reworkDefaultStrategy')}
+                </div>
+              ) : filteredTargets.length === 0 ? (
+                <div className="rounded-[4px] border border-rule bg-canvas px-3 py-2.5 text-[12px] text-ink-muted">
+                  {t('modals.reworkNoMatchingTargets')}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                  {filteredTargets.map((tg) => {
+                    const checked = selectedTargets.includes(tg.ticket_id);
+                    const isRec = recommended.has(tg.ticket_id);
+                    const displayLabel = tg.label || tg.display || tg.ticket_id;
+                    const showDisplaySub = Boolean(tg.display && tg.display !== displayLabel);
+                    const normSt = normalizeState(tg.state);
+                    return (
+                      <label
+                        key={tg.ticket_id}
+                        className={cn(
+                          'flex items-center justify-between gap-2 rounded-[4px] border px-3 py-2 text-[12px] cursor-pointer transition-colors',
+                          checked
+                            ? 'border-patina bg-patina/8'
+                            : 'border-rule bg-canvas hover:border-rule-strong',
+                        )}
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <input
+                            type={tg.reworkable ? 'checkbox' : 'radio'}
+                            name={tg.reworkable ? undefined : 'rework-stage-reset-target'}
+                            checked={checked}
+                            onChange={() => toggleTarget(tg)}
+                            onClick={(e) => {
+                              if (!tg.reworkable && checked) {
+                                e.preventDefault();
+                                toggleTarget(tg);
+                              }
+                            }}
+                            className="accent-patina shrink-0"
+                          />
+                          <span className="flex flex-col min-w-0">
+                            <span className="truncate text-ink-primary">{displayLabel}</span>
+                            {showDisplaySub && (
+                              <span className="truncate font-mono text-[10.5px] text-ink-muted">
+                                {tg.display}
+                              </span>
+                            )}
+                          </span>
+                        </span>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          {isRec && <StatusPill tone="patina">{t('modals.reworkRecommended')}</StatusPill>}
+                          <span className="rounded-[3px] border border-rule bg-rail px-1.5 py-0.5 text-[10px] text-ink-muted">
+                            {tg.reworkable ? t('modals.reworkTagAgent') : t('modals.reworkTagStageReset')}
+                          </span>
+                          <span className="font-mono text-[11px] text-ink-muted">
+                            {t(`status.${normSt}`, { defaultValue: tg.state })}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+              {hasStageResetSelected && (
+                <div className="rounded-[4px] border border-brass/40 bg-brass/10 px-3 py-2 text-[11.5px] text-ink-secondary">
+                  {t('modals.reworkStageResetNotice')}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="rework-instructions" className="text-[12px] font-medium text-ink-secondary">
+                {t('modals.reworkInstructions')}
+              </label>
+              <Textarea
+                id="rework-instructions"
+                rows={4}
+                value={instructions}
+                onChange={(e) => setInstructions(e.target.value)}
+                placeholder={t('modals.reworkPlaceholder')}
+              />
+            </div>
+          </>
+        )}
+        {/* Execution Budget & In-Place Top-Up */}
+        <section
+          aria-label={t('modals.budgetSectionTitle')}
+          className="rounded-[6px] border border-rule bg-bench p-3.5 flex flex-col gap-3"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex flex-col gap-0.5 min-w-0">
+              <div className="text-[12.5px] font-medium text-ink-primary">
+                {t('modals.budgetSectionTitle')}
+              </div>
+              <div className="text-[11px] leading-snug text-ink-muted">
+                {t('modals.budgetIdleExcludedHint')}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11.5px] text-ink-secondary">
+                {t('modals.budgetSwitchUnlimited')}
+              </span>
+              <Switch
+                checked={switchUnlimited}
+                onCheckedChange={(checked) => setSwitchUnlimited(checked)}
+                aria-label={t('modals.budgetSwitchUnlimited')}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-ink-secondary tabular-nums">
+            <span>
+              {t('modals.budgetCurrentTime')}: <strong className="text-ink-primary font-medium">{timeSummaryText}</strong>
+            </span>
+            <span>
+              {t('modals.budgetCurrentTokens')}: <strong className="text-ink-primary font-medium">{tokenSummaryText}</strong>
+            </span>
+            {currentCostEst.totalUsd != null && (
+              <span>
+                {t('modals.budgetCurrentCost')}:{' '}
+                <strong className="text-ink-primary font-medium">
+                  ~{formatMoney(currentCostEst.totalUsd, currency)}
+                </strong>
+              </span>
+            )}
+          </div>
+
+          {(isBudgetBlock || timeExhausted || tokenExhausted) && (
+            <div className="rounded-[4px] border border-brass/40 bg-brass/10 px-3 py-2 text-[11.5px] leading-relaxed text-ink-primary">
+              {t('modals.budgetExpiredNotice')}
+            </div>
+          )}
+
+          {!switchUnlimited && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-0.5">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="rework-add-hours" className="text-[11.5px] font-medium text-ink-secondary">
+                  {t('modals.budgetAddHours')}
+                </label>
+                <Input
+                  id="rework-add-hours"
+                  type="number"
+                  min={0}
+                  step={0.5}
+                  value={addHoursInput}
+                  onChange={(e) => handleHoursChange(e.target.value)}
+                  className="h-8 font-mono text-[12px] tabular-nums"
+                />
+                <div className="flex flex-wrap gap-1">
+                  {HOUR_PRESETS.map((h) => {
+                    const active = Math.abs((Number(addHoursInput) || 0) - h) < 0.001;
+                    return (
+                      <button
+                        key={h}
+                        type="button"
+                        onClick={() => handleHoursChange(String(h))}
+                        className={cn(
+                          'rounded-[3px] border px-2 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors',
+                          active
+                            ? 'border-patina bg-patina/12 text-patina'
+                            : 'border-rule bg-canvas text-ink-muted hover:border-rule-strong hover:text-ink-secondary',
+                        )}
+                      >
+                        {h === 0 ? '0' : `+${h}h`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="rework-add-tokens" className="text-[11.5px] font-medium text-ink-secondary">
+                  {t('modals.budgetAddTokens')}
+                </label>
+                <Input
+                  id="rework-add-tokens"
+                  type="number"
+                  min={0}
+                  step={500000}
+                  value={addTokensInput}
+                  onChange={(e) => handleTokensChange(e.target.value)}
+                  className="h-8 font-mono text-[12px] tabular-nums"
+                />
+                <div className="flex flex-wrap gap-1">
+                  {TOKEN_PRESETS.map((tok) => {
+                    const active = (Number(addTokensInput.replace(/[_, ]/g, '')) || 0) === tok;
+                    return (
+                      <button
+                        key={tok}
+                        type="button"
+                        onClick={() => handleTokensChange(String(tok))}
+                        className={cn(
+                          'rounded-[3px] border px-2 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors',
+                          active
+                            ? 'border-patina bg-patina/12 text-patina'
+                            : 'border-rule bg-canvas text-ink-muted hover:border-rule-strong hover:text-ink-secondary',
+                        )}
+                      >
+                        {tok === 0 ? '0' : `+${tok / 1_000_000}M`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {ratePerToken != null && (
+                <div className="sm:col-span-2 flex flex-col gap-1">
+                  <label htmlFor="rework-add-cost" className="text-[11.5px] font-medium text-ink-secondary">
+                    {t('modals.budgetAddCost', { currency: `${currency} ${currencySymbol}` })}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="rework-add-cost"
+                      type="number"
+                      min={0}
+                      step={0.5}
+                      value={addCostInput}
+                      onChange={(e) => handleCostChange(e.target.value)}
+                      className="h-8 max-w-[180px] font-mono text-[12px] tabular-nums"
+                    />
+                    <span className="text-[11px] text-ink-muted">
+                      {t('modals.budgetCostHint', {
+                        tokens: formatTokens(parsedAddTokens),
+                      })}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {budgetNeedsExtension && (
+            <div className="text-[11.5px] text-oxide-text">
+              {t('modals.budgetValidationRequired')}
+            </div>
+          )}
+        </section>
       </div>
     </FoundryModal>
   );

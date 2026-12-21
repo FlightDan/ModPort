@@ -96,6 +96,17 @@ run_cmd() {
     fi
 }
 
+safe_rm_rf() {
+    local target="$1"
+    if [[ -z "$target" || ( ! -e "$target" && ! -L "$target" ) ]]; then
+        return 0
+    fi
+    if [[ ! -L "$target" && -d "$target" ]]; then
+        chmod -R u+w "$target" 2>/dev/null || true
+    fi
+    rm -rf "$target"
+}
+
 write_wrapper() {
     local dest="$1"
     local target="$2"
@@ -103,17 +114,26 @@ write_wrapper() {
         echo "[dry-run] write wrapper ${dest} -> ${target}"
         return
     fi
-    mkdir -p "$(dirname "$dest")"
-    cat >"$dest" <<EOF
+    local dest_dir
+    dest_dir="$(dirname "$dest")"
+    mkdir -p "$dest_dir"
+    local tmp_wrapper
+    tmp_wrapper="$(mktemp "${dest_dir}/.$(basename "$dest").tmp.XXXXXXXX")"
+    cat >"$tmp_wrapper" <<EOF
 #!/usr/bin/env sh
 set -eu
 exec "${target}" "\$@"
 EOF
-    chmod 0755 "$dest"
+    chmod 0755 "$tmp_wrapper"
+    mv -f "$tmp_wrapper" "$dest"
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    run_cmd rm -rf "$INSTALL_ROOT"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        run_cmd rm -rf "$INSTALL_ROOT"
+    else
+        safe_rm_rf "$INSTALL_ROOT"
+    fi
     run_cmd rm -f "${BIN_DIR}/modport" "${BIN_DIR}/modport-tui"
     echo "ModPort TUI removed from ${INSTALL_ROOT} and ${BIN_DIR}."
     exit 0
@@ -143,9 +163,17 @@ if [[ "$FROM_SOURCE" -eq 1 ]]; then
     write_wrapper "${BIN_DIR}/modport" "${VENV_DIR}/bin/modport-tui"
 else
     TMP_ARCHIVE=""
+    STAGE_DIR=""
+    WRAPPER_BAK_DIR=""
     cleanup_tmp() {
         if [[ -n "$TMP_ARCHIVE" && -f "$TMP_ARCHIVE" ]]; then
             rm -f "$TMP_ARCHIVE"
+        fi
+        if [[ -n "$STAGE_DIR" && ( -e "$STAGE_DIR" || -L "$STAGE_DIR" ) ]]; then
+            safe_rm_rf "$STAGE_DIR"
+        fi
+        if [[ -n "$WRAPPER_BAK_DIR" && ( -e "$WRAPPER_BAK_DIR" || -L "$WRAPPER_BAK_DIR" ) ]]; then
+            safe_rm_rf "$WRAPPER_BAK_DIR"
         fi
     }
     trap cleanup_tmp EXIT
@@ -179,27 +207,78 @@ else
         exit 1
     fi
 
-    run_cmd rm -rf "$INSTALL_ROOT"
-    run_cmd mkdir -p "$INSTALL_ROOT" "$BIN_DIR"
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] tar -xzf ${ARCHIVE_PATH} -C ${INSTALL_ROOT} --strip-components=1"
-    else
-        tar -xzf "$ARCHIVE_PATH" -C "$INSTALL_ROOT" --strip-components=1
-    fi
-
     LAUNCHER_TARGET="${INSTALL_ROOT}/modport-tui"
-    if [[ "$DRY_RUN" -eq 0 && ! -x "$LAUNCHER_TARGET" ]]; then
-        cat >"$LAUNCHER_TARGET" <<'EOF'
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "[dry-run] stage and atomically replace ${INSTALL_ROOT} from ${ARCHIVE_PATH}"
+        echo "[dry-run] tar -xzf ${ARCHIVE_PATH} -C <staging> --strip-components=1"
+        write_wrapper "${BIN_DIR}/modport-tui" "$LAUNCHER_TARGET"
+        write_wrapper "${BIN_DIR}/modport" "$LAUNCHER_TARGET"
+    else
+        SHARE_PARENT="$(dirname "$INSTALL_ROOT")"
+        mkdir -p "$SHARE_PARENT" "$BIN_DIR"
+        STAGE_DIR="$(mktemp -d "${SHARE_PARENT}/.modport-tui-stage.XXXXXXXX")"
+        TAR_EXTRA=()
+        if tar --help 2>&1 | grep -q -- '--delay-directory-restore'; then
+            TAR_EXTRA+=(--delay-directory-restore)
+        fi
+        tar -xzf "$ARCHIVE_PATH" -C "$STAGE_DIR" --strip-components=1 "${TAR_EXTRA[@]}"
+
+        STAGE_LAUNCHER="${STAGE_DIR}/modport-tui"
+        if [[ ! -x "$STAGE_LAUNCHER" ]]; then
+            if [[ ! -x "${STAGE_DIR}/python/bin/python3" ]]; then
+                echo "Error: archive '${ARCHIVE_PATH}' does not contain a valid ModPort TUI bundle." >&2
+                exit 1
+            fi
+            chmod u+w "$STAGE_DIR" 2>/dev/null || true
+            cat >"$STAGE_LAUNCHER" <<'EOF'
 #!/usr/bin/env sh
 set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 exec "$HERE/python/bin/python3" -I -m modport.tui "$@"
 EOF
-        chmod 0755 "$LAUNCHER_TARGET"
-    fi
+            chmod 0755 "$STAGE_LAUNCHER"
+        fi
 
-    write_wrapper "${BIN_DIR}/modport-tui" "$LAUNCHER_TARGET"
-    write_wrapper "${BIN_DIR}/modport" "$LAUNCHER_TARGET"
+        WRAPPER_BAK_DIR="$(mktemp -d "${SHARE_PARENT}/.modport-tui-wbak.XXXXXXXX")"
+        for wname in modport-tui modport; do
+            if [[ -e "${BIN_DIR}/${wname}" || -L "${BIN_DIR}/${wname}" ]]; then
+                cp -P "${BIN_DIR}/${wname}" "${WRAPPER_BAK_DIR}/${wname}" 2>/dev/null || cp "${BIN_DIR}/${wname}" "${WRAPPER_BAK_DIR}/${wname}"
+            fi
+        done
+
+        BACKUP_DIR=""
+        if [[ -e "$INSTALL_ROOT" || -L "$INSTALL_ROOT" ]]; then
+            BACKUP_DIR="$(mktemp -u "${SHARE_PARENT}/.modport-tui-backup.XXXXXXXX")"
+            mv "$INSTALL_ROOT" "$BACKUP_DIR"
+        fi
+        if ! mv "$STAGE_DIR" "$INSTALL_ROOT"; then
+            if [[ -n "$BACKUP_DIR" && ( -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ) ]]; then
+                mv "$BACKUP_DIR" "$INSTALL_ROOT" || true
+            fi
+            exit 1
+        fi
+        STAGE_DIR=""
+
+        if ! ( write_wrapper "${BIN_DIR}/modport-tui" "$LAUNCHER_TARGET" && write_wrapper "${BIN_DIR}/modport" "$LAUNCHER_TARGET" ); then
+            safe_rm_rf "$INSTALL_ROOT"
+            if [[ -n "$BACKUP_DIR" && ( -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ) ]]; then
+                mv "$BACKUP_DIR" "$INSTALL_ROOT" || true
+            fi
+            for wname in modport-tui modport; do
+                if [[ -e "${WRAPPER_BAK_DIR}/${wname}" || -L "${WRAPPER_BAK_DIR}/${wname}" ]]; then
+                    mv -f "${WRAPPER_BAK_DIR}/${wname}" "${BIN_DIR}/${wname}" || true
+                else
+                    rm -f "${BIN_DIR}/${wname}" || true
+                fi
+            done
+            exit 1
+        fi
+        if [[ -n "$BACKUP_DIR" ]]; then
+            safe_rm_rf "$BACKUP_DIR"
+        fi
+        safe_rm_rf "$WRAPPER_BAK_DIR"
+        WRAPPER_BAK_DIR=""
+    fi
 fi
 
 echo ""

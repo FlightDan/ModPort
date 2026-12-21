@@ -1,6 +1,8 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import App from '../App';
 import { api } from '../api/client';
 import { getBridge } from '../api/transport';
 import type {
@@ -31,6 +33,7 @@ import {
   seedChatAttachmentPreview,
   type PendingChatImage,
 } from '../components/Supervisor/SupervisorView';
+import { StatusMark, toneFor } from '../components/Workbench/StatusMark';
 import { WorkbenchView } from '../components/Workbench/WorkbenchView';
 import '../i18n';
 import enLocale from '../i18n/locales/en.json';
@@ -767,6 +770,41 @@ describe('EnvironmentTab Java install options and reuse display', () => {
     });
   });
 
+  it('stacks Java setup actions and mirror selector cleanly without squeezing detail text', () => {
+    render(
+      <EnvironmentTab
+        bootstrap={makeBootstrap(false)}
+        capabilities={baseCaps}
+        preferences={basePrefs}
+        remoteMonitor={baseRemote}
+        updateStatus={baseUpdate}
+        locale="zh-CN"
+        onChangePreferences={() => {}}
+        onChangeRemoteMonitor={() => {}}
+        onRefreshBootstrap={async () => {}}
+        onSetLocale={() => {}}
+        onCheckUpdates={async () => {}}
+        onNotify={() => {}}
+      />,
+    );
+
+    const detailEl = screen.getByText('安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。');
+    const modportBtn = screen.getByRole('button', { name: '安装到 ModPort 目录（推荐）' });
+    const statusBadge = screen.getByText('需准备');
+    const mirrorLabel = screen.getByText('下载源');
+    const mirrorHint = screen.getByText('Temurin JDK 21 LTS · 约 200 MB');
+    const mirrorSelect = screen.getByLabelText('下载源');
+
+    // Title & status share the header row; detail text is never in the same horizontal flex row as action buttons.
+    expect(statusBadge.parentElement).toContainElement(screen.getByText('Java'));
+    expect(detailEl.parentElement).not.toContainElement(modportBtn);
+    expect(detailEl.className).not.toContain('break-all');
+
+    // Download source label and package hint share a header row above the full-width select.
+    expect(mirrorLabel.parentElement).toContainElement(mirrorHint);
+    expect(mirrorLabel.parentElement).not.toContainElement(mirrorSelect);
+  });
+
   it('shows live download progress, stall mirror-switch, cancel button, and sidebar progress badge', async () => {
     const stalledJob: JavaInstallStatus = {
       active: true,
@@ -925,9 +963,202 @@ describe('EnvironmentTab Java install options and reuse display', () => {
   });
 });
 
+describe('EnvironmentTab Git setup actions and progress', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const baseCaps: Capabilities = {
+    create_run: true,
+    rework_run: true,
+    cancel_run: true,
+    chat_supervisor: true,
+    configure_providers: true,
+    configure_roles: true,
+    configure_billing: true,
+    configure_environment: true,
+    local_folder_picker: true,
+    open_workspace: true,
+    open_artifacts: true,
+    open_data_dir: true,
+    wiki_contribute: true,
+    remote_monitor_control: true,
+    app_updates: true,
+  };
+
+  const basePrefs: PreferencesSettings = {
+    max_parallel_coders: 3,
+    default_workspace_mode: 'git_worktree',
+    watchdog_enabled: true,
+    remote_monitor_host: '127.0.0.1',
+    remote_monitor_port: 8740,
+  };
+
+  const baseRemote: RemoteMonitorStatus = {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 8740,
+    url: null,
+    token: null,
+  };
+
+  const baseUpdate: UpdateStatus = {
+    status: 'idle',
+    currentVersion: '2.0.0',
+    latestVersion: null,
+    releaseUrl: null,
+    checkedAt: null,
+    errorCode: null,
+  };
+
+  function makeGitBootstrap(gitReady: boolean, platformName: string = 'Windows'): BootstrapResponse {
+    return {
+      mode: 'desktop',
+      auth_state: 'authenticated',
+      capabilities: baseCaps,
+      app_version: '2.0.0',
+      workflow_version: 1,
+      platform: platformName,
+      data_root: '/tmp/modport',
+      environment: {
+        ready: gitReady,
+        checks: [
+          gitReady
+            ? {
+                id: 'git',
+                label: 'Git',
+                ready: true,
+                detail: 'C:\\Program Files\\Git\\cmd\\git.exe · Git 2.49.0 (自定义)',
+                source: 'custom',
+              }
+            : {
+                id: 'git',
+                label: 'Git',
+                ready: false,
+                detail: '安装 Git 并加入 PATH；仓库识别只读取代码声明。',
+                action: 'install_git_modport',
+                action_label: '安装到 ModPort 目录（推荐）',
+                secondary_action: 'install_git_global',
+                secondary_action_label: '安装到全局',
+              },
+        ],
+      },
+      recent_runs: [],
+    };
+  }
+
+  it('offers ModPort, Global, mirror selection, and Local Git actions and custom reset when ready', async () => {
+    const startGitSpy = vi.spyOn(api, 'startGitInstall').mockResolvedValue({
+      started: true,
+      message: '已开始在后台安装便携 Git。',
+      git_install: {
+        active: false,
+        state: 'succeeded',
+        stage: 'succeeded',
+        scope: 'modport',
+        mirror_preference: 'auto',
+        mirror_id: 'npmmirror',
+        source_host: 'registry.npmmirror.com',
+        fallback_used: false,
+        attempt: 1,
+        total_attempts: 3,
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: 100,
+        speed_bps: null,
+        eta_seconds: null,
+        elapsed_seconds: 1.0,
+        extracted_entries: 0,
+        total_entries: null,
+        stalled: false,
+        message: 'Git 已安装到 ModPort 目录',
+        error: null,
+        error_stage: null,
+        started_at: 100,
+        updated_at: 101,
+        finished_at: 101,
+      },
+      environment: { ready: true, checks: [] },
+    });
+    const selectGitSpy = vi.spyOn(getBridge(), 'selectGitDirectory').mockResolvedValue({
+      cancelled: false,
+      git_home: 'D:\\Git',
+      git_executable: 'D:\\Git\\cmd\\git.exe',
+      version: '2.49.0',
+      detail: 'D:\\Git\\cmd\\git.exe · Git 2.49.0 (自定义)',
+      message: '已绑定本地 Git：D:\\Git\\cmd\\git.exe · Git 2.49.0 (自定义)',
+      environment: { ready: true, checks: [] },
+    });
+    const clearGitSpy = vi.spyOn(api, 'clearCustomGit').mockResolvedValue({
+      message: '已清除自定义 Git 配置，恢复自动检测。',
+      environment: { ready: false, checks: [] },
+    });
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    const { rerender } = render(
+      <EnvironmentTab
+        bootstrap={makeGitBootstrap(false, 'Windows')}
+        capabilities={baseCaps}
+        preferences={basePrefs}
+        remoteMonitor={baseRemote}
+        updateStatus={baseUpdate}
+        locale="zh-CN"
+        onChangePreferences={() => {}}
+        onChangeRemoteMonitor={() => {}}
+        onRefreshBootstrap={onRefresh}
+        onSetLocale={() => {}}
+        onCheckUpdates={async () => {}}
+        onNotify={onNotify}
+      />,
+    );
+
+    const mirrorSelect = screen.getByLabelText('下载源');
+    fireEvent.change(mirrorSelect, { target: { value: 'huaweicloud' } });
+    fireEvent.click(screen.getByRole('button', { name: '安装到 ModPort 目录（推荐）' }));
+    await waitFor(() => {
+      expect(startGitSpy).toHaveBeenCalledWith({
+        scope: 'modport',
+        mirror: 'huaweicloud',
+        replace_active: false,
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '选择已有 Git 目录…' }));
+    await waitFor(() => {
+      expect(selectGitSpy).toHaveBeenCalledTimes(1);
+    });
+
+    rerender(
+      <EnvironmentTab
+        bootstrap={makeGitBootstrap(true, 'Windows')}
+        capabilities={baseCaps}
+        preferences={basePrefs}
+        remoteMonitor={baseRemote}
+        updateStatus={baseUpdate}
+        locale="zh-CN"
+        onChangePreferences={() => {}}
+        onChangeRemoteMonitor={() => {}}
+        onRefreshBootstrap={onRefresh}
+        onSetLocale={() => {}}
+        onCheckUpdates={async () => {}}
+        onNotify={onNotify}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: '更换本地 Git' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '恢复自动检测' }));
+    await waitFor(() => {
+      expect(clearGitSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
 describe('SettingsView provider removal and stale role/fallback/stage reconciliation', () => {
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -1248,6 +1479,7 @@ describe('ProvidersTab probe feedback', () => {
 describe('ProvidersTab interactive controls (two-click remove, /models read & search, context presets, reasoning chips)', () => {
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -1389,6 +1621,65 @@ describe('ProvidersTab interactive controls (two-click remove, /models read & se
     });
     fireEvent.click(screen.getByRole('option', { name: /claude-sonnet-4-6/ }));
     expect(screen.getByLabelText('模型 ID')).toHaveValue('claude-sonnet-4-6');
+  });
+
+  it('defaults Model ID input to live search on click/focus and persists /models cache across remounts without re-reading', async () => {
+    const probeSpy = vi.spyOn(api, 'probeProvider').mockResolvedValue({
+      ok: true,
+      status: 200,
+      latency_ms: 19,
+      models: ['beam-free', 'claude-haiku-5-5', 'deepseek-v4.1-flash', 'gpt-6-astra', 'gpt-6-luna'],
+      detail: '连接成功',
+    });
+
+    const firstRender = render(<Harness />);
+    fireEvent.click(screen.getByRole('button', { name: /从 \/models 读取/ }));
+    await waitFor(() => {
+      expect(probeSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/已读取 5 个模型/)).toBeInTheDocument();
+    });
+
+    // Simulate switching away from the Providers tab / closing Settings and returning
+    firstRender.unmount();
+    render(<Harness />);
+
+    // Cached count badge is still present and no second /models request is needed
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /从 \/models 读取/ })).toHaveTextContent('5');
+
+    // Enter edit mode and click directly into the Model ID input (not the chevron)
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    const modelInput = screen.getByLabelText('模型 ID');
+    expect(modelInput).toHaveValue('gpt-5.4');
+
+    fireEvent.focus(modelInput);
+    expect(modelInput).toHaveAttribute('placeholder', '搜索模型 ID…');
+    expect(modelInput).toHaveValue('');
+    expect(screen.getByRole('option', { name: /gpt-6-luna/ })).toBeInTheDocument();
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    // Typing automatically filters matching model names; Escape cancels without corrupting current ID
+    fireEvent.change(modelInput, { target: { value: 'claude' } });
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option', { name: /claude-haiku-5-5/ })).toBeInTheDocument();
+    fireEvent.keyDown(modelInput, { key: 'Escape' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(modelInput).toHaveValue('gpt-5.4');
+
+    // Click into input again, type to filter, and press Enter to pick the top match
+    fireEvent.click(modelInput);
+    fireEvent.change(modelInput, { target: { value: 'gpt-6-l' } });
+    expect(within(screen.getByRole('listbox')).getAllByRole('option')).toHaveLength(1);
+    fireEvent.keyDown(modelInput, { key: 'Enter' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(modelInput).toHaveValue('gpt-6-luna');
+
+    // Custom model ID not in /models can still be typed and committed cleanly
+    fireEvent.click(modelInput);
+    fireEvent.change(modelInput, { target: { value: 'my-custom-finetune' } });
+    fireEvent.click(screen.getByRole('button', { name: /使用自定义模型 ID「my-custom-finetune」/ }));
+    expect(modelInput).toHaveValue('my-custom-finetune');
+    expect(probeSpy).toHaveBeenCalledTimes(1);
   });
 
   it('provides only 100K/272K/1M context presets linked with max output while preserving direct numeric entry', () => {
@@ -2421,6 +2712,86 @@ describe('Launchpad instant jump and Workbench transient Stage 0 (Node 0)', () =
     app_updates: true,
   };
 
+  it('distinguishes active task pulses from run launch, completion and interruption', () => {
+    const { container, rerender } = render(<StatusMark state="running" />);
+    expect(container.querySelector('.status-dot-running.bg-patina')).toBeTruthy();
+    rerender(<StatusMark state="launching" />);
+    expect(container.querySelector('.status-dot-running')).toBeTruthy();
+    rerender(<StatusMark state="launching" run />);
+    expect(container.querySelector('.status-dot-running')).toBeNull();
+    expect(container.querySelector('.bg-brass')).toBeTruthy();
+    rerender(<StatusMark state="pending" />);
+    expect(container.querySelector('.border-ink-muted.bg-transparent')).toBeTruthy();
+    rerender(<StatusMark state="interrupted" run />);
+    expect(container.querySelector('.bg-oxide')).toBeTruthy();
+    for (const state of ['waiting', 'queued', 'blocked', 'cancelled', 'recovery_required']) {
+      expect(toneFor(state)).toBe('brass');
+    }
+  });
+
+  it('isolates invocation history, opens true results and follows a fault to its task', async () => {
+    const event = {
+      id: 'sup-7', request_id: 'source-other', agent: 'supervisor', state: 'succeeded',
+      target_task_id: 'environment', target_stage_id: 'environment', decision_action: 'escalate',
+      summary: 'Review the build', created_at: 100, updated_at: 103, duration_seconds: 3,
+    };
+    const run: RunDetail = {
+      id: 'demo', status: 'running',
+      graph: [
+        { id: 'source', stage_id: 'source', label: 'Source', state: 'completed' },
+        { id: 'environment', stage_id: 'environment', label: 'Environment', state: 'waiting' },
+      ],
+      live_events: [event, { id: 'loose', agent: 'supervisor', state: 'queued', request_id: 'source-extra' }],
+    };
+    const getDetail = vi.spyOn(api, 'getInvocationDetail').mockResolvedValue({
+      ...event, trigger_kind: 'branch_fault',
+      decision: { action: 'escalate', reason: 'Build needs review', target_ticket_id: null, target_ticket_ids: [] },
+      trigger_error: { error_type: 'BuildError', error_code: 'BUILD', message: 'Build failed', log_excerpt: 'log tail' },
+      invocation_error: null, input_preview: 'safe input', output_preview: 'safe output',
+    });
+    const ask = vi.fn();
+    const rework = vi.fn();
+    const noop = () => {};
+    render(<WorkbenchView run={run} billing={null} capabilities={fullCaps} sseStatus="connected"
+      lastSyncedAt={null} focusedTaskId={null} onClearFocusedTask={noop} onRefresh={noop}
+      onOpenWorkspace={noop} onOpenArtifacts={noop} onOpenArtifactViewer={noop} onOpenRework={rework}
+      onContributeWiki={noop} onOpenCancel={noop} onOpenSupervisor={ask} />);
+    const source = screen.getByRole('button', { name: /Source/ });
+    const waiting = screen.getByRole('button', { name: /Environment/ });
+    expect(within(waiting).getByText(zhLocale.status.waiting)).toHaveClass('text-brass');
+    expect(source.querySelector('svg.text-patina')).toBeTruthy();
+    expect(source.querySelector('.status-dot-running')).toBeNull();
+    fireEvent.click(source);
+    expect(screen.getByText(zhLocale.inspector.noEvents)).toBeInTheDocument();
+    expect(screen.queryByText(event.summary)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '查看本实例全部 2 条调用' }));
+    expect(screen.getByText(zhLocale.invocations.all)).toBeInTheDocument();
+    const queued = screen.getByRole('button', { name: /source-extra/ });
+    expect(queued).toHaveClass('border-brass-rule');
+    expect(queued.querySelector('.status-dot-running')).toBeNull();
+    fireEvent.click(screen.getByText(zhLocale.invocations.onlyTask));
+    expect(screen.getByText(zhLocale.inspector.noEvents)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '查看本实例全部 2 条调用' }));
+    const row = screen.getByRole('button', { name: /Review the build/ });
+    expect(row.querySelector('.status-dot-running')).toBeNull();
+    expect(row.querySelector('svg.text-patina')).toBeTruthy();
+    fireEvent.click(row);
+    expect(await screen.findByText('Build needs review')).toBeInTheDocument();
+    expect(getDetail).toHaveBeenCalledWith('demo', 'sup-7');
+    expect(screen.getByText('Build failed')).toBeInTheDocument();
+    fireEvent.click(screen.getByText(zhLocale.invocations.input));
+    expect(screen.getByText('safe input')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /environment →/ }));
+    expect(screen.queryByText(zhLocale.invocations.all)).toBeNull();
+    expect(screen.queryByText('source-extra')).toBeNull();
+    fireEvent.click(screen.getByText(event.summary));
+    fireEvent.click(await screen.findByText(zhLocale.invocations.ask));
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ id: 'environment' }));
+    fireEvent.click(screen.getByText(event.summary));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByText(zhLocale.inspector.submitTargetedRework));
+    expect(rework).toHaveBeenCalledWith(expect.objectContaining({ id: 'environment' }));
+  });
+
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -2843,6 +3214,573 @@ describe('DeliveryView unified warning box and post-delivery Supervisor multi-th
     expect(screen.getByText('集成编码任务')).toBeInTheDocument();
   });
 
+  it('defaults ReworkModal to in-place resume for user_cancelled runs and supports selecting any workflow node', async () => {
+    const submitSpy = vi.spyOn(api, 'submitRework').mockResolvedValue({ ok: true });
+    const onSubmitted = vi.fn();
+    const onNotify = vi.fn();
+
+    const cancelledRun: RunDetail = {
+      id: 'run-cancelled-1',
+      status: 'cancelled',
+      unblock_action: {
+        can_unblock: true,
+        block_kind: 'user_cancelled',
+        block_reason: 'user_cancelled',
+        recommended_targets: [],
+        recommended_instructions: null,
+        available_targets: [
+          {
+            ticket_id: 'root/source',
+            role: 'source',
+            display: 'source',
+            label: '源码读取',
+            reworkable: false,
+            state: 'cancelled',
+          },
+          {
+            ticket_id: 'root/coder[u1]',
+            role: 'coder',
+            instance_key: 'u1',
+            display: 'coder[u1]',
+            label: '代码编写 · coder[u1]',
+            reworkable: true,
+            state: 'settled',
+          },
+          {
+            ticket_id: 'root/coder[u2]',
+            role: 'coder',
+            instance_key: 'u2',
+            display: 'coder[u2]',
+            label: '代码编写 · coder[u2]',
+            reworkable: true,
+            state: 'settled',
+          },
+        ],
+      },
+    };
+
+    render(
+      <ReworkModal
+        open
+        onOpenChange={() => {}}
+        run={cancelledRun}
+        initialTargetIds={[]}
+        initialInstructions=""
+        onSubmitted={onSubmitted}
+        onNotify={onNotify}
+      />,
+    );
+
+    // Defaults to in-place resume mode on user_cancelled runs
+    expect(screen.getByRole('radio', { name: /原地继续执行/ })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('button', { name: '原地继续执行' }));
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledWith(
+        'run-cancelled-1',
+        expect.objectContaining({
+          resume_only: true,
+          target_ticket_ids: undefined,
+          instructions: undefined,
+        }),
+      );
+    });
+
+    submitSpy.mockClear();
+
+    // Switching to targeted rework mode lists both stage-reset and reworkable agent nodes
+    fireEvent.click(screen.getByRole('radio', { name: /定向返工/ }));
+    expect(screen.getByText('源码读取')).toBeInTheDocument();
+    expect(screen.getByText('代码编写 · coder[u1]')).toBeInTheDocument();
+    expect(screen.getByText('代码编写 · coder[u2]')).toBeInTheDocument();
+    // Never prefills "user_cancelled"
+    expect((screen.getByLabelText('返工指令（可选）') as HTMLTextAreaElement).value).toBe('');
+
+    // Selecting two reworkable coder targets keeps multi-selection
+    fireEvent.click(screen.getByText('代码编写 · coder[u1]'));
+    fireEvent.click(screen.getByText('代码编写 · coder[u2]'));
+    // Selecting non-reworkable stage node switches cleanly to single-select stage reset
+    fireEvent.click(screen.getByText('源码读取'));
+    expect(screen.getByText(/已选阶段重置节点/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '重置节点并执行' }));
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledWith(
+        'run-cancelled-1',
+        expect.objectContaining({
+          resume_only: false,
+          target_ticket_ids: ['root/source'],
+        }),
+      );
+    });
+    submitSpy.mockRestore();
+  });
+
+  it('shows bottom-right resume/pause and rework watermark buttons in WorkbenchView', () => {
+    const onResumeRun = vi.fn();
+    const onOpenCancel = vi.fn();
+    const onOpenRework = vi.fn();
+    const cancelledRun: RunDetail = {
+      id: 'run-wb-cancel',
+      project_name: 'DemoMod',
+      status: 'cancelled',
+      unblock_action: {
+        can_unblock: true,
+        block_kind: 'user_cancelled',
+        available_targets: [
+          {
+            ticket_id: 'root/source',
+            role: 'source',
+            display: 'source',
+            label: '源码读取',
+            reworkable: false,
+            state: 'cancelled',
+          },
+        ],
+      },
+      stages: {
+        preparation: {
+          label: '准备',
+          state: 'cancelled',
+          items: [
+            {
+              id: 'source',
+              stage_id: 'source',
+              label: 'source',
+              state: 'cancelled',
+              detail: '{"message": "user_cancelled", "type": "Cancelled"}',
+            },
+          ],
+        },
+      },
+    };
+
+    const { rerender } = render(
+      <WorkbenchView
+        run={cancelledRun}
+        billing={null}
+        capabilities={{ rework_run: true, cancel_run: true, view_messages: true, chat_supervisor: true }}
+        sseStatus="connected"
+        lastSyncedAt={null}
+        focusedTaskId={null}
+        onClearFocusedTask={() => {}}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onOpenArtifacts={() => {}}
+        onOpenArtifactViewer={() => {}}
+        onOpenRework={onOpenRework}
+        onResumeRun={onResumeRun}
+        onContributeWiki={() => {}}
+        onOpenCancel={onOpenCancel}
+        onOpenSupervisor={() => {}}
+      />,
+    );
+
+    const resumeBtn = screen.getByRole('button', { name: '继续' });
+    const reworkBtn = screen.getByRole('button', { name: '提交返工请求' });
+    expect(screen.getByText('任务已暂停（用户已停止）')).toBeInTheDocument();
+    fireEvent.click(resumeBtn);
+    expect(onResumeRun).toHaveBeenCalledTimes(1);
+    fireEvent.click(reworkBtn);
+    expect(onOpenRework).toHaveBeenCalledTimes(1);
+
+    // Running state toggles the watermark button from 继续 to 暂停
+    rerender(
+      <WorkbenchView
+        run={{
+          ...cancelledRun,
+          status: 'running',
+          unblock_action: { can_unblock: false, block_kind: 'active', available_targets: [] },
+        }}
+        billing={null}
+        capabilities={{ rework_run: true, cancel_run: true, view_messages: true, chat_supervisor: true }}
+        sseStatus="connected"
+        lastSyncedAt={null}
+        focusedTaskId={null}
+        onClearFocusedTask={() => {}}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onOpenArtifacts={() => {}}
+        onOpenArtifactViewer={() => {}}
+        onOpenRework={onOpenRework}
+        onResumeRun={onResumeRun}
+        onContributeWiki={() => {}}
+        onOpenCancel={onOpenCancel}
+        onOpenSupervisor={() => {}}
+      />,
+    );
+    const pauseBtn = screen.getByRole('button', { name: '暂停' });
+    fireEvent.click(pauseBtn);
+    expect(onOpenCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('never renders Pause on blocked, stale-running-parked, or budget-exhausted runs', () => {
+    const onResumeRun = vi.fn();
+    const onOpenCancel = vi.fn();
+    const onOpenRework = vi.fn();
+
+    const blockedBase: RunDetail = {
+      id: 'run-wb-blocked',
+      project_name: 'inmis',
+      status: 'waiting',
+      stages: {
+        preparation: {
+          label: '准备',
+          state: 'waiting',
+          items: [
+            {
+              id: 'source',
+              stage_id: 'source',
+              label: 'source',
+              state: 'completed',
+              detail: '',
+            },
+            {
+              id: 'environment',
+              stage_id: 'environment',
+              label: 'environment',
+              state: 'blocked',
+              detail: '{"message": "sandbox missing", "type": "RuntimeError"}',
+            },
+          ],
+        },
+      },
+      unblock_action: {
+        can_unblock: true,
+        block_kind: 'parked_escalated',
+        recommended_instructions: 'Fix host sandbox',
+        available_targets: [
+          {
+            ticket_id: 'root/environment',
+            role: 'environment',
+            display: 'environment',
+            label: '准备环境',
+            reworkable: false,
+            state: 'parked',
+          },
+        ],
+      },
+    };
+
+    const { rerender } = render(
+      <WorkbenchView
+        run={blockedBase}
+        billing={null}
+        capabilities={{ rework_run: true, cancel_run: true, view_messages: true, chat_supervisor: true }}
+        sseStatus="connected"
+        lastSyncedAt={null}
+        focusedTaskId={null}
+        onClearFocusedTask={() => {}}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onOpenArtifacts={() => {}}
+        onOpenArtifactViewer={() => {}}
+        onOpenRework={onOpenRework}
+        onResumeRun={onResumeRun}
+        onContributeWiki={() => {}}
+        onOpenCancel={onOpenCancel}
+        onOpenSupervisor={() => {}}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();
+    const resumeBtn = screen.getByRole('button', { name: '继续' });
+    expect(resumeBtn).toBeEnabled();
+    fireEvent.click(resumeBtn);
+    expect(onResumeRun).toHaveBeenCalledTimes(1);
+
+    // Stale-running projection while live SQLite status is already parked_action_required with lease released
+    rerender(
+      <WorkbenchView
+        run={{
+          ...blockedBase,
+          status: 'running',
+          driver_health: { lease_held: false, status: 'parked_action_required' },
+        }}
+        billing={null}
+        capabilities={{ rework_run: true, cancel_run: true, view_messages: true, chat_supervisor: true }}
+        sseStatus="connected"
+        lastSyncedAt={null}
+        focusedTaskId={null}
+        onClearFocusedTask={() => {}}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onOpenArtifacts={() => {}}
+        onOpenArtifactViewer={() => {}}
+        onOpenRework={onOpenRework}
+        onResumeRun={onResumeRun}
+        onContributeWiki={() => {}}
+        onOpenCancel={onOpenCancel}
+        onOpenSupervisor={() => {}}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();
+    expect(screen.getByRole('button', { name: '继续' })).toBeEnabled();
+
+    // Blocked Run with expired budget/deadline: keep 继续 enabled with in-place top-up prompt, never 暂停
+    rerender(
+      <WorkbenchView
+        run={{
+          ...blockedBase,
+          budget: {
+            max_seconds: 14400,
+            remaining_seconds: 0,
+            time_exhausted: true,
+            max_tokens: 5_000_000,
+            used_tokens: 1_200_000,
+          },
+          unblock_action: {
+            ...blockedBase.unblock_action!,
+            can_unblock: false,
+            can_extend_budget: true,
+            time_exhausted: true,
+            token_exhausted: false,
+            block_kind: 'budget_exhausted',
+            disabled_reason: 'budget_or_quota_exhausted',
+            recommended_instructions: 'Fix environment',
+          },
+        }}
+        billing={null}
+        capabilities={{ rework_run: true, cancel_run: true, view_messages: true, chat_supervisor: true }}
+        sseStatus="connected"
+        lastSyncedAt={null}
+        focusedTaskId={null}
+        onClearFocusedTask={() => {}}
+        onRefresh={() => {}}
+        onOpenWorkspace={() => {}}
+        onOpenArtifacts={() => {}}
+        onOpenArtifactViewer={() => {}}
+        onOpenRework={onOpenRework}
+        onResumeRun={onResumeRun}
+        onContributeWiki={() => {}}
+        onOpenCancel={onOpenCancel}
+        onOpenSupervisor={() => {}}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();
+    const budgetResume = screen.getByRole('button', { name: '继续' });
+    expect(budgetResume).toBeEnabled();
+    fireEvent.click(budgetResume);
+    expect(onResumeRun).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByText(/当前时间或 Token 预算已到期。无需新建迁移项目/),
+    ).toBeInTheDocument();
+  });
+
+  it('ReworkModal prefills exhausted budgets, supports bidirectional cost-to-token linking, and switches to unlimited', async () => {
+    const submitSpy = vi.spyOn(api, 'submitRework').mockResolvedValue({ ok: true });
+    const onSubmitted = vi.fn();
+    const onNotify = vi.fn();
+
+    const exhaustedRun: RunDetail = {
+      id: 'run-budget-expired',
+      status: 'failed',
+      budget: {
+        max_seconds: 14400,
+        remaining_seconds: 0,
+        max_tokens: 5_000_000,
+        used_tokens: 5_100_000,
+        time_exhausted: true,
+        token_exhausted: true,
+        token_breakdown: {
+          input_tokens: 1_000_000,
+          cache_read_input_tokens: 3_500_000,
+          cache_creation_input_tokens: 0,
+          output_tokens: 600_000,
+          total_tokens: 5_100_000,
+          breakdown_complete: true,
+        },
+      },
+      model_policy: {
+        default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+        roles: {},
+        stages: {},
+      },
+      unblock_action: {
+        can_unblock: false,
+        can_extend_budget: true,
+        time_exhausted: true,
+        token_exhausted: true,
+        block_kind: 'budget_exhausted',
+        disabled_reason: 'budget_or_quota_exhausted',
+        recommended_targets: [],
+        available_targets: [],
+      },
+    };
+    const billing = {
+      currency: 'USD' as const,
+      soft_alert_usd: 15,
+      default_max_hours: 4,
+      default_max_tokens: 5_000_000,
+      prices: {
+        'openai/gpt-5.4': { input: 2.0, cache_read: 0.2, cache_write: 2.0, output: 10.0 },
+      },
+    };
+
+    render(
+      <ReworkModal
+        open
+        onOpenChange={() => {}}
+        run={exhaustedRun}
+        initialTargetIds={[]}
+        initialInstructions=""
+        initialResumeOnly
+        billing={billing}
+        onSubmitted={onSubmitted}
+        onNotify={onNotify}
+      />,
+    );
+
+    expect(screen.getByText('执行预算与追加配额')).toBeInTheDocument();
+    expect(screen.getByText('阻塞、暂停或等待排查期间不计入执行时长。')).toBeInTheDocument();
+    const hoursInput = screen.getByLabelText('追加执行时长（小时）') as HTMLInputElement;
+    const tokensInput = screen.getByLabelText('追加 Token 预算') as HTMLInputElement;
+    const costInput = screen.getByLabelText(/按预估消耗金额追加/) as HTMLInputElement;
+    expect(hoursInput.value).toBe('4');
+    expect(tokensInput.value).toBe('5000000');
+
+    // Setting hours to 0 disables submit until positive top-up or unlimited switch
+    fireEvent.change(hoursInput, { target: { value: '0' } });
+    expect(screen.getByRole('button', { name: '原地继续执行' })).toBeDisabled();
+    expect(screen.getByText(/请为已耗尽的预算维度填写大于 0 的追加值/)).toBeInTheDocument();
+
+    // Quick chip +8h and bidirectional cost input update tokens cleanly
+    fireEvent.click(screen.getByRole('button', { name: '+8h' }));
+    expect(hoursInput.value).toBe('8');
+    fireEvent.change(costInput, { target: { value: '10' } });
+    expect(Number(tokensInput.value)).toBeGreaterThan(0);
+    const submitBtn = screen.getByRole('button', { name: '原地继续执行' });
+    expect(submitBtn).toBeEnabled();
+
+    fireEvent.click(submitBtn);
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledWith(
+        'run-budget-expired',
+        expect.objectContaining({
+          resume_only: true,
+          additional_seconds: 8 * 3600,
+          additional_tokens: Number(tokensInput.value),
+        }),
+      );
+    });
+
+    // Switch to unlimited clears requirement for positive deltas and submits unlimited_budget: true
+    submitSpy.mockClear();
+    fireEvent.change(hoursInput, { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('switch', { name: '切换为无限预算' }));
+    expect(screen.getByRole('button', { name: '原地继续执行' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '原地继续执行' }));
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledWith(
+        'run-budget-expired',
+        expect.objectContaining({
+          resume_only: true,
+          unlimited_budget: true,
+        }),
+      );
+    });
+    submitSpy.mockRestore();
+  });
+
+  it('clicking Resume in App opens ReworkModal in resume-only mode instead of bypassing the budget dialog', async () => {
+    const langSpy = vi.spyOn(getBridge(), 'getLanguage').mockResolvedValue('zh-CN');
+    const submitSpy = vi.spyOn(api, 'submitRework').mockResolvedValue({ ok: true });
+    vi.spyOn(api, 'bootstrap').mockResolvedValue({
+      mode: 'desktop',
+      auth_state: 'authenticated',
+      capabilities: {
+        view_runs: true,
+        rework_run: true,
+        view_artifacts: true,
+        view_messages: true,
+        create_run: true,
+        cancel_run: true,
+        chat_supervisor: true,
+        configure_providers: true,
+        configure_roles: true,
+        configure_billing: true,
+        configure_environment: true,
+        local_folder_picker: true,
+        open_workspace: true,
+        open_artifacts: true,
+        open_data_dir: true,
+        wiki_contribute: true,
+        remote_monitor_control: true,
+        app_updates: true,
+      },
+      app_version: '2.0.0',
+      workflow_version: 1,
+      recent_runs: [
+        {
+          id: 'run-app-resume',
+          project_name: 'SampleMod',
+          status: 'failed',
+          source_minecraft: '1.20.1',
+          target_minecraft: '26.1',
+        },
+      ],
+      billing: {
+        currency: 'USD',
+        soft_alert_usd: 15,
+        default_max_hours: 4,
+        default_max_tokens: 5_000_000,
+        prices: {},
+      },
+    } as never);
+    vi.spyOn(api, 'getRun').mockResolvedValue({
+      id: 'run-app-resume',
+      project_name: 'SampleMod',
+      status: 'failed',
+      budget: {
+        max_seconds: 14400,
+        remaining_seconds: 0,
+        time_exhausted: true,
+        max_tokens: 5_000_000,
+        used_tokens: 1_000_000,
+      },
+      stages: {
+        preparation: {
+          label: '准备',
+          state: 'failed',
+          items: [
+            {
+              id: 'environment',
+              stage_id: 'environment',
+              label: 'environment',
+              state: 'blocked',
+              detail: 'budget expired',
+            },
+          ],
+        },
+      },
+      unblock_action: {
+        can_unblock: false,
+        can_extend_budget: true,
+        time_exhausted: true,
+        token_exhausted: false,
+        block_kind: 'budget_exhausted',
+        disabled_reason: 'budget_or_quota_exhausted',
+        recommended_targets: [],
+        available_targets: [],
+      },
+    } as never);
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const resumeBtn = await screen.findByRole('button', { name: '继续' });
+    expect(resumeBtn).toBeEnabled();
+    fireEvent.click(resumeBtn);
+
+    expect(await screen.findByText('执行预算与追加配额')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /原地继续执行/ })).toHaveAttribute('aria-checked', 'true');
+    expect(submitSpy).not.toHaveBeenCalled();
+    submitSpy.mockRestore();
+    langSpy.mockRestore();
+  });
+
   it('streams live extraction session on left pane and submits pure sanitized JSON on right pane without GitHub login', async () => {
     const pureJson = JSON.stringify(
       {
@@ -2954,5 +3892,223 @@ describe('DeliveryView unified warning box and post-delivery Supervisor multi-th
     await waitFor(() =>
       expect(within(rightPane).getByText(/wk-receipt-99/)).toBeInTheDocument(),
     );
+  });
+});
+
+describe('App automatic navigation after creating a project', () => {
+  const fullCaps: Capabilities = {
+    view_runs: true,
+    rework_run: true,
+    view_artifacts: true,
+    view_messages: true,
+    create_run: true,
+    cancel_run: true,
+    chat_supervisor: true,
+    configure_providers: true,
+    configure_roles: true,
+    configure_billing: true,
+    configure_environment: true,
+    local_folder_picker: true,
+    open_workspace: true,
+    open_artifacts: true,
+    open_data_dir: true,
+    wiki_contribute: true,
+    remote_monitor_control: true,
+    app_updates: true,
+  };
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('navigates immediately to the new project workbench when creating the first project from empty recent_runs', async () => {
+    const newId = 'desktop-11112222333344445555666677778888';
+    let bootstrapCallCount = 0;
+    vi.spyOn(getBridge(), 'getLanguage').mockResolvedValue('zh-CN');
+    vi.spyOn(getBridge(), 'getUpdateStatus').mockResolvedValue({
+      status: 'idle',
+      currentVersion: '2.0.0',
+      latestVersion: null,
+      releaseUrl: null,
+      checkedAt: null,
+      errorCode: null,
+    });
+    vi.spyOn(getBridge(), 'subscribeRunEvents').mockReturnValue(() => {});
+    vi.spyOn(api, 'bootstrap').mockImplementation(async () => {
+      bootstrapCallCount += 1;
+      if (bootstrapCallCount === 1) {
+        return {
+          mode: 'desktop',
+          auth_state: 'authenticated',
+          capabilities: fullCaps,
+          app_version: '2.0.0',
+          workflow_version: 1,
+          environment: { ready: true, checks: [] },
+          model_config: {
+            default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+            roles: {},
+            stages: {},
+          },
+          recent_runs: [],
+        };
+      }
+      // Simulate delayed bootstrap refresh returning the newly created run
+      await new Promise((r) => setTimeout(r, 40));
+      return {
+        mode: 'desktop',
+        auth_state: 'authenticated',
+        capabilities: fullCaps,
+        app_version: '2.0.0',
+        workflow_version: 1,
+        environment: { ready: true, checks: [] },
+        model_config: {
+          default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+          roles: {},
+          stages: {},
+        },
+        recent_runs: [
+          {
+            id: newId,
+            project_name: 'inmis',
+            status: 'running',
+            source_minecraft: '1.20.1',
+            target_minecraft: '26.1',
+          },
+        ],
+      };
+    });
+    vi.spyOn(api, 'createRun').mockResolvedValue({
+      id: newId,
+      project_name: 'inmis',
+      status: 'preparing',
+    });
+    vi.spyOn(api, 'getRun').mockResolvedValue({
+      id: newId,
+      project_name: 'inmis',
+      status: 'running',
+      elapsed_seconds: 2,
+      request: {
+        source_minecraft: '1.20.1',
+        target_minecraft: '26.1',
+        source_loader: 'forge',
+        target_loader: 'neoforge',
+      },
+      stages: {},
+      graph: [],
+      live_events: [],
+      messages: [],
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    // Initially opens Launchpad because recent_runs is empty
+    const remoteTab = await screen.findByRole('radio', {
+      name: new RegExp(zhLocale.launchpad.sourceRemoteCardTitle),
+    });
+    fireEvent.click(remoteTab);
+    const urlInput = screen.getByPlaceholderText(zhLocale.launchpad.repoPlaceholder);
+    fireEvent.change(urlInput, { target: { value: 'https://github.com/Draylar/inmis.git' } });
+    fireEvent.change(screen.getByLabelText(zhLocale.launchpad.projectName), {
+      target: { value: 'inmis' },
+    });
+
+    const createBtn = screen.getByRole('button', { name: '创建项目并进入操作台' });
+    fireEvent.click(createBtn);
+
+    // Must transition into Workbench for 'inmis' and stay there (not kick back to Launchpad)
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '创建项目并进入操作台' })).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(bootstrapCallCount).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.queryByRole('button', { name: '创建项目并进入操作台' })).not.toBeInTheDocument();
+    expect(screen.getAllByText('inmis').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('switches active selection to the newly created project instead of reverting to an existing project', async () => {
+    const oldId = 'desktop-aaaa0000000000000000000000000000';
+    const newId = 'desktop-bbbb1111111111111111111111111111';
+    let created = false;
+    vi.spyOn(getBridge(), 'getLanguage').mockResolvedValue('zh-CN');
+    vi.spyOn(getBridge(), 'getUpdateStatus').mockResolvedValue({
+      status: 'idle',
+      currentVersion: '2.0.0',
+      latestVersion: null,
+      releaseUrl: null,
+      checkedAt: null,
+      errorCode: null,
+    });
+    vi.spyOn(getBridge(), 'subscribeRunEvents').mockReturnValue(() => {});
+    vi.spyOn(api, 'bootstrap').mockImplementation(async () => ({
+      mode: 'desktop',
+      auth_state: 'authenticated',
+      capabilities: fullCaps,
+      app_version: '2.0.0',
+      workflow_version: 1,
+      environment: { ready: true, checks: [] },
+      model_config: {
+        default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+        roles: {},
+        stages: {},
+      },
+      recent_runs: created
+        ? [
+            { id: newId, project_name: 'new-mod', status: 'running', target_minecraft: '26.1' },
+            { id: oldId, project_name: 'old-mod', status: 'succeeded', target_minecraft: '1.21.1' },
+          ]
+        : [{ id: oldId, project_name: 'old-mod', status: 'succeeded', target_minecraft: '1.21.1' }],
+    }));
+    vi.spyOn(api, 'createRun').mockImplementation(async () => {
+      created = true;
+      return { id: newId, project_name: 'new-mod', status: 'preparing' };
+    });
+    vi.spyOn(api, 'getRun').mockImplementation(async (rid: string) => ({
+      id: rid,
+      project_name: rid === newId ? 'new-mod' : 'old-mod',
+      status: rid === newId ? 'running' : 'succeeded',
+      elapsed_seconds: 5,
+      stages: {},
+      graph: [],
+      live_events: [],
+      messages: [],
+    }));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const newProjectSidebarBtn = await screen.findByRole('button', { name: /新建迁移项目/ });
+    fireEvent.click(newProjectSidebarBtn);
+
+    const remoteTab = await screen.findByRole('radio', {
+      name: new RegExp(zhLocale.launchpad.sourceRemoteCardTitle),
+    });
+    fireEvent.click(remoteTab);
+    fireEvent.change(screen.getByPlaceholderText(zhLocale.launchpad.repoPlaceholder), {
+      target: { value: 'https://github.com/example/new-mod.git' },
+    });
+    fireEvent.change(screen.getByLabelText(zhLocale.launchpad.projectName), {
+      target: { value: 'new-mod' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '创建项目并进入操作台' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '创建项目并进入操作台' })).not.toBeInTheDocument();
+    });
+    // Header h1 in Workbench displays the active project's name ('new-mod', not 'old-mod')
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'new-mod' })).toBeInTheDocument();
+    });
   });
 });

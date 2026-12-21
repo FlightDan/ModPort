@@ -1735,6 +1735,7 @@ def install_java_runtime(
     *,
     scope: JavaInstallScope = "modport",
     feature_version: int = DEFAULT_JAVA_FEATURE_VERSION,
+    managed_only: bool = False,
     mirror: JavaMirrorPreference = "auto",
     locale: str = "en",
     home_dir: Path | None = None,
@@ -1754,7 +1755,7 @@ def install_java_runtime(
     fallback_speed_bps: float = _STALL_FALLBACK_SPEED_THRESHOLD_BPS,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> JavaInstallResult:
-    """Reuse an installed Java runtime if present; otherwise download and install Temurin JDK."""
+    """Reuse only the requested JDK major, or install it alongside other versions."""
     if scope not in ("modport", "global"):
         raise ValueError(f"Unsupported Java install scope: {scope!r}")
     mirror_plan = resolve_mirror_order(mirror, locale=locale)
@@ -1798,13 +1799,16 @@ def install_java_runtime(
         _check_cancelled(cancel_event)
         _cleanup_stale_staging_dirs(jdks_root)
 
-        existing = discover_java_runtime(
+        candidates = list_java_runtimes(
             root_path,
             which_fn=which_fn,
             home_dir=eff_home,
             include_system_dirs=include_system_dirs,
             environ=eff_env,
         )
+        existing = next((jdk for jdk in candidates
+                         if jdk.major == int(feature_version) and jdk.has_javac
+                         and (not managed_only or jdk.java_home.is_relative_to(jdks_root.resolve()))), None)
         if existing is not None:
             return JavaInstallResult(
                 runtime=existing,
@@ -1969,7 +1973,7 @@ def install_java_runtime(
 
         source_kind: JavaSourceKind = "modport" if scope == "modport" else "global"
         installed = _inspect_java_home_candidate(install_dir, source_kind)
-        if installed is None:
+        if installed is None or installed.major != int(feature_version) or not installed.has_javac:
             raise RuntimeError("Installed JDK could not be verified at destination path")
         return JavaInstallResult(
             runtime=installed,

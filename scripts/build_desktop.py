@@ -258,6 +258,73 @@ def extract_sdk_wheel(wheel: Path, runtime: Path, version: str, *, platform: str
     )
 
 
+def _verify_runtime_closure(runtime: Path, *, platform: str, python_version: str = "3.13") -> None:
+    """Statically verify transitive dist closure, RECORD completeness, and OS binary match for any target."""
+    from packaging.requirements import Requirement
+
+    lock_file = runtime / ".lock"
+    if lock_file.is_file():
+        lock_file.unlink()
+
+    is_win = platform == "windows"
+    is_mac = platform.startswith("macos")
+    target_env = {
+        "os_name": "nt" if is_win else "posix",
+        "sys_platform": "win32" if is_win else ("darwin" if is_mac else "linux"),
+        "platform_machine": "AMD64" if is_win else ("arm64" if platform == "macos-arm64" else "x86_64"),
+        "platform_python_implementation": "CPython",
+        "platform_release": "10" if is_win else ("23.0.0" if is_mac else "6.0.0"),
+        "platform_system": "Windows" if is_win else ("Darwin" if is_mac else "Linux"),
+        "platform_version": "10.0.19045" if is_win else "",
+        "python_version": python_version,
+        "python_full_version": f"{python_version}.0",
+        "implementation_name": "cpython",
+        "implementation_version": f"{python_version}.0",
+        "extra": "",
+    }
+    dists: dict[str, tuple[str, list[str]]] = {}
+    for info_dir in sorted(runtime.glob("*.dist-info")):
+        meta_path = info_dir / "METADATA"
+        if not meta_path.is_file():
+            continue
+        meta = BytesParser().parsebytes(meta_path.read_bytes())
+        name = meta.get("Name")
+        if name:
+            norm = re.sub(r"[-_.]+", "-", name).lower()
+            dists[norm] = (name, list(meta.get_all("Requires-Dist", [])))
+        rec_path = info_dir / "RECORD"
+        if rec_path.is_file():
+            for line in rec_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel = line.split(",", 1)[0].strip()
+                if (
+                    not rel
+                    or rel.startswith("..")
+                    or rel.startswith(("bin/", "Scripts/"))
+                    or "__pycache__" in rel.split("/")
+                    or rel.endswith((".pyc", ".pyo"))
+                ):
+                    continue
+                if not (runtime / rel).exists():
+                    raise RuntimeError(f"Bundled runtime for {platform} missing RECORD file {rel!r} from {info_dir.name}")
+
+    missing_reqs: list[str] = []
+    for _norm, (pkg_name, reqs) in sorted(dists.items()):
+        for raw_req in reqs:
+            req = Requirement(raw_req)
+            if req.marker is not None and not req.marker.evaluate(target_env):
+                continue
+            req_norm = re.sub(r"[-_.]+", "-", req.name).lower()
+            if req_norm not in dists:
+                missing_reqs.append(f"{pkg_name} -> {raw_req}")
+    if missing_reqs:
+        raise RuntimeError(f"Bundled runtime for {platform} missing transitive dependencies: {', '.join(missing_reqs[:10])}")
+
+    if is_win and any(runtime.rglob("*.so")):
+        raise RuntimeError("Windows desktop runtime unexpectedly contains POSIX .so native extensions")
+    if not is_win and any(runtime.rglob("*.pyd")):
+        raise RuntimeError(f"{platform} desktop runtime unexpectedly contains Windows .pyd native extensions")
+
+
 def smoke_backend(python: Path, runtime: Path):
     runtime_root = runtime.resolve()
     modules = ["modport.desktop_service"]
@@ -376,26 +443,53 @@ def archive_bundle(bundle: Path, platform: str):
     return str(destination)
 
 
+def _verify_tauri_binary_embeds_frontend(binary_path: Path, root: Path) -> None:
+    """Reject dev-mode or stale Tauri shells that omit the built ui_static frontend assets."""
+    assets_dir = root / 'src' / 'modport' / 'ui_static' / 'assets'
+    if not assets_dir.is_dir():
+        return
+    expected = sorted(
+        f'assets/{entry.name}'
+        for entry in assets_dir.iterdir()
+        if entry.is_file() and entry.suffix in {'.js', '.css'}
+    )
+    if not expected:
+        return
+    payload = binary_path.read_bytes()
+    missing = [rel for rel in expected if rel.encode('utf-8') not in payload]
+    if missing:
+        raise ValueError(
+            f'Tauri v2 shell binary {binary_path} is missing embedded frontend assets '
+            f'(e.g. {missing[0]}); rebuild src-tauri with `tauri build` or '
+            '`cargo build --release --features tauri/custom-protocol` after `pnpm build`'
+        )
+
+
 def _install_tauri_shell(platform: str, root: Path, downloads: Path, shell_dir: Path, tauri_binary: Path | None) -> None:
     spec = _platform_spec(platform)
     target_name = 'ModPort.exe' if platform == 'windows' else 'ModPort'
+    installed = shell_dir / target_name
     shell_dir.mkdir(parents=True, exist_ok=True)
     if tauri_binary is not None:
         source = tauri_binary.expanduser().absolute()
         require_local_path(source, source.parent)
-        copy_file(source, shell_dir / target_name, root=source.parent)
+        copy_file(source, installed, root=source.parent)
         if platform != 'windows':
-            (shell_dir / target_name).chmod(0o755)
+            installed.chmod(0o755)
+        _verify_tauri_binary_embeds_frontend(installed, root)
         return
     archive_path = downloads / f'tauri-{platform}.zip'
     if archive_path.is_file():
         with zipfile.ZipFile(archive_path) as archive:
             archive.extractall(shell_dir)
         raw_name = 'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
-        if (shell_dir / raw_name).is_file() and not (shell_dir / target_name).exists():
-            (shell_dir / raw_name).rename(shell_dir / target_name)
-        if platform != 'windows' and (shell_dir / target_name).is_file():
-            (shell_dir / target_name).chmod(0o755)
+        if (shell_dir / raw_name).is_file() and not installed.exists():
+            (shell_dir / raw_name).rename(installed)
+        if not installed.is_file():
+            raise FileNotFoundError(f'Tauri v2 shell binary {target_name} missing inside {archive_path}')
+        if platform != 'windows':
+            installed.chmod(0o755)
+        _verify_tauri_binary_embeds_frontend(installed, root)
         return
     raw_name = 'modport-desktop.exe' if platform == 'windows' else 'modport-desktop'
     candidates = [
@@ -404,9 +498,10 @@ def _install_tauri_shell(platform: str, root: Path, downloads: Path, shell_dir: 
     ]
     for candidate in candidates:
         if candidate.is_file():
-            copy_file(candidate, shell_dir / target_name, root=root)
+            copy_file(candidate, installed, root=root)
             if platform != 'windows':
-                (shell_dir / target_name).chmod(0o755)
+                installed.chmod(0o755)
+            _verify_tauri_binary_embeds_frontend(installed, root)
             return
     raise FileNotFoundError(
         f'Tauri v2 shell binary missing for {platform}; build src-tauri first, '
@@ -540,6 +635,7 @@ def assemble(
         fields.append('Requires-Python: ' + modport_project['requires-python'])
     fields.extend('Requires-Dist: ' + requirement for requirement in modport_project.get('dependencies', []))
     (metadata / 'METADATA').write_text('\n'.join(fields) + '\n', encoding='utf-8')
+    _verify_runtime_closure(runtime, platform=platform, python_version="3.13")
     tools = payload_root / 'tools'
     tools.mkdir(parents=True, exist_ok=True)
     has_opencode = False
@@ -589,9 +685,10 @@ def assemble(
         (bundle / '首次打开说明-macOS.txt').write_text(
             'ModPort macOS 测试包首次打开说明\n'
             '================================\n\n'
-            '本测试包采用 ad-hoc 签名（尚未经过 Apple 公证）。首次解压后如果 macOS 提示\n'
-            '“已损坏，无法打开”或“无法验证开发者”，请在终端进入本目录执行一次：\n\n'
-            '  xattr -cr ModPort.app\n\n'
+            '本测试包采用 ad-hoc 签名（尚未经过 Apple 公证）。首次解压后请先在终端进入\n'
+            '本解压目录执行一次以下命令，一并清除 ModPort.app 与 modport-tui 的隔离属性\n'
+            '（避免 macOS 提示“已损坏/无法验证开发者”或终端运行报 operation not permitted）：\n\n'
+            '  xattr -dr com.apple.quarantine .\n\n'
             '桌面版（GUI）：直接双击 ModPort.app（或将其拖入 /Applications 使用）。\n'
             '终端版（TUI）：在本目录终端中直接运行 ./modport-tui（与桌面版共享同一数据目录）。\n'
             '应用数据默认保存在 ~/.modport，启动日志位于 ~/.modport/logs/startup-error.log。\n',

@@ -1,4 +1,5 @@
 import type {
+  LocalGitSelection,
   LocalInstancesSelection,
   LocalJavaSelection,
   LocalSourceSelection,
@@ -19,8 +20,10 @@ export interface PlatformBridge {
   setLanguage(lang: 'zh-CN' | 'en'): Promise<'zh-CN' | 'en'>;
   selectSourceDirectory(): Promise<LocalSourceSelection>;
   selectJavaDirectory(): Promise<LocalJavaSelection>;
+  selectGitDirectory(): Promise<LocalGitSelection>;
   selectInstancesDirectory(): Promise<LocalInstancesSelection>;
   openJavaDownloadPage(mirror?: 'tuna' | 'adoptium'): Promise<{ opened: boolean }>;
+  openGitDownloadPage(mirror?: 'npmmirror' | 'huaweicloud' | 'github'): Promise<{ opened: boolean }>;
   openWorkspace(instanceId: string): Promise<{ opened: boolean }>;
   openArtifacts(instanceId: string): Promise<{ opened: boolean }>;
   openDataDirectory(): Promise<{ opened: boolean }>;
@@ -185,6 +188,12 @@ class TauriTransport implements PlatformBridge {
     });
   }
 
+  async selectGitDirectory(): Promise<LocalGitSelection> {
+    return this.invoke<LocalGitSelection>('modport_select_git_directory', {
+      language: activeLanguage,
+    });
+  }
+
   async selectInstancesDirectory(): Promise<LocalInstancesSelection> {
     return this.invoke<LocalInstancesSelection>('modport_select_instances_directory', {
       language: activeLanguage,
@@ -193,6 +202,12 @@ class TauriTransport implements PlatformBridge {
 
   async openJavaDownloadPage(mirror?: 'tuna' | 'adoptium'): Promise<{ opened: boolean }> {
     return this.invoke<{ opened: boolean }>('modport_open_java_download_page', {
+      mirror: mirror ?? null,
+    });
+  }
+
+  async openGitDownloadPage(mirror?: 'npmmirror' | 'huaweicloud' | 'github'): Promise<{ opened: boolean }> {
+    return this.invoke<{ opened: boolean }>('modport_open_git_download_page', {
       mirror: mirror ?? null,
     });
   }
@@ -322,6 +337,10 @@ class BrowserTransport implements PlatformBridge {
     throw new ApiError('Local JDK folder selection requires the ModPort desktop app.');
   }
 
+  async selectGitDirectory(): Promise<LocalGitSelection> {
+    throw new ApiError('Local Git folder selection requires the ModPort desktop app.');
+  }
+
   async selectInstancesDirectory(): Promise<LocalInstancesSelection> {
     throw new ApiError('Instances folder selection requires the ModPort desktop app.');
   }
@@ -331,6 +350,17 @@ class BrowserTransport implements PlatformBridge {
       mirror === 'tuna'
         ? 'https://mirrors.tuna.tsinghua.edu.cn/Adoptium/21/jdk/'
         : 'https://adoptium.net/temurin/releases/?version=21';
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return { opened: true };
+  }
+
+  async openGitDownloadPage(mirror?: 'npmmirror' | 'huaweicloud' | 'github'): Promise<{ opened: boolean }> {
+    const url =
+      mirror === 'npmmirror'
+        ? 'https://registry.npmmirror.com/-/binary/git-for-windows/'
+        : mirror === 'huaweicloud'
+          ? 'https://repo.huaweicloud.com/git-for-windows/'
+          : 'https://git-scm.com/downloads';
     window.open(url, '_blank', 'noopener,noreferrer');
     return { opened: true };
   }

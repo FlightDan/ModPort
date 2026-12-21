@@ -397,9 +397,12 @@ def _clean_candidate_revision(root: Path) -> str | None:
 
 
 def _checked_path(root: Path, relative: str, *, allow_missing: bool = False) -> Path:
+    from .platform_files import strip_win_long_path, win_long_path
+
     relative = _safe_relative(relative)
-    candidate = root.joinpath(*PurePosixPath(relative).parts)
-    current = root
+    root_lp = win_long_path(root)
+    candidate_lp = root_lp.joinpath(*PurePosixPath(relative).parts)
+    current = root_lp
     parts = PurePosixPath(relative).parts
     for index, part in enumerate(parts):
         current = current / part
@@ -413,12 +416,16 @@ def _checked_path(root: Path, relative: str, *, allow_missing: bool = False) -> 
             raise CodemodSecurityError(f"symbolic links are not accepted: {relative}")
         if index < len(parts) - 1 and not stat.S_ISDIR(metadata.st_mode):
             raise CodemodSecurityError(f"path ancestor is not a directory: {relative}")
-    if candidate.resolve(strict=False).is_relative_to(root) is False:
+    resolved_cand = strip_win_long_path(candidate_lp.resolve(strict=False))
+    resolved_root = strip_win_long_path(root_lp.resolve(strict=False))
+    if resolved_cand.is_relative_to(resolved_root) is False:
         raise CodemodSecurityError(f"path escapes codemod root: {relative}")
-    return candidate
+    return candidate_lp
 
 
 def _walk_regular_files(root: Path) -> tuple[str, ...]:
+    from .platform_files import win_long_path
+
     result: list[str] = []
 
     def visit(directory: Path, prefix: PurePosixPath) -> None:
@@ -444,7 +451,7 @@ def _walk_regular_files(root: Path) -> tuple[str, ...]:
                     f"non-regular filesystem entry is not accepted: {relative.as_posix()}"
                 )
 
-    visit(root, PurePosixPath())
+    visit(win_long_path(root), PurePosixPath())
     return tuple(result)
 
 
@@ -821,10 +828,13 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
 
 
 def _ensure_parent(root: Path, relative: str) -> list[Path]:
+    from .platform_files import win_long_path
+
+    root_lp = win_long_path(root)
     path = _checked_path(root, relative, allow_missing=True)
     missing: list[Path] = []
     current = path.parent
-    while current != root and not current.exists():
+    while current != root_lp and not current.exists():
         missing.append(current)
         current = current.parent
     if current.is_symlink() or not current.is_dir():
@@ -1045,13 +1055,16 @@ def _singular_datapack_rename_rules(
             supports="MC 1.21+ uses singular datapack directories instead of legacy plural folders",
         ),
     )
+    from .platform_files import win_long_path
+
+    ws_lp = win_long_path(workspace)
     rules: list[CodemodRule] = []
     seen_srcs: set[str] = set()
     excluded = _EXCLUDED_DIRECTORIES | {"run", "runs"}
-    for path in sorted(workspace.rglob("*")):
+    for path in sorted(ws_lp.rglob("*")):
         if path.is_symlink() or not path.is_file():
             continue
-        rel = path.relative_to(workspace).as_posix()
+        rel = path.relative_to(ws_lp).as_posix()
         parts = PurePosixPath(rel).parts
         if "data" not in parts or "resources" not in parts:
             continue
@@ -1070,7 +1083,7 @@ def _singular_datapack_rename_rules(
             if not sub_part.startswith(old_sub):
                 continue
             target_rel = prefix_part + new_sub + sub_part[len(old_sub) :]
-            if rel in seen_srcs or (workspace / target_rel).exists():
+            if rel in seen_srcs or (ws_lp / target_rel).exists():
                 break
             seen_srcs.add(rel)
             rid = f"datapack-singular-{len(rules) + 1}"

@@ -11,6 +11,10 @@ export type JavaInstallStatus = Schemas['JavaInstallStatus'];
 export type JavaInstallStartRequest = Schemas['JavaInstallStartRequest'];
 export type JavaInstallStartResponse = Schemas['JavaInstallStartResponse'];
 export type LocalJavaResponse = Schemas['LocalJavaResponse'];
+export type GitInstallStatus = Schemas['GitInstallStatus'];
+export type GitInstallStartRequest = Schemas['GitInstallStartRequest'];
+export type GitInstallStartResponse = Schemas['GitInstallStartResponse'];
+export type LocalGitResponse = Schemas['LocalGitResponse'];
 export type LocalInstancesResponse = Schemas['LocalInstancesResponse'];
 export type ModelSelectionBase = Schemas['ModelSelectionBase'];
 export type ModelSelection = Schemas['ModelSelection'];
@@ -34,6 +38,7 @@ export type StageItem = Schemas['StageItem'];
 export type StageGroup = Schemas['StageGroup'];
 export type GraphArtifactRef = Schemas['GraphArtifactRef'];
 export type GraphNode = Schemas['GraphNode'];
+export type InvocationDetailResponse = Schemas['InvocationDetailResponse'];
 export type LiveEvent = Schemas['LiveEvent'];
 export type DeliveryGate = Schemas['DeliveryGate'];
 export type DeliveryJar = Schemas['DeliveryJar'];
@@ -114,6 +119,10 @@ export type LocalSourceSelection =
 export type LocalJavaSelection =
   | { cancelled: true }
   | (LocalJavaResponse & { cancelled?: false });
+
+export type LocalGitSelection =
+  | { cancelled: true }
+  | (LocalGitResponse & { cancelled?: false });
 
 export type LocalInstancesSelection =
   | { cancelled: true }

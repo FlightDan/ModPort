@@ -437,6 +437,30 @@ class SourceContextTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Java 99'):
             _tools('99')
 
+    def test_original_platform_tool_can_provision_missing_jdk_in_private_storage(self):
+        session = {'root': str(self.root), 'deadline_epoch': time.time() + 60,
+                   'source_archive_contexts': static_source_contexts(self.root)}
+        runtime = self.storage / 'cache/gradle/9.2.1/caches/modules-2/files-2.1/net.neoforged/neoform-runtime/2.0.31/artifact/neoform-runtime-2.0.31-all.jar'
+        runtime.parent.mkdir(parents=True)
+        runtime.write_bytes(b'official tool fixture')
+        managed = self.storage / 'toolchains/jdks/temurin-21'
+
+        def install(root, **options):
+            self.assertEqual(self.storage, root)
+            self.assertEqual(21, options['feature_version'])
+            self.assertEqual('modport', options['scope'])
+            self.assertTrue(options['managed_only'])
+            self.assertFalse(options['update_os_user_env'])
+            (managed / 'bin').mkdir(parents=True)
+            (managed / 'release').write_text('JAVA_VERSION="21"\n')
+            (managed / 'bin' / ('java.exe' if os.name == 'nt' else 'java')).touch()
+
+        with patch('modport.java_installer.install_java_runtime', side_effect=install), \
+                patch('modport.handlers._sandboxed_build_command', side_effect=RuntimeError('stop before launch')) as sandbox:
+            with self.assertRaisesRegex(RuntimeError, 'stop before launch'):
+                prepare_original_sources(session)
+        self.assertEqual(managed, sandbox.call_args.kwargs['java_home'])
+
     def test_cancelled_sdk_assignment_cannot_start_preparation(self):
         owner = {'run_dir': str(self.root), 'run_id': 'run', 'task_id': 'review',
                  'state_path': str(sdk_state_db_path(self.root)), 'source_id': 'host',

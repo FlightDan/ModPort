@@ -21,13 +21,13 @@ from .platform_files import file_os as _fos
 
 def safe_host_path(path: Path | str) -> Path:
     """Return an absolute path after rejecting parent traversal and symlink/non-dir ancestors."""
-    raw = Path(path).expanduser()
+    raw = _pf.strip_win_long_path(Path(path).expanduser())
     if ".." in raw.parts:
         raise ValueError("parent traversal is forbidden")
-    absolute = Path(os.path.abspath(raw))
+    absolute = _pf.strip_win_long_path(os.path.abspath(raw))
     for entry in reversed((absolute, *absolute.parents)):
         try:
-            mode = entry.lstat().st_mode
+            mode = _pf.win_long_path(entry).lstat().st_mode
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(mode):
@@ -103,7 +103,7 @@ def read_bounded_json(path: Path | str, *, max_bytes: int = 1024 * 1024, require
 
 def snapshot_tree_stat(root: Path) -> dict[str, tuple[int, int, int, int, int]]:
     """Collect stat tuples for filesystem TOCTOU race detection without hashing file contents."""
-    base = safe_host_path(root)
+    base = _pf.win_long_path(safe_host_path(root))
     if not base.is_dir() or base.is_symlink():
         raise ValueError("tree root is not a regular directory")
     entries: dict[str, tuple[int, int, int, int, int]] = {}
@@ -122,7 +122,8 @@ def snapshot_tree_stat(root: Path) -> dict[str, tuple[int, int, int, int, int]]:
 
 def freeze_readonly_tree(root: Path) -> None:
     """Freeze a staged directory tree read-only (0o555 dirs/executables, 0o444 regular files)."""
-    for current, dirs, files in os.walk(root, topdown=False, followlinks=False):
+    root_lp = _pf.win_long_path(root)
+    for current, dirs, files in os.walk(root_lp, topdown=False, followlinks=False):
         parent = Path(current)
         for name in files:
             path = parent / name
@@ -135,38 +136,20 @@ def freeze_readonly_tree(root: Path) -> None:
             if not stat.S_ISDIR(path.lstat().st_mode):
                 raise ValueError("unsafe directory in published cache tree")
             os.chmod(path, 0o555)
-    os.chmod(root, 0o555)
+    os.chmod(root_lp, 0o555)
 
 
 def remove_staging_path(target: Path) -> None:
     """Remove a temporary staging file or directory tree, handling read-only permissions."""
-    try:
-        info = target.lstat()
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        target.unlink(missing_ok=True)
-        return
-
-    def _onexc(func: Callable[..., object], path_str: str, _exc: BaseException) -> None:
-        try:
-            os.chmod(path_str, 0o700)
-            func(path_str)
-        except OSError:
-            pass
-
-    try:
-        os.chmod(target, stat.S_IMODE(info.st_mode) | 0o700)
-    except OSError:
-        pass
-    shutil.rmtree(target, onexc=_onexc)
+    _pf.win_rmtree(target, ignore_errors=True)
 
 
 def fsync_path(path: Path) -> None:
     """Flush a regular file or POSIX directory entry to stable storage."""
-    if not path.exists():
+    path_lp = _pf.win_long_path(path)
+    if not path_lp.exists():
         return
-    info = path.lstat()
+    info = path_lp.lstat()
     if stat.S_ISLNK(info.st_mode):
         return
     if stat.S_ISDIR(info.st_mode):
@@ -186,7 +169,7 @@ def fsync_path(path: Path) -> None:
         return
     if os.name == "nt":
         try:
-            fd = _fos.open(path, _fos.O_RDWR | _fos.O_NOFOLLOW)
+            fd = _fos.open(_pf.strip_win_long_path(path), _fos.O_RDWR | _fos.O_NOFOLLOW)
         except PermissionError:
             return
         try:
@@ -206,7 +189,7 @@ def fsync_path(path: Path) -> None:
 
 def fsync_tree(root: Path) -> None:
     """Recursively fsync regular files and directories inside ``root``."""
-    for cur_root, _dirs, files in os.walk(root, topdown=False, followlinks=False):
+    for cur_root, _dirs, files in os.walk(_pf.win_long_path(root), topdown=False, followlinks=False):
         cur_p = Path(cur_root)
         for fname in files:
             if not (fp := cur_p / fname).is_symlink():
@@ -293,29 +276,55 @@ def atomic_publish_file(
 ) -> Path:
     """Write a temporary sibling file, run structural validation, fsync, and atomically publish ``dest``."""
     dest_p = safe_host_path(dest)
-    dest_p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_p = dest_p.parent / f".tmp-{dest_p.name}-{uuid4().hex}"
+    dest_lp = _pf.win_long_path(dest_p)
+    dest_lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_p = dest_p.parent / f".tmp-{dest_p.name[:48]}-{uuid4().hex}"
+    tmp_lp = _pf.win_long_path(tmp_p)
     linked = False
     try:
-        os.close(_fos.open(tmp_p, _fos.O_CREAT | _fos.O_EXCL | _fos.O_WRONLY | _fos.O_NOFOLLOW, mode))
+        os.close(_fos.open(tmp_p, _fos.O_CREAT | _fos.O_EXCL | _fos.O_WRONLY | _fos.O_NOFOLLOW, 0o600))
         if callable(writer):
-            writer(tmp_p)
+            writer(tmp_lp)
         elif isinstance(writer, bytes):
-            tmp_p.write_bytes(writer)
+            tmp_lp.write_bytes(writer)
         else:
-            tmp_p.write_text(str(writer), encoding="utf-8")
+            tmp_lp.write_text(str(writer), encoding="utf-8")
         if validator is not None:
-            validator(tmp_p)
-        os.chmod(tmp_p, mode)
-        if fsync:
+            validator(tmp_lp)
+        if fsync and os.name == "nt":
             fsync_path(tmp_p)
-        if overwrite:
-            os.replace(tmp_p, dest_p)
+            os.chmod(tmp_lp, mode)
+        elif fsync:
+            sync_fd = _fos.open(tmp_p, _fos.O_RDONLY | _fos.O_NOFOLLOW)
+            try:
+                os.chmod(tmp_lp, mode)
+                os.fsync(sync_fd)
+            finally:
+                os.close(sync_fd)
         else:
-            if dest_p.exists() or dest_p.is_symlink():
+            os.chmod(tmp_lp, mode)
+        if overwrite:
+            if os.name == "nt" and dest_lp.is_file() and not dest_lp.is_symlink():
+                orig_dest_mode = dest_lp.lstat().st_mode & 0o777
+                try:
+                    os.chmod(dest_lp, 0o600)
+                except OSError:
+                    pass
+                try:
+                    os.replace(tmp_lp, dest_lp)
+                except BaseException:
+                    try:
+                        os.chmod(dest_lp, orig_dest_mode)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                os.replace(tmp_lp, dest_lp)
+        else:
+            if dest_lp.exists() or dest_lp.is_symlink():
                 raise FileExistsError(f"destination already exists: {dest_p.name}")
             if os.name == "nt":
-                os.rename(tmp_p, dest_p)
+                os.rename(tmp_lp, dest_lp)
             else:
                 os.link(tmp_p, dest_p, follow_symlinks=False)
                 linked = True
@@ -326,7 +335,7 @@ def atomic_publish_file(
     except BaseException:
         if linked:
             try:
-                dest_p.unlink()
+                dest_lp.unlink()
             except FileNotFoundError:
                 pass
         remove_staging_path(tmp_p)
@@ -363,9 +372,14 @@ def atomic_publish_dir(
             if validator is not None:
                 validator(staging)
             fsync_tree(staging)
-            if freeze_readonly:
-                freeze_readonly_tree(staging)
-            os.replace(staging, dest_p)
+            if os.name == "nt":
+                os.rename(staging, dest_p)
+                if freeze_readonly:
+                    freeze_readonly_tree(dest_p)
+            else:
+                if freeze_readonly:
+                    freeze_readonly_tree(staging)
+                os.replace(staging, dest_p)
             fsync_path(dest_p.parent)
             return dest_p
         except BaseException:

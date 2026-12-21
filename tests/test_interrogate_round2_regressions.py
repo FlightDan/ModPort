@@ -1249,10 +1249,30 @@ class InterrogateRound2RegressionTests(unittest.TestCase):
             xml = b"<metadata><versioning><versions><version>21.1.77</version></versions></versioning></metadata>"
             real_exec = be_mod._exec
 
+            clone_intercepted = {"count": 0}
+
+            def _git_subcmd(argv):
+                seq = list(argv)
+                if not seq or seq[0] != "git":
+                    return None
+                idx = 1
+                while idx < len(seq):
+                    tok = str(seq[idx])
+                    if tok in {"-c", "-C", "--git-dir", "--work-tree"}:
+                        idx += 2
+                        continue
+                    if tok.startswith("-"):
+                        idx += 1
+                        continue
+                    return tok
+                return None
+
             def interrupted_clone(args, **kw):
-                if list(args[:2]) == ["git", "clone"]:
-                    subprocess.run(["git", "init", "-q", str(args[-1])], check=True)
-                    raise subprocess.TimeoutExpired(list(args), kw.get("timeout"))
+                seq = list(args)
+                if _git_subcmd(seq) == "clone":
+                    clone_intercepted["count"] += 1
+                    subprocess.run(["git", "init", "-q", str(seq[-1])], check=True)
+                    raise subprocess.TimeoutExpired(seq, kw.get("timeout"))
                 return real_exec(args, **kw)
 
             with (
@@ -1262,6 +1282,7 @@ class InterrogateRound2RegressionTests(unittest.TestCase):
             ):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     be_mod.step_environment.fn(ctx_env, source={"target_minecraft": "1.21.1", "target_loader": "neoforge"})
+            self.assertEqual(1, clone_intercepted["count"])
             self.assertFalse((root_env / "toolchains/mdk").exists())
 
             # R2-28: _provision_gradle_wrapper_files never copies gradle-wrapper.jar or gradlew from sibling Runs

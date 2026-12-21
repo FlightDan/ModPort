@@ -47,6 +47,7 @@ ENV_EXAMPLES = frozenset({'.env.example', '.env.sample', '.env.template'})
 EXCLUDED_DIRECTORY_NAMES = frozenset({'run', 'runs', 'logs', '.venv', 'venv', '__pycache__', '.cache', 'target', 'dist'})
 _READ_FLAGS = os.O_RDONLY | (os.O_NONBLOCK if os.name != 'nt' else 0)
 _SNAPSHOT_ID = re.compile(r'desktop-[a-f0-9]{32}\Z')
+_STDLIB_WHICH = shutil.which
 
 
 def _excluded(name):
@@ -102,6 +103,9 @@ def _directory(path):
 
 def inspect_local_source(path, *, application_root):
     source = _source_path(path, application_root)
+    if shutil.which is _STDLIB_WHICH:
+        from .git_installer import ensure_git_on_path
+        ensure_git_on_path(Path(application_root), which_fn=shutil.which)
     documents, warnings, total = {}, [], 0
     with _directory(source):
         for relative in DOCUMENT_PATHS:
@@ -236,7 +240,7 @@ def _inspect_git(source):
         return value
     deadline = time.monotonic() + COPY_TIMEOUT_SECONDS
     try:
-        with tempfile.TemporaryDirectory(prefix='modport-git-inspect-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='modport-git-inspect-', ignore_cleanup_errors=True) as temporary:
             controls = Path(temporary)
             marker = source / '.git'
             if marker.exists() or marker.is_symlink():
@@ -317,7 +321,7 @@ def _copy_tree(source, destination, *, deadline, selected_paths=None):
                             counts['excluded'] += 1
                             continue
                         target = destination / child
-                        target.mkdir(mode=0o700)
+                        file_os.mkdir(target, mode=0o700)
                         walk(child, depth + 1)
                     elif stat.S_ISREG(information.st_mode):
                         if selected is not None and child.as_posix() not in selected:
@@ -433,10 +437,14 @@ def prepare_local_source(path, *, application_root, snapshot_id, history_source=
             file_os.rename(stage_name, snapshot_id, src_dir_fd=parent, dst_dir_fd=parent)
             file_os.fsync(parent)
         except BaseException:
-            shutil.rmtree(stage, ignore_errors=True)
+            from .platform_files import win_rmtree
+
+            win_rmtree(stage, ignore_errors=True)
             raise
         finally:
-            shutil.rmtree(controls, ignore_errors=True)
+            from .platform_files import win_rmtree
+
+            win_rmtree(controls, ignore_errors=True)
     warnings = ['已保存当前文件的独立源码快照，原目录及其 Git 历史未被修改。',
                 '仅按明确文件名排除缓存、凭据和应用状态；没有检测其余文件是否含有敏感信息。']
     if counts['excluded']:
@@ -468,7 +476,7 @@ def validate_new_workspace_branch(path, branch):
             or any(ord(char) < 32 for char in branch) or branch.startswith('-') or branch == 'HEAD'):
         raise ValueError('请输入有效的新 Git 分支名称。')
     source = Path(path)
-    with tempfile.TemporaryDirectory(prefix='modport-branch-check-') as directory:
+    with tempfile.TemporaryDirectory(prefix='modport-branch-check-', ignore_cleanup_errors=True) as directory:
         controls = Path(directory)
         deadline = time.monotonic() + COPY_TIMEOUT_SECONDS
         _validate_new_branch(source, controls, branch, deadline, _repository_overrides(source, controls, deadline=deadline))
@@ -487,6 +495,9 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
     Published source snapshots survive workspace preparation failures as evidence.
     """
     source = _source_path(path, application_root)
+    if shutil.which is _STDLIB_WHICH:
+        from .git_installer import ensure_git_on_path
+        ensure_git_on_path(Path(application_root), which_fn=shutil.which)
     if mode not in {'git_worktree', 'copy', 'direct'}:
         raise ValueError('请选择独立 Git 工作区、复制目录或直接修改模式。')
     if mode != 'git_worktree' and branch is not None:
@@ -523,7 +534,7 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
             raise ValueError('迁移工作目录不能与独立实例目录重叠。')
     if destination != source and (destination.exists() or destination.is_symlink()):
         raise ValueError('迁移工作目录已经存在；不会覆盖，请重新选择。')
-    with tempfile.TemporaryDirectory(prefix='modport-workspace-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='modport-workspace-', ignore_cleanup_errors=True) as temporary:
         controls = Path(temporary)
         deadline = time.monotonic() + COPY_TIMEOUT_SECONDS
         overrides = ()
@@ -613,7 +624,9 @@ def prepare_local_workspace(path, *, application_root, snapshot_id, mode, branch
                 except (OSError, ValueError) as failure:
                     cleanup.append(str(failure))
             if owned_folder and not worktree_added:
-                shutil.rmtree(destination)
+                from .platform_files import win_rmtree
+
+                win_rmtree(destination)
             if cleanup:
                 raise ValueError(f'{error}；新工作区清理未确认：' + '; '.join(cleanup)
                                  + '；源码快照保留于 ' + str(snapshot)) from error
@@ -625,10 +638,13 @@ def export_verified_tree_to_local_workspace(verified_workspace: Path, workspace_
     from .atomic_resource import atomic_publish_file
     from .workspace import validate_workspace_spec
 
+    from .platform_files import strip_win_long_path, win_long_path
+
     validate_workspace_spec(workspace_spec)
-    src_root = Path(verified_workspace).resolve()
-    dst_root = Path(workspace_spec['path']).resolve()
-    assert_no_reparse(dst_root)
+    src_root = win_long_path(Path(verified_workspace).resolve())
+    dst_clean = strip_win_long_path(Path(workspace_spec['path']).resolve())
+    assert_no_reparse(dst_clean)
+    dst_root = win_long_path(dst_clean)
     if not dst_root.is_dir():
         raise ValueError('local workspace destination directory does not exist')
     skip_top = {'.git', '.gradle', 'build', '.modport', '.sdk-workspace-id', '.AgentAppinfo'}
@@ -651,7 +667,7 @@ def export_verified_tree_to_local_workspace(verified_workspace: Path, workspace_
         if dest.is_symlink():
             raise ValueError(f'local workspace contains unsafe symlink: {rel.as_posix()}')
         mode = 0o755 if (item.stat().st_mode & 0o111) else 0o644
-        atomic_publish_file(dest, item.read_bytes(), mode=mode)
+        atomic_publish_file(dst_clean / rel, item.read_bytes(), mode=mode)
         exported_rels.add(rel)
 
     removed = 0
@@ -668,4 +684,4 @@ def export_verified_tree_to_local_workspace(verified_workspace: Path, workspace_
                     existing.rmdir()
             except OSError:
                 pass
-    return {'mode': workspace_spec['mode'], 'path': str(dst_root), 'exported_files': len(exported_rels), 'removed_files': removed}
+    return {'mode': workspace_spec['mode'], 'path': str(dst_clean), 'exported_files': len(exported_rels), 'removed_files': removed}

@@ -797,6 +797,127 @@ class AdversarialHardeningAndStressAuditTests(unittest.TestCase):
             finally:
                 eng.close()
 
+    def test_driver_lease_loss_before_terminal_commit_blocks_succeeded_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "run-fast-lease"
+            ops = MigrationOperations(handlers=_handlers_map(), isolation_mode="thread")
+            run = ops.submit(_skill_request(), run_dir=root, run_id="run-fast-lease-abort")
+
+            calls = {"n": 0}
+            real_check = DriverLease.check_health
+
+            def fail_on_precommit(lease_self):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise DriverLeaseError("lease died right before terminal commit")
+                return real_check(lease_self)
+
+            with (
+                patch.object(DriverLease, "check_health", fail_on_precommit),
+                patch(
+                    "dispatcher_sdk.workflows.engine.handle_branch_fault",
+                    side_effect=AssertionError("handle_branch_fault must NOT run after lease loss"),
+                ),
+            ):
+                with self.assertRaisesRegex(DriverLeaseError, "lease died right before terminal commit"):
+                    ops.execute(run, poll_interval=2.0)
+            eng = open_modport_workflow_engine(root, enable_dbos=False)
+            try:
+                self.assertEqual("running", eng.store.get_run("run-fast-lease-abort")["status"])
+            finally:
+                eng.close()
+
+    def test_driver_lease_loss_fences_branch_fault_and_holds_sdk_lease_until_worker_drains(self) -> None:
+        from dispatcher_sdk import BlobStore
+        from dispatcher_sdk.core.db import wf_runs
+        from dispatcher_sdk.workflows._user_state import TicketFaultError
+        from modport.operations import _gc_succeeded_run_blobs
+        from modport.sdk_compat import sdk_state_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Pre-tick lease loss right as a step faults must not enter handle_branch_fault or park waits
+            root_fault = Path(tmp) / "run-fault-lease"
+
+            def faulting_source(ctx, *_a, **_kw):
+                raise TicketFaultError("root/source", {"type": "SyntheticFault", "message": "boom"})
+
+            ops_fault = MigrationOperations(
+                handlers=_handlers_map(overrides={"source": faulting_source}),
+                isolation_mode="thread",
+            )
+            run_fault = ops_fault.submit(_skill_request(), run_dir=root_fault, run_id="run-fault-lease-abort")
+            calls = {"n": 0}
+            real_check = DriverLease.check_health
+
+            def fail_after_worker_fault(lease_self):
+                calls["n"] += 1
+                if calls["n"] >= 6:
+                    raise DriverLeaseError("lease died before fault handling")
+                return real_check(lease_self)
+
+            with (
+                patch.object(DriverLease, "check_health", fail_after_worker_fault),
+                patch(
+                    "dispatcher_sdk.workflows.engine.handle_branch_fault",
+                    side_effect=AssertionError("handle_branch_fault must NOT run after lease loss"),
+                ),
+            ):
+                with self.assertRaisesRegex(DriverLeaseError, "lease died before fault handling"):
+                    ops_fault.execute(run_fault, poll_interval=2.0)
+
+            eng_f = open_modport_workflow_engine(root_fault, enable_dbos=False)
+            try:
+                self.assertEqual("running", eng_f.store.get_run("run-fault-lease-abort")["status"])
+                self.assertEqual([], eng_f.store.list_open_waits("run-fault-lease-abort"))
+                for trow in eng_f.store.list_tickets("run-fault-lease-abort"):
+                    self.assertNotIn(trow["state"], {"supervising", "failed", "settled"})
+            finally:
+                eng_f.close()
+
+            # 2) Mid-worker lease loss keeps SQLite driver_owner populated while worker drains
+            root_drain = Path(tmp) / "run-drain-lease"
+            observed_null_owner_mid_worker = {"seen": False}
+            worker_entered = threading.Event()
+
+            def draining_source(ctx, *_a, **_kw):
+                worker_entered.set()
+                deadline = time.monotonic() + 0.6
+                while time.monotonic() < deadline:
+                    eng_ro = open_modport_workflow_engine(root_drain, enable_dbos=False)
+                    try:
+                        with eng_ro.db.connect() as conn:
+                            owner = conn.execute(
+                                sa.select(wf_runs.c.driver_owner).where(wf_runs.c.run_id == "run-drain-abort")
+                            ).scalar_one()
+                            if owner is None:
+                                observed_null_owner_mid_worker["seen"] = True
+                                break
+                    finally:
+                        eng_ro.close()
+                    time.sleep(0.05)
+                raise RuntimeError("worker exiting after lease loss")
+
+            ops_drain = MigrationOperations(
+                handlers=_handlers_map(overrides={"source": draining_source}),
+                isolation_mode="thread",
+            )
+            run_drain = ops_drain.submit(_skill_request(), run_dir=root_drain, run_id="run-drain-abort")
+
+            def fail_once_worker_running(lease_self):
+                if worker_entered.is_set():
+                    raise DriverLeaseError("lease lost while worker active")
+                return real_check(lease_self)
+
+            with patch.object(DriverLease, "check_health", fail_once_worker_running):
+                with self.assertRaisesRegex(DriverLeaseError, "lease lost while worker active"):
+                    ops_drain.execute(run_drain, poll_interval=0.25)
+            self.assertFalse(observed_null_owner_mid_worker["seen"])
+
+            # 3) Busy offline maintenance lock during post-run blob GC degrades cleanly without raising WorkspaceBusyError
+            other_blobs = BlobStore(sdk_state_dir(root_drain) / ".sdk" / "blobs")
+            with other_blobs.offline_maintenance():
+                self.assertEqual(0, _gc_succeeded_run_blobs(root_drain))
+
     def test_watchdog_breaker_and_workspace_conflict_never_reopen_failed_run_and_release_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_root = Path(tmp) / "desktop"

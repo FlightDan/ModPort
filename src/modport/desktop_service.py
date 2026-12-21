@@ -939,6 +939,336 @@ class JavaInstallController:
                         )
 
 
+class GitInstallController:
+    """Thread-safe background controller for cancellable, progress-reporting portable Git installation."""
+
+    def __init__(self, data_root: Path) -> None:
+        self._data_root = Path(data_root)
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._thread: threading.Thread | None = None
+        self._cancel_event: threading.Event | None = None
+        self._active_stream_closer: Any = None
+        self._state: dict[str, Any] = self._idle_state()
+
+    @staticmethod
+    def _idle_state() -> dict[str, Any]:
+        return {
+            "active": False,
+            "state": "idle",
+            "stage": "idle",
+            "scope": None,
+            "mirror_preference": "auto",
+            "mirror_id": None,
+            "source_host": None,
+            "fallback_used": False,
+            "attempt": 0,
+            "total_attempts": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": None,
+            "percent": None,
+            "speed_bps": None,
+            "eta_seconds": None,
+            "elapsed_seconds": 0.0,
+            "extracted_entries": 0,
+            "total_entries": None,
+            "stalled": False,
+            "message": None,
+            "error": None,
+            "error_stage": None,
+            "started_at": None,
+            "updated_at": None,
+            "finished_at": None,
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._state)
+        started_at = snap.get("started_at")
+        finished_at = snap.get("finished_at")
+        if started_at is not None:
+            end_ts = finished_at if finished_at is not None else time.time()
+            snap["elapsed_seconds"] = round(max(0.0, float(end_ts) - float(started_at)), 1)
+        return snap
+
+    def _set_active_stream_closer(self, gen: int, closer: Any) -> None:
+        with self._lock:
+            if self._generation == gen:
+                self._active_stream_closer = closer
+
+    def _close_active_stream(self, closer: Any) -> None:
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def cancel(self) -> dict[str, Any]:
+        closer = None
+        with self._lock:
+            if not self._state.get("active"):
+                return self.status()
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            closer = self._active_stream_closer
+            if self._state.get("state") == "running":
+                self._state["state"] = "cancelling"
+                self._state["updated_at"] = time.time()
+        self._close_active_stream(closer)
+        return self.status()
+
+    def shutdown(self, timeout: float = 2.5) -> None:
+        closer = None
+        worker: threading.Thread | None = None
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            closer = self._active_stream_closer
+            worker = self._thread
+        self._close_active_stream(closer)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
+
+    def reset_for_manual_selection(self) -> None:
+        closer = None
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            closer = self._active_stream_closer
+            self._generation += 1
+            self._active_stream_closer = None
+            self._state = {**self._idle_state(), "updated_at": time.time()}
+        self._close_active_stream(closer)
+
+    def start(
+        self,
+        *,
+        scope: str,
+        mirror: str = "auto",
+        locale: str = "zh-CN",
+        replace_active: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        if scope not in ("modport", "global"):
+            raise ValueError(t("不支持的 Git 安装参数。"))
+        if mirror not in ("auto", "npmmirror", "huaweicloud", "github"):
+            raise ValueError(t("不支持的 Git 安装参数。"))
+
+        prev_thread: threading.Thread | None = None
+        prev_closer = None
+        with self._lock:
+            if self._state.get("active"):
+                if not replace_active:
+                    return False, self._snapshot_locked()
+                if self._cancel_event is not None:
+                    self._cancel_event.set()
+                prev_closer = self._active_stream_closer
+                prev_thread = self._thread
+
+        if prev_closer is not None:
+            self._close_active_stream(prev_closer)
+        if prev_thread is not None and prev_thread.is_alive():
+            prev_thread.join(timeout=3.0)
+
+        now = time.time()
+        cancel_event = threading.Event()
+        with self._lock:
+            if self._state.get("active") and not replace_active:
+                return False, self._snapshot_locked()
+            self._generation += 1
+            gen = self._generation
+            self._cancel_event = cancel_event
+            self._active_stream_closer = None
+            self._state = {
+                **self._idle_state(),
+                "active": True,
+                "state": "running",
+                "stage": "checking",
+                "scope": scope,
+                "mirror_preference": mirror,
+                "started_at": now,
+                "updated_at": now,
+            }
+            worker = threading.Thread(
+                target=self._run_worker,
+                args=(gen, scope, mirror, locale, cancel_event),
+                name=f"modport-git-install-{gen}",
+                daemon=True,
+            )
+            self._thread = worker
+            snapshot = self._snapshot_locked()
+        worker.start()
+        return True, snapshot
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        snap = dict(self._state)
+        started_at = snap.get("started_at")
+        finished_at = snap.get("finished_at")
+        if started_at is not None:
+            end_ts = finished_at if finished_at is not None else time.time()
+            snap["elapsed_seconds"] = round(max(0.0, float(end_ts) - float(started_at)), 1)
+        return snap
+
+    def _run_worker(
+        self,
+        gen: int,
+        scope: str,
+        mirror: str,
+        locale: str,
+        cancel_event: threading.Event,
+    ) -> None:
+        from .git_installer import GitInstallCancelled, GitInstallProgress, install_git_runtime
+
+        last_stage = "checking"
+
+        def _on_progress(prog: GitInstallProgress) -> None:
+            nonlocal last_stage
+            last_stage = prog.stage
+            percent: float | None = None
+            if prog.stage == "downloading" and prog.total_bytes and prog.total_bytes > 0:
+                percent = round(min(100.0, max(0.0, prog.downloaded_bytes * 100.0 / prog.total_bytes)), 1)
+            elif prog.stage == "extracting" and prog.total_entries and prog.total_entries > 0:
+                percent = round(min(100.0, max(0.0, prog.extracted_entries * 100.0 / prog.total_entries)), 1)
+            now_ts = time.time()
+            with self._lock:
+                if self._generation != gen:
+                    return
+                self._state.update(
+                    {
+                        "stage": prog.stage,
+                        "mirror_id": prog.mirror_id,
+                        "source_host": prog.source_host,
+                        "fallback_used": bool(prog.fallback_used),
+                        "attempt": int(prog.attempt),
+                        "total_attempts": int(prog.total_attempts),
+                        "downloaded_bytes": int(prog.downloaded_bytes),
+                        "total_bytes": prog.total_bytes,
+                        "percent": percent,
+                        "speed_bps": round(float(prog.speed_bps), 1) if prog.speed_bps is not None else None,
+                        "eta_seconds": round(float(prog.eta_seconds), 1) if prog.eta_seconds is not None else None,
+                        "extracted_entries": int(prog.extracted_entries),
+                        "total_entries": prog.total_entries,
+                        "stalled": bool(prog.stalled),
+                        "updated_at": now_ts,
+                    }
+                )
+
+        with language_scope(locale):
+            try:
+                outcome = install_git_runtime(
+                    self._data_root,
+                    scope=scope,  # type: ignore[arg-type]
+                    mirror=mirror,  # type: ignore[arg-type]
+                    locale=locale,
+                    which_fn=shutil.which,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                    lock_blocking=False,
+                    active_stream_hook=lambda closer: self._set_active_stream_closer(gen, closer),
+                )
+                detail = outcome.runtime.display_detail(custom_tag=t("自定义"))
+                if outcome.reused_existing:
+                    msg = t("检测到本机已安装 Git，已直接复用：{detail}", detail=detail)
+                elif scope == "modport":
+                    msg = t("Git 已安装到 ModPort 目录：{detail}", detail=detail)
+                else:
+                    msg = t("Git 已安装到当前用户全局目录：{detail}", detail=detail)
+                done_ts = time.time()
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    self._state.update(
+                        {
+                            "active": False,
+                            "state": "succeeded",
+                            "stage": "succeeded",
+                            "percent": 100.0,
+                            "stalled": False,
+                            "mirror_id": outcome.mirror_id or self._state.get("mirror_id"),
+                            "fallback_used": bool(outcome.fallback_used or self._state.get("fallback_used")),
+                            "message": msg,
+                            "error": None,
+                            "error_stage": None,
+                            "updated_at": done_ts,
+                            "finished_at": done_ts,
+                        }
+                    )
+            except GitInstallCancelled:
+                done_ts = time.time()
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    self._state.update(
+                        {
+                            "active": False,
+                            "state": "cancelled",
+                            "stage": "cancelled",
+                            "stalled": False,
+                            "message": t("已取消 Git 安装，临时文件已清理。"),
+                            "error": None,
+                            "error_stage": None,
+                            "updated_at": done_ts,
+                            "finished_at": done_ts,
+                        }
+                    )
+            except BlockingIOError:
+                done_ts = time.time()
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    self._state.update(
+                        {
+                            "active": False,
+                            "state": "failed",
+                            "stage": "failed",
+                            "stalled": False,
+                            "error": t("已有另一个安装进程正在运行，请等待其完成后重试。"),
+                            "error_stage": last_stage,
+                            "updated_at": done_ts,
+                            "finished_at": done_ts,
+                        }
+                    )
+            except Exception as exc:
+                done_ts = time.time()
+                err_text = str(exc).strip() or type(exc).__name__
+                with self._lock:
+                    if self._generation != gen:
+                        return
+                    self._active_stream_closer = None
+                    if cancel_event.is_set():
+                        self._state.update(
+                            {
+                                "active": False,
+                                "state": "cancelled",
+                                "stage": "cancelled",
+                                "stalled": False,
+                                "message": t("已取消 Git 安装，临时文件已清理。"),
+                                "error": None,
+                                "error_stage": None,
+                                "updated_at": done_ts,
+                                "finished_at": done_ts,
+                            }
+                        )
+                    else:
+                        self._state.update(
+                            {
+                                "active": False,
+                                "state": "failed",
+                                "stage": "failed",
+                                "stalled": False,
+                                "error": err_text,
+                                "error_stage": last_stage,
+                                "updated_at": done_ts,
+                                "finished_at": done_ts,
+                            }
+                        )
+
+
+_STDLIB_WHICH = shutil.which
+
+
 class DesktopApplication:
     def __init__(self, data_root, *, operations=None, supervisor=None):
         self.state = DesktopState(data_root)
@@ -955,6 +1285,10 @@ class DesktopApplication:
         self._active_chat_threads: dict[str, threading.Thread] = {}
         self.remote_monitor = RemoteMonitorController(self.state.instances)
         self.java_installer = JavaInstallController(self.state.root)
+        self.git_installer = GitInstallController(self.state.root)
+        if shutil.which is _STDLIB_WHICH:
+            from .git_installer import ensure_git_on_path
+            ensure_git_on_path(self.state.root, which_fn=shutil.which)
         from .wiki_contributions import ContributionStore, GitHubContributor
         from .wiki_distill import WikiDistillManager
         self.wiki_contributions = ContributionStore(self.state.root)
@@ -1037,16 +1371,32 @@ class DesktopApplication:
 
     def environment(self):
         checks = [{'id': 'python', 'label': 'Python 3.10+', 'ready': sys.version_info >= (3, 10), 'detail': sys.version.split()[0]}]
-        git_found = shutil.which('git')
-        checks.append({
-            'id': 'git',
-            'label': 'Git',
-            'ready': bool(git_found),
-            'detail': git_found or t('安装 Git 并加入 PATH；仓库识别只读取代码声明。'),
-        })
+        from .git_installer import discover_git_runtime, ensure_git_on_path
+        git_rt = discover_git_runtime(self.state.root, which_fn=shutil.which)
+        if git_rt is not None:
+            if shutil.which is _STDLIB_WHICH:
+                ensure_git_on_path(self.state.root, which_fn=shutil.which)
+            checks.append({
+                'id': 'git',
+                'label': 'Git',
+                'ready': True,
+                'detail': git_rt.display_detail(custom_tag=t('自定义')),
+                'source': git_rt.source,
+            })
+        else:
+            checks.append({
+                'id': 'git',
+                'label': 'Git',
+                'ready': False,
+                'detail': t('安装 Git 并加入 PATH；仓库识别只读取代码声明。'),
+                'action': 'install_git_modport',
+                'action_label': t('安装到 ModPort 目录（推荐）'),
+                'secondary_action': 'install_git_global',
+                'secondary_action_label': t('安装到全局'),
+            })
         from .java_installer import discover_java_runtime
         java_rt = discover_java_runtime(self.state.root, which_fn=shutil.which)
-        if java_rt is not None:
+        if java_rt is not None and java_rt.has_javac and java_rt.major is not None:
             checks.append({
                 'id': 'java',
                 'label': 'Java',
@@ -1059,7 +1409,8 @@ class DesktopApplication:
                 'id': 'java',
                 'label': 'Java',
                 'ready': False,
-                'detail': t('安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。'),
+                'optional': True,
+                'detail': t('环境准备会按项目需要自动下载 JDK 到 ModPort 目录，也可以手动安装。'),
                 'action': 'install_java_modport',
                 'action_label': t('安装到 ModPort 目录（推荐）'),
                 'secondary_action': 'install_java_global',
@@ -1101,6 +1452,7 @@ class DesktopApplication:
             'ready': all(check['ready'] for check in checks if not check.get('optional')),
             'checks': checks,
             'java_install': self.java_installer.status(),
+            'git_install': self.git_installer.status(),
         }
 
     def bootstrap(self):
@@ -1631,12 +1983,25 @@ class DesktopApplication:
         return {key: status[key] for key in ('id', 'project_name', 'status')}
 
     def setup(self, body):
-        allowed_actions = {'prepare_workspace', 'check_environment', 'install_java_modport', 'install_java_global'}
+        allowed_actions = {
+            'prepare_workspace',
+            'check_environment',
+            'install_java_modport',
+            'install_java_global',
+            'install_git_modport',
+            'install_git_global',
+        }
         if not isinstance(body, dict) or 'action' not in body or (set(body) - {'action', 'mirror'}) or body['action'] not in allowed_actions:
             raise ValueError(t('不支持此环境准备操作。'))
         action = body['action']
         mirror = body.get('mirror', 'auto')
-        if mirror not in {'auto', 'tuna', 'adoptium'}:
+        if action in {'install_java_modport', 'install_java_global'}:
+            if mirror not in {'auto', 'tuna', 'adoptium'}:
+                raise ValueError(t('不支持的 Java 安装参数。'))
+        elif action in {'install_git_modport', 'install_git_global'}:
+            if mirror not in {'auto', 'npmmirror', 'huaweicloud', 'github'}:
+                raise ValueError(t('不支持的 Git 安装参数。'))
+        elif mirror not in {'auto', 'tuna', 'adoptium', 'npmmirror', 'huaweicloud', 'github'}:
             raise ValueError(t('不支持的 Java 安装参数。'))
         if action == 'prepare_workspace':
             for path in (self.state.instances, self.state.root / 'instances', self.state.root / 'supervision', self.state.root / 'cache'):
@@ -1677,7 +2042,68 @@ class DesktopApplication:
             else:
                 msg = t('Java 21 已安装到当前用户全局目录：{detail}', detail=detail)
             return {'message': msg, 'environment': self.environment()}
+        if action in {'install_git_modport', 'install_git_global'}:
+            from .git_installer import install_git_runtime
+
+            scope = 'modport' if action == 'install_git_modport' else 'global'
+            try:
+                outcome = install_git_runtime(
+                    self.state.root,
+                    scope=scope,
+                    mirror=mirror,
+                    locale=current_language(),
+                    which_fn=shutil.which,
+                    lock_blocking=False,
+                )
+            except BlockingIOError as error:
+                raise RuntimeError(t('已有另一个安装进程正在运行，请等待其完成后重试。')) from error
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                subprocess.SubprocessError,
+                zipfile.BadZipFile,
+                tarfile.TarError,
+                http.client.HTTPException,
+            ) as error:
+                raise RuntimeError(t('自动安装 Git 失败：{detail}', detail=error)) from error
+            detail = outcome.runtime.display_detail(custom_tag=t('自定义'))
+            if outcome.reused_existing:
+                msg = t('检测到本机已安装 Git，已直接复用：{detail}', detail=detail)
+            elif scope == 'modport':
+                msg = t('Git 已安装到 ModPort 目录：{detail}', detail=detail)
+            else:
+                msg = t('Git 已安装到当前用户全局目录：{detail}', detail=detail)
+            return {'message': msg, 'environment': self.environment()}
         return {'message': t('环境检查已完成。'), 'environment': self.environment()}
+
+    def configure_local_git(self, body):
+        if not isinstance(body, dict) or set(body) != {'path'} or not isinstance(body.get('path'), str):
+            raise ValueError(t('不支持的本地 Git 目录参数。'))
+        from .git_installer import configure_local_git_home, ensure_git_on_path
+
+        try:
+            runtime = configure_local_git_home(self.state.root, body['path'])
+        except ValueError as error:
+            raw = str(error)
+            if 'does not exist' in raw:
+                raise ValueError(t('所选目录不存在或不是有效目录。')) from error
+            if 'does not contain a valid Git executable' in raw:
+                raise ValueError(t('所选目录中未找到有效的 Git 可执行文件（需要 cmd/git.exe 或 bin/git）。')) from error
+            raise ValueError(raw) from error
+        self.git_installer.reset_for_manual_selection()
+        if shutil.which is _STDLIB_WHICH:
+            ensure_git_on_path(self.state.root, which_fn=shutil.which)
+        detail = runtime.display_detail(custom_tag=t('自定义'))
+        return {
+            'cancelled': False,
+            'git_home': str(runtime.git_home),
+            'git_executable': str(runtime.git_executable),
+            'version': runtime.version,
+            'detail': detail,
+            'message': t('已绑定本地 Git：{detail}', detail=detail),
+            'environment': self.environment(),
+        }
 
     def configure_local_java(self, body):
         if not isinstance(body, dict) or set(body) != {'path'} or not isinstance(body.get('path'), str):
@@ -1830,6 +2256,8 @@ class DesktopApplication:
             return self.remote_monitor.status()
         if method == 'GET' and path == '/api/setup/java':
             return self.java_installer.status()
+        if method == 'GET' and path == '/api/setup/git':
+            return self.git_installer.status()
         if method == 'POST':
             if not isinstance(body, dict):
                 raise ValueError(t('请求必须是 JSON 对象。'))
@@ -1928,6 +2356,9 @@ class DesktopApplication:
             if path == '/api/local-java':
                 # Native main process only: excluded from the renderer's API allowlist.
                 return self.configure_local_java(body)
+            if path == '/api/local-git':
+                # Native main process only: excluded from the renderer's API allowlist.
+                return self.configure_local_git(body)
             if path == '/api/local-instances':
                 # Native main process only: excluded from the renderer's API allowlist.
                 return self.configure_local_instances(body)
@@ -1977,6 +2408,42 @@ class DesktopApplication:
                     'message': t('已清除自定义 JDK 配置，恢复自动检测。'),
                     'environment': self.environment(),
                 }
+            if path == '/api/setup/git/start':
+                allowed_git = {'scope', 'mirror', 'replace_active'}
+                if set(body) - allowed_git or 'scope' not in body:
+                    raise ValueError(t('不支持的 Git 安装参数。'))
+                replace_active = body.get('replace_active', False)
+                if type(replace_active) is not bool:
+                    raise ValueError(t('不支持的 Git 安装参数。'))
+                started, status = self.git_installer.start(
+                    scope=body['scope'],
+                    mirror=body.get('mirror', 'auto'),
+                    locale=current_language(),
+                    replace_active=replace_active,
+                )
+                msg = t('已开始在后台安装便携 Git。') if started else t('便携 Git 安装已在后台进行中。')
+                return {
+                    'started': started,
+                    'message': msg,
+                    'git_install': status,
+                    'environment': self.environment(),
+                }
+            if path == '/api/setup/git/cancel':
+                if body:
+                    raise ValueError(t('不支持的 Git 安装参数。'))
+                return self.git_installer.cancel()
+            if path == '/api/setup/git/clear-custom':
+                if body:
+                    raise ValueError(t('不支持的 Git 安装参数。'))
+                from .git_installer import clear_configured_git_home, ensure_git_on_path
+
+                clear_configured_git_home(self.state.root)
+                if shutil.which is _STDLIB_WHICH:
+                    ensure_git_on_path(self.state.root, which_fn=shutil.which)
+                return {
+                    'message': t('已清除自定义 Git 配置，恢复自动检测。'),
+                    'environment': self.environment(),
+                }
             if path == '/api/repository':
                 if set(body) - {'repository', 'revision'}:
                     raise ValueError(t('Unsupported repository parameters'))
@@ -1993,6 +2460,9 @@ class DesktopApplication:
                 return self.create_run(body)
             if path == '/api/setup':
                 return self.setup(body)
+        invocation_match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})/invocations/([A-Za-z0-9_.-]{1,200})', path)
+        if invocation_match and method == 'GET':
+            return self.state.read_invocation_detail(*invocation_match.groups())
         artifact_match = re.fullmatch(r'/api/runs/(desktop-[a-f0-9]{32})/artifact/([A-Za-z0-9_.-]{1,120})', path)
         if artifact_match and method == 'GET':
             return self.state.read_run_artifact(artifact_match.group(1), artifact_match.group(2))
@@ -2025,7 +2495,16 @@ class DesktopApplication:
                 self._spawn_ondemand_chat(instance_id, result['id'])
             return result
         if method == 'POST' and action == 'rework':
-            allowed = {'target_ticket_ids', 'instructions', 'resume_only', 'operation_id'}
+            allowed = {
+                'target_ticket_ids',
+                'instructions',
+                'resume_only',
+                'operation_id',
+                'additional_seconds',
+                'additional_tokens',
+                'additional_agent_assignments',
+                'unlimited_budget',
+            }
             if set(body) - allowed:
                 raise ValueError(t('Unsupported lifecycle request'))
             root = self.state.run_dir(instance_id)
@@ -2033,6 +2512,10 @@ class DesktopApplication:
                 raise ValueError(t('实例尚未准备好执行返工或恢复操作。'))
             from .lifecycle import ensure_run_driver_active, submit_rework_or_unblock
             from .native_projection import read_run_snapshot_readonly
+            with self._settings_lock:
+                has_saved_settings = self.model_settings.path.is_file() and not self.model_settings.path.is_symlink()
+                live_model_config = self.model_settings.read().get('model_config') if has_saved_settings else None
+                runtime_env = self.model_settings.runtime_environment()
             with FileLock(self.state.root / f'control-{instance_id}.lock'):
                 header = read_json(root / 'run.json')
                 submit_rework_or_unblock(
@@ -2042,9 +2525,14 @@ class DesktopApplication:
                     instructions=body.get('instructions'),
                     resume_only=body.get('resume_only', False),
                     reason='desktop operator rework',
+                    model_config=live_model_config,
                     operation_id=body.get('operation_id'),
+                    additional_seconds=body.get('additional_seconds'),
+                    additional_tokens=body.get('additional_tokens'),
+                    additional_agent_assignments=body.get('additional_agent_assignments'),
+                    unlimited_budget=body.get('unlimited_budget'),
                 )
-                environment = {**self.model_settings.runtime_environment(), 'MODPORT_DATA_ROOT': str(self.state.root)}
+                environment = {**runtime_env, 'MODPORT_DATA_ROOT': str(self.state.root)}
                 ensure_run_driver_active(root, header['run_id'], supervisor=self.supervisor, environment=environment)
                 header = read_json(root / 'run.json')
                 snap = read_run_snapshot_readonly(root, header['run_id'])
@@ -2104,6 +2592,9 @@ class DesktopServer:
             java_installer = getattr(application, 'java_installer', None)
             if java_installer is not None:
                 java_installer.shutdown()
+            git_installer = getattr(application, 'git_installer', None)
+            if git_installer is not None:
+                git_installer.shutdown()
             remote_monitor = getattr(application, 'remote_monitor', None)
             if remote_monitor is not None:
                 remote_monitor.stop()
@@ -2127,6 +2618,9 @@ class DesktopServer:
         java_installer = getattr(application, 'java_installer', None)
         if java_installer is not None:
             java_installer.shutdown()
+        git_installer = getattr(application, 'git_installer', None)
+        if git_installer is not None:
+            git_installer.shutdown()
         remote_monitor = getattr(application, 'remote_monitor', None)
         if remote_monitor is not None:
             remote_monitor.stop()

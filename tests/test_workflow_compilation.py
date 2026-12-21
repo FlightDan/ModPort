@@ -94,7 +94,7 @@ class WorkflowTests(unittest.TestCase):
         for retired in ('contract_draft', 'contract_revise', 'contract_review', 'gap_research', 'research_cleanup', 'background', 'code_cleanup', 'final_cleanup', 'escalation_audit'):
             self.assertNotIn(retired, STAGE_PROMPTS)
 
-        self.assertEqual(set(STAGE_PROMPTS), {'architect', 'coder', 'code_review', 'probe_adapter', 'skill_diff', 'skill_review', 'supervisor'})
+        self.assertEqual(set(STAGE_PROMPTS), {'architect', 'coder', 'code_review', 'environment_repair', 'probe_adapter', 'skill_diff', 'skill_review', 'supervisor'})
         self.assertEqual('strong', stage_protocol_tier('coder'))
         self.assertEqual('strong', stage_protocol_tier('architect'))
         self.assertEqual('strong', stage_protocol_tier('code_review'))

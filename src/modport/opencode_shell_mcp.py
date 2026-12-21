@@ -229,29 +229,42 @@ def _tool_result(value: Mapping[str, Any], *, failed: bool = False) -> dict[str,
     return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "structuredContent": dict(value), "isError": failed}
 
 
+def _normalize_wrapper_command_lead(command: str) -> str:
+    return re.sub(
+        r"^(\s*(?:(?:sh|/bin/sh|bash|/bin/bash)\s+)?)\.\\(gradlew(?:\.bat)?)(?=\s|$)",
+        r"\1./\2",
+        command,
+    )
+
+
 def _direct_gradle_wrapper(command: str) -> bool:
     if re.search(r"[;&|<>`$\r\n]", command):
         return False
+    normalized = _normalize_wrapper_command_lead(command)
     try:
-        words = shlex.split(command)
+        words = shlex.split(normalized)
     except ValueError:
         return False
     if not words:
         return False
-    wrapper = {"./gradlew", "/workspace/gradlew"}
-    return words[0] in wrapper or (len(words) >= 2 and words[0] in {"sh", "/bin/sh", "bash", "/bin/bash"} and words[1] in (wrapper | {"gradlew"}))
+    wrapper = {"./gradlew", "/workspace/gradlew", "./gradlew.bat", "/workspace/gradlew.bat", "gradlew.bat"}
+    return words[0] in wrapper or (
+        len(words) >= 2
+        and words[0] in {"sh", "/bin/sh", "bash", "/bin/bash"}
+        and words[1] in (wrapper | {"gradlew"})
+    )
 
 
 def _build_project_command_args(command: str, *, has_shared_launcher: bool = False) -> list[str]:
     """Route Gradle wrapper invocations through the host shared launcher and -Xmaxerrs init script."""
     if _direct_gradle_wrapper(command):
-        words = shlex.split(command)
+        words = shlex.split(_normalize_wrapper_command_lead(command))
         if words[0] in {"sh", "/bin/sh", "bash", "/bin/bash"}:
             words = words[1:]
         return ["bash", "/workspace/gradlew", *words[1:]]
     if has_shared_launcher:
         rewritten = re.sub(
-            r"(^|(?:&&|\|\||[;|(])\s*)(?:(?:sh|bash|/bin/sh|/bin/bash)\s+)?(?:\./|/workspace/)gradlew(?=\s|$)",
+            r"(^|(?:&&|\|\||[;|(])\s*)(?:(?:sh|bash|/bin/sh|/bin/bash)\s+)?(?:(?:\./|\.\\|/workspace/)gradlew(?:\.bat)?|gradlew\.bat)(?=\s|$)",
             r"\1python3 /modport-storage-support/gradle-launch.py -- /workspace/gradlew",
             command,
         )
@@ -650,6 +663,7 @@ def _read_original_mod_git_source(
         "read_only": True,
     }
     check()
+    run_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if _fos.name == "nt" else {}
     if member is None:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(repo_git), "ls-tree", "-r", "--long", "-z", source_commit],
@@ -657,6 +671,7 @@ def _read_original_mod_git_source(
             capture_output=True,
             timeout=5.0,
             check=False,
+            **run_extra,
         )
         check()
         if proc.returncode != 0:
@@ -712,6 +727,7 @@ def _read_original_mod_git_source(
         capture_output=True,
         timeout=5.0,
         check=False,
+        **run_extra,
     )
     check()
     if ls_proc.returncode != 0:
@@ -744,6 +760,7 @@ def _read_original_mod_git_source(
         capture_output=True,
         timeout=5.0,
         check=False,
+        **run_extra,
     )
     check()
     if cat_proc.returncode != 0:

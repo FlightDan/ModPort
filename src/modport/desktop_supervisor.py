@@ -17,7 +17,7 @@ from .desktop_state import (
     read_json,
     read_sdk_token_budget_readonly,
 )
-from .lifecycle import inspect_rework_recommendation_readonly, read_run_config_readonly
+from .lifecycle import compute_time_budget_state, effective_run_budget, inspect_rework_recommendation_readonly, read_run_config_readonly
 from .model_policy import resolve_model
 from .opencode_provider import is_multimodal_unsupported_error, resolve_model_id
 from .telemetry import redact
@@ -250,7 +250,8 @@ def _dispatch_chat(
 
     run_state = str(snapshot.get("state") or "")
     is_post_delivery = on_demand and run_state == "succeeded"
-    budget = (header.get("request") or {}).get("budget") or {}
+    run_cfg = read_run_config_readonly(header["run_dir"], header.get("run_id"))
+    budget = effective_run_budget(header, run_cfg)
     limit = budget.get("max_agent_assignments")
     if not is_post_delivery:
         if request["state"] == "queued" and limit is not None and int(app.get("agent_assignments", 0) or 0) >= int(limit):
@@ -319,10 +320,8 @@ def _dispatch_chat(
 
     # For post-delivery on-demand chat after the original build deadline passed, avoid failing on the old run deadline
     # while still attributing the invocation to root_run_id.
-    deadline = header.get("deadline_epoch")
-    deadline_expired = (
-        isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and float(clock()) >= float(deadline)
-    )
+    tstate = compute_time_budget_state(header["run_dir"], header.get("run_id"), header, now=float(clock()))
+    deadline_expired = bool(tstate["exhausted"])
     detach_parent_budget = is_post_delivery and (
         deadline_expired
         or bool(read_sdk_token_budget_readonly(header["run_dir"], header.get("run_id")).get("exhausted"))

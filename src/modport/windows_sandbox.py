@@ -39,7 +39,7 @@ MAX_GRANTED_OBJECTS = 100_000
 NETWORK_POLICIES = frozenset({"none", "internet-and-private"})
 _RESERVED_ENVIRONMENT = frozenset({
     "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
-    "SYSTEMROOT", "WINDIR", "COMSPEC", "GRADLE_USER_HOME", "JAVA_HOME",
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "GRADLE_USER_HOME", "JAVA_HOME", "MODPORT_SANDBOX_TEMP",
 })
 
 
@@ -338,6 +338,17 @@ def _duplicate_grant_handle(api, path: Path, *, protect_root: bool):
         return duplicate.value
 
 
+def _appcontainer_paths(profile: Path, name: str) -> dict[str, str]:
+    # Windows derives the container paths from the incoming LOCALAPPDATA.
+    # Supplying the already redirected AC folder nests Packages/<name>/AC twice.
+    if (profile.name.lower() != "ac" or profile.parent.name.lower() != name.lower()
+            or profile.parent.parent.name.lower() != "packages" or not profile.is_absolute()):
+        raise SandboxUnavailableError("unexpected AppContainer profile directory")
+    temp = str(profile / "Temp")
+    return {"LOCALAPPDATA": str(profile.parents[2]), "TEMP": temp, "TMP": temp,
+            "MODPORT_SANDBOX_TEMP": temp}
+
+
 def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                         max_output_bytes: int = 1024 * 1024,
                         on_chunk=None) -> ProcessCapture:
@@ -394,7 +405,6 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                     "SystemRoot": str(system), "WINDIR": str(system),
                     "COMSPEC": str(system / "System32" / "cmd.exe"),
                     "HOME": str(home), "USERPROFILE": str(home), "APPDATA": str(profile),
-                    "LOCALAPPDATA": str(profile), "TEMP": str(temp), "TMP": str(temp),
                     "GRADLE_USER_HOME": str(gradle), "LANG": "C.UTF-8",
                     "PATH": str(system / "System32"),
                 }
@@ -405,6 +415,9 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                         raise ValueError("Java home must have an explicit read-only sandbox grant")
                     environment["JAVA_HOME"] = str(java)
                     environment["PATH"] = str(java / "bin") + os.pathsep + environment["PATH"]
+                py_mount = next((m for m in spec.mounts if m.target == "/python-home" and m.readonly), None)
+                if py_mount is not None:
+                    environment["PATH"] = str(py_mount.source) + os.pathsep + environment["PATH"]
                 git_home = spec.environment.get('MODPORT_GIT_HOME')
                 if git_home:
                     git_home = Path(git_home)
@@ -413,6 +426,11 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                         raise ValueError('Git executable directory needs an explicit read-only runtime grant')
                     environment['PATH'] = str(git_home) + os.pathsep + environment['PATH']
                 environment.update(spec.environment)
+                environment.update(_appcontainer_paths(profile, container.name))
+                # Propagate the same directory to the Gradle daemon and worker JVMs.
+                if spec.java_home is not None:
+                    options = environment.get("JAVA_TOOL_OPTIONS", "")
+                    environment["JAVA_TOOL_OPTIONS"] = f'{options} "-Djava.io.tmpdir={temp}"'.strip()
                 argv = translate_sandbox_paths(spec.argv, spec.mounts)
                 if not Path(argv[0]).is_absolute():
                     raise ValueError("native sandbox executable must be absolute")
@@ -422,8 +440,12 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                                      memory_limit_bytes=spec.memory_limit_bytes)
                 record.update(state="running", pid=process.pid, birth=process.birth)
                 publish()
-                return capture_started_process(process, timeout=timeout,
+                result = capture_started_process(process, timeout=timeout,
                     max_output_bytes=max_output_bytes, on_chunk=on_chunk)
+                record.update(returncode=result.returncode, stdout_bytes=result.stdout_bytes,
+                              stderr_bytes=result.stderr_bytes, timed_out=result.timed_out,
+                              drain_incomplete=result.drain_incomplete)
+                return result
             finally:
                 if process is not None and not process.cleanup_confirmed:
                     try:

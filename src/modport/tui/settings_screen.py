@@ -901,6 +901,10 @@ class SettingsScreen(Screen[bool]):
                             action_id="act-install-jdk",
                         )
                         yield ActionRow(
+                            "⬇ 一键下载并配置便携 Git (ModPort 私有)" if zh else "⬇ Auto-Download & Configure Portable Git",
+                            action_id="act-install-git",
+                        )
+                        yield ActionRow(
                             "↻ 更新社区迁移 Wiki 知识包缓存" if zh else "↻ Refresh Community Wiki Knowledge Cache",
                             action_id="act-refresh-wiki",
                         )
@@ -924,6 +928,7 @@ class SettingsScreen(Screen[bool]):
         self._refresh_billing_table()
         self._refresh_env_checks()
         self._java_poll_timer = self.set_interval(1.0, self._poll_java_status_if_active)
+        self._git_poll_timer = self.set_interval(1.0, self._poll_git_status_if_active)
         first = self.query_one("#inp-base-url", Input) if self.onboarding else self.query_one("#row-provider-select", CycleSelectorRow)
         first.focus()
 
@@ -1371,6 +1376,8 @@ class SettingsScreen(Screen[bool]):
             self._refresh_env_checks(manual=True)
         elif aid == "act-install-jdk":
             self._trigger_jdk_install()
+        elif aid == "act-install-git":
+            self._trigger_git_install()
         elif aid == "act-refresh-wiki":
             self._run_wiki_refresh()
 
@@ -1687,6 +1694,11 @@ class SettingsScreen(Screen[bool]):
                 pct = java_st.get("percent")
                 pct_str = f" {pct:.0f}%" if isinstance(pct, (int, float)) else ""
                 lines.append(f" ⠋ JDK 安装中: {java_st.get('stage')}{pct_str} {java_st.get('message') or ''}")
+            git_st = env.get("git_install")
+            if isinstance(git_st, Mapping) and git_st.get("active"):
+                pct = git_st.get("percent")
+                pct_str = f" {pct:.0f}%" if isinstance(pct, (int, float)) else ""
+                lines.append(f" ⠋ Git 安装中: {git_st.get('stage')}{pct_str} {git_st.get('message') or ''}")
             summary = "\n".join(lines) or ("环境状态已就绪" if ready else "未获取到环境检查项")
 
             def _apply() -> None:
@@ -1731,6 +1743,38 @@ class SettingsScreen(Screen[bool]):
             self._refresh_env_checks()
         elif state == "failed" and row.status_text.startswith("⠋"):
             row.set_status(f"✗ {st.get('error') or 'JDK install failed'}")
+
+    @work(thread=True, exclusive=True, group="git")
+    def _trigger_git_install(self) -> None:
+        row = self.query_one("#act-install-git", ActionRow)
+        try:
+            res = self.backend.start_git_install(scope="modport", mirror="auto")
+            msg = str(res.get("message") or "Started")
+            self.app.call_from_thread(row.set_status, msg)
+            self.app.call_from_thread(self._set_status, msg)
+        except Exception as exc:
+            self.app.call_from_thread(row.set_status, f"✗ {exc}")
+            self.app.call_from_thread(self._set_status, f"✗ {exc}")
+
+    def _poll_git_status_if_active(self) -> None:
+        try:
+            st = self.backend.get_git_install_status()
+        except Exception:
+            return
+        row_matches = self.query("#act-install-git")
+        if not row_matches:
+            return
+        row = row_matches.first(ActionRow)
+        state = str(st.get("state") or "idle")
+        if state in {"running", "cancelling"} or st.get("active"):
+            pct = st.get("percent")
+            pct_str = f" {pct:.0f}%" if isinstance(pct, (int, float)) else ""
+            row.set_status(f"⠋ {st.get('stage')}{pct_str}")
+        elif state == "succeeded" and row.status_text.startswith("⠋"):
+            row.set_status("✓ Git 安装完成")
+            self._refresh_env_checks()
+        elif state == "failed" and row.status_text.startswith("⠋"):
+            row.set_status(f"✗ {st.get('error') or 'Git install failed'}")
 
     @work(thread=True, exclusive=True, group="wiki-cache")
     def _run_wiki_refresh(self) -> None:

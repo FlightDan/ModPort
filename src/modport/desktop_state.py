@@ -484,6 +484,8 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
         "used_tokens": None,
         "max_tokens": None,
         "limit_tokens": None,
+        "used_calls": None,
+        "max_calls": None,
         "exhausted": False,
         "usage_complete": False,
         "token_breakdown": _build_token_breakdown([], used_tokens=None),
@@ -531,6 +533,10 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
                     result["limit_tokens"] = max_tok
                     if (result["used_tokens"] or 0) >= max_tok:
                         result["exhausted"] = True
+                if isinstance(max_calls, int) and not isinstance(max_calls, bool):
+                    result["max_calls"] = max_calls
+                if isinstance(used_calls, int) and not isinstance(used_calls, bool):
+                    result["used_calls"] = used_calls
                 if isinstance(max_calls, int) and not isinstance(max_calls, bool) and isinstance(used_calls, int):
                     if max_calls >= 0 and used_calls >= max_calls:
                         result["exhausted"] = True
@@ -546,7 +552,14 @@ def read_sdk_token_budget_readonly(run_dir: str | Path, run_id: str | None = Non
                 if rrow is not None and str(rrow["status"] or "") == "failed" and rrow["error_json"]:
                     run_err = json.loads(rrow["error_json"])
                     if is_budget_exhausted_error(run_err):
-                        result["exhausted"] = True
+                        err_code = str(
+                            run_err.get("code")
+                            or ((run_err.get("details") or {}).get("code") if isinstance(run_err.get("details"), Mapping) else "")
+                            or ""
+                        )
+                        is_time_only_err = err_code in {"budget_seconds_exhausted", "budget_deadline_expired"}
+                        if brow is None or not is_time_only_err:
+                            result["exhausted"] = True
         finally:
             conn.close()
     except (OSError, ValueError, TypeError, sqlite3.Error):
@@ -698,9 +711,7 @@ def _is_stale_projection(
     prev_state = str(previous.get(state_key) or "")
     prev_ver = _projection_version(previous, rev_key=rev_key)
     new_ver = (new_gen, new_rev) if type(new_rev) is int else None
-    if prev_state == "cancelled":
-        return new_state != prev_state or (prev_ver is not None and new_ver is not None and new_ver < prev_ver)
-    if prev_state == "succeeded":
+    if prev_state in ("cancelled", "succeeded"):
         if prev_ver is not None and new_ver is not None and new_ver[0] > prev_ver[0]:
             return False
         return new_state != prev_state or (prev_ver is not None and new_ver is not None and new_ver < prev_ver)
@@ -863,7 +874,7 @@ def _read_delivery_summary(root: Path, header: Mapping[str, Any]) -> dict[str, A
     }
 
 
-def _read_graph_and_live_readonly(root: Path, run_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _read_graph_and_live_readonly(root: Path, run_id: str, *, web: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read-only task dependency graph and recent SDK invocations from state.sqlite3."""
     db_path = sdk_state_db_path(root)
     if not db_path.is_file() or db_path.is_symlink():
@@ -887,7 +898,7 @@ def _read_graph_and_live_readonly(root: Path, run_id: str) -> tuple[list[dict[st
             refs = outputs.get("artifact_refs") if isinstance(outputs.get("artifact_refs"), Mapping) else {}
             exec_state = str(last.get("state") or "pending")
             display_map = {
-                "planned": "queued", "leased": "queued", "running": "running", "succeeded": "completed",
+                "planned": "queued", "queued": "queued", "leased": "queued", "running": "running", "succeeded": "completed",
                 "failed": "failed", "cancelled": "cancelled", "recovery_required": "waiting",
                 "rejected": "failed", "timed_out": "failed", "dead": "failed", "blocked": "waiting",
             }
@@ -924,30 +935,17 @@ def _read_graph_and_live_readonly(root: Path, run_id: str) -> tuple[list[dict[st
     except Exception:
         nodes = []
     try:
-        conn = open_sdk_state_readonly(db_path)
-        try:
-            rows = conn.execute(
-                "SELECT invocation_id, request_id, agent, state, created_at "
-                "FROM sdk_invocations WHERE run_id = ? ORDER BY created_at DESC LIMIT 20",
-                (run_id,),
-            ).fetchall()
-            for inv_id, req_id, agent, st, created_at in rows:
-                events.append({
-                    "id": str(inv_id or "")[:64],
-                    "request_id": str(req_id or "")[:160],
-                    "agent": str(agent or "")[:64],
-                    "state": str(st or "unknown")[:32],
-                    "created_at": created_at,
-                })
-        finally:
-            conn.close()
+        from .invocation_details import read_invocations
+        events = read_invocations(root, run_id, web=web)
     except Exception:
         events = []
     return nodes, events
 
 
-def _read_driver_health_summary(root: Path, instance_id: str, header: Mapping[str, Any]) -> dict[str, Any]:
-    obs = read_driver_observation_readonly(root, header.get("run_id"))
+def _read_driver_health_summary(
+    root: Path, instance_id: str, header: Mapping[str, Any], *, observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    obs = observation if observation is not None else read_driver_observation_readonly(root, header.get("run_id"))
     hist = obs.get("driver_history") if isinstance(obs.get("driver_history"), Mapping) else {}
     wd_path = root / "desktop-watchdog-state.json"
     wd = None
@@ -963,11 +961,26 @@ def _read_driver_health_summary(root: Path, instance_id: str, header: Mapping[st
             ctrl = read_json(ctrl_path, limit=65536)
         except Exception:
             ctrl = None
+    if not isinstance(wd, dict) or wd.get("instance") != instance_id or wd.get("execution_run_id") != header.get("run_id"):
+        wd = {}
     hb = hist.get("heartbeat_at") or hist.get("updated_at")
     age = max(0.0, time.time() - float(hb)) if isinstance(hb, (int, float)) and not isinstance(hb, bool) else None
     suppressed = bool(isinstance(ctrl, dict) and ctrl.get("suppressed") is True)
+    active = bool(obs.get("lease_held"))
+    identity = "alive" if active else "unknown"
+    if not active and (hist.get("released_at") is not None or obs.get("driver_owner", True) is None):
+        identity = "dead"
+    elif not active and wd.get("driver_identity") == "dead":
+        identity = "dead"
+    start = obs.get("run_updated_at") or header.get("started_at")
+    grace = type(start) in (float, int) and 0 <= time.time() - start < 30
+    stalled = (obs.get("status") == "running" and not active and not grace
+               and not obs.get("open_waits") and not suppressed)
     return {
-        "lease_held": bool(obs.get("lease_held")),
+        "driver_identity": identity,
+        "worker_active": active,
+        "stalled_without_worker": stalled,
+        "lease_held": active,
         "status": str(obs.get("status") or "unknown"),
         "heartbeat_age_seconds": round(age, 1) if age is not None else None,
         "watchdog_state": "suppressed" if suppressed else (str(wd.get("state")) if isinstance(wd, dict) and wd.get("state") else "unknown"),
@@ -2072,9 +2085,29 @@ class DesktopState:
         value["messages"] = self.messages(instance_id)
         value["supervisor"] = {"busy": any(m["state"] in {"queued", "running"} for m in value["messages"])}
         token = read_sdk_token_budget_readonly(root, header["run_id"])
+        from .lifecycle import compute_time_budget_state, effective_run_budget, read_run_config_readonly
+
+        run_cfg = read_run_config_readonly(root, header["run_id"])
+        eff_budget = effective_run_budget(header, run_cfg)
+        tstate = compute_time_budget_state(root, header["run_id"], header)
+        eff_max_tokens = token["max_tokens"] if token["max_tokens"] is not None else eff_budget.get("max_tokens")
+        eff_max_seconds = tstate["max_seconds"]
+        value.setdefault("budget", {})
+        value["budget"]["max_seconds"] = eff_max_seconds
+        value["budget"]["remaining_seconds"] = (
+            round(float(tstate["remaining_seconds"]), 1) if tstate["remaining_seconds"] is not None else None
+        )
+        value["budget"]["max_tokens"] = eff_max_tokens
+        value["budget"]["unlimited_budget"] = bool(tstate["unlimited"] and eff_max_tokens is None)
+        value["budget"]["time_exhausted"] = bool(tstate["exhausted"])
+        value["budget"]["token_exhausted"] = bool(token["exhausted"])
+        value["budget"]["exhausted"] = bool(tstate["exhausted"] or token["exhausted"])
+        value["budget"]["deadline_paused"] = bool(tstate["paused"])
         value["budget"]["used_tokens"] = token["used_tokens"]
         value["budget"]["token_usage_complete"] = token["usage_complete"]
         value["budget"]["token_breakdown"] = token["token_breakdown"]
+        if value.get("status") not in TERMINAL:
+            value["elapsed_seconds"] = tstate["active_elapsed_seconds"]
         value["token_by_role"] = read_sdk_token_breakdown_by_role_readonly(root, header["run_id"], limit=16)
         req_raw = header.get("request") if isinstance(header.get("request"), Mapping) else {}
         value["request"] = {
@@ -2096,6 +2129,15 @@ class DesktopState:
         value["live_events"] = live_events
         value["delivery"] = _read_delivery_summary(root, header)
         value["driver_health"] = _read_driver_health_summary(root, instance_id, header)
+        dh = value["driver_health"]
+        if value.get("status") in {"running", "queued", "unknown"} and not dh.get("lease_held"):
+            live_sdk_st = dh.get("status")
+            if dh["stalled_without_worker"]:
+                value["status"] = "interrupted"
+            elif live_sdk_st in {"parked_action_required", "waiting"}:
+                value["status"] = "waiting"
+            elif live_sdk_st in {"failed", "cancelled", "succeeded"}:
+                value["status"] = live_sdk_st
         marker_path = root / "desktop-instance.json"
         metadata = (read_json(marker_path, limit=MAX_JSON_BYTES) if marker_path.exists()
                     else json.loads(record["marker_json"] or "{}"))
@@ -2143,10 +2185,33 @@ class DesktopState:
         value["_desktop_notice_parts"] = [part for part in notice_parts if part["text"]]
         value["notice"] = "\n".join(str(part["text"]) for part in notice_parts if part["text"]) or None
         try:
-            value["unblock_action"] = inspect_rework_recommendation_readonly(root, header["run_id"])
+            from .web_data import _format_unblock_action
+
+            value["unblock_action"] = _format_unblock_action(
+                inspect_rework_recommendation_readonly(root, header["run_id"])
+            )
         except (OSError, ValueError, RuntimeError):
-            value["unblock_action"] = {"can_unblock": False, "block_kind": "unavailable", "disabled_reason": "unavailable", "recommended_targets": [], "recommended_displays": [], "recommended_instructions": None, "available_targets": []}
+            value["unblock_action"] = {
+                "can_unblock": False,
+                "can_extend_budget": False,
+                "time_exhausted": False,
+                "token_exhausted": False,
+                "block_kind": "unavailable",
+                "disabled_reason": "unavailable",
+                "recommended_targets": [],
+                "recommended_displays": [],
+                "recommended_labels": [],
+                "recommended_instructions": None,
+                "available_targets": [],
+            }
         return value
+
+    def read_invocation_detail(self, instance_id: str, invocation_id: str) -> dict[str, Any]:
+        from .invocation_details import read_invocation_detail
+
+        self.get(instance_id)
+        root = self.run_dir(instance_id)
+        return read_invocation_detail(root, read_json(root / "run.json")["run_id"], invocation_id)
 
     def read_run_artifact(self, instance_id: str, filename: str) -> dict[str, Any]:
         """Bounded read-only viewer for allowlisted verification report artifacts."""
@@ -2372,7 +2437,7 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
             outcome = outcome if isinstance(outcome, dict) else {}
             execution = attempt.get("state", "unknown")
             execution_states = {
-                "planned": "queued", "leased": "queued", "running": "running", "succeeded": "completed",
+                "planned": "queued", "queued": "queued", "leased": "queued", "running": "running", "succeeded": "completed",
                 "failed": "failed", "cancelled": "cancelled", "recovery_required": "waiting",
                 "rejected": "failed", "timed_out": "failed", "dead": "failed",
             }
@@ -2386,7 +2451,18 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
             authored_label = definition.get("title") or definition.get("objective") if isinstance(definition, dict) else None
             label = authored_label or stage.replace("_", " ")
             error = attempt.get("error")
-            detail = str(outcome.get("detail") or (json.dumps(error, ensure_ascii=False) if error else ""))[:2000]
+            orig_err = error.get("original_error") if isinstance(error, Mapping) and isinstance(error.get("original_error"), Mapping) else None
+            if not outcome.get("detail") and orig_err and orig_err.get("message"):
+                orig_text = str(orig_err.get("message")).strip()
+                sup_text = str(error.get("message") or "").strip()
+                err_summary = (
+                    f"{orig_text}\n[Supervisor Fault] {sup_text}"
+                    if sup_text and orig_text not in sup_text
+                    else orig_text
+                )
+                detail = err_summary[:2000]
+            else:
+                detail = str(outcome.get("detail") or (json.dumps(error, ensure_ascii=False) if error else ""))[:2000]
             is_agent = bool((operation.get("options") or {}).get("model")) or stage in AGENT_STAGES | {"supervisor"}
             item = {
                 "id": task_id, "label": str(label)[:240], "state": display_state, "sdk_state": execution,
@@ -2401,7 +2477,11 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
         for group in stages.values():
             states = {item["state"] for item in group["items"]}
             group["state"] = next((c for c in ["failed", "waiting", "running", "queued"] if c in states), "completed" if states else "pending")
-        budget = header["request"]["budget"]
+        from .lifecycle import compute_time_budget_state, effective_run_budget, read_run_config_readonly
+
+        run_cfg = read_run_config_readonly(root_dir := Path(header["run_dir"]), header["run_id"])
+        budget = effective_run_budget(header, run_cfg)
+        tstate = compute_time_budget_state(root_dir, header["run_id"], header, now=now)
         record = state.get(instance_id)
         run_state = str(snapshot["state"])
         if run_state not in TERMINAL:
@@ -2411,8 +2491,17 @@ def publish_snapshot(header: Mapping[str, Any], snapshot: Mapping[str, Any], *, 
         value: dict[str, Any] = {
             "id": instance_id, "execution_run_id": header["run_id"], "project_name": record["project_name"],
             "status": run_state, "sdk_state": snapshot["state"], "generation": new_gen,
-            "elapsed_seconds": max(0, now - header["started_at"]),
-            "budget": {"max_seconds": budget["max_seconds"], "max_tokens": budget.get("max_tokens"), "used_tokens": None, "token_usage_complete": False},
+            "elapsed_seconds": tstate["active_elapsed_seconds"],
+            "budget": {
+                "max_seconds": budget.get("max_seconds"),
+                "remaining_seconds": round(float(tstate["remaining_seconds"]), 1) if tstate["remaining_seconds"] is not None else None,
+                "max_tokens": budget.get("max_tokens"),
+                "unlimited_budget": bool(tstate["unlimited"] and budget.get("max_tokens") is None),
+                "time_exhausted": bool(tstate["exhausted"]),
+                "deadline_paused": bool(tstate["paused"]),
+                "used_tokens": None,
+                "token_usage_complete": False,
+            },
             "stages": stages, "messages": [], "supervisor": {"busy": False},
             "notice": ("执行已完成；行为验收仍未验证。" if run_state == "succeeded" and acceptance != "passed" else None),
             "acceptance_status": acceptance, "observed_at": now, "sdk_revision": snapshot.get("revision"),

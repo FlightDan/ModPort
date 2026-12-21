@@ -195,7 +195,7 @@ def _resolve_sdk_git_handoff_source(root: Path) -> tuple[Path, str] | None:
 
 
 def _create_bundle_from_bare_commit(bare_repo: Path, target_commit: str, bundle_dest: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="modport-sdk-bundle-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="modport-sdk-bundle-", ignore_cleanup_errors=True) as tmp:
         stage_bare = Path(tmp) / "stage.git"
         res = git_probe(
             ["git", "clone", "--mirror", "--no-local", str(bare_repo), str(stage_bare)],
@@ -628,7 +628,7 @@ def _tree_checkout_totals(
 
 def _verify_bundle(bundle: Path, source_commit: str, target_commit: str) -> None:
     git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    with tempfile.TemporaryDirectory(prefix="modport-handoff-git-") as directory:
+    with tempfile.TemporaryDirectory(prefix="modport-handoff-git-", ignore_cleanup_errors=True) as directory:
         verification_repository = Path(directory) / "verification.git"
         initialized = git_probe(
             ["git", "init", "--bare", str(verification_repository)],

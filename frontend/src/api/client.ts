@@ -12,6 +12,9 @@ import type {
   CreateRunResponse,
   GitHubLoginResponse,
   GitHubStatusResponse,
+  GitInstallStartRequest,
+  GitInstallStartResponse,
+  GitInstallStatus,
   JavaInstallStartRequest,
   JavaInstallStartResponse,
   JavaInstallStatus,
@@ -29,6 +32,7 @@ import type {
   RepositoryInspectResponse,
   ReworkRequest,
   ReworkResponse,
+  InvocationDetailResponse,
   RunArtifactResponse,
   RunDetail,
   RunListResponse,
@@ -49,6 +53,11 @@ export const api = {
   listRuns: () => getBridge().request<RunListResponse>('GET', '/api/runs'),
   getRun: (runId: string) =>
     getBridge().request<RunDetail>('GET', `/api/runs/${encodeURIComponent(runId)}`),
+  getInvocationDetail: (runId: string, invocationId: string) =>
+    getBridge().request<InvocationDetailResponse>(
+      'GET',
+      `/api/runs/${encodeURIComponent(runId)}/invocations/${encodeURIComponent(invocationId)}`,
+    ),
   getRunArtifact: (runId: string, filename: string) =>
     getBridge().request<RunArtifactResponse>(
       'GET',
@@ -92,6 +101,14 @@ export const api = {
     getBridge().request<JavaInstallStatus>('POST', '/api/setup/java/cancel', {}),
   clearCustomJava: () =>
     getBridge().request<SetupResponse>('POST', '/api/setup/java/clear-custom', {}),
+  getGitInstallStatus: () =>
+    getBridge().request<GitInstallStatus>('GET', '/api/setup/git'),
+  startGitInstall: (body: GitInstallStartRequest) =>
+    getBridge().request<GitInstallStartResponse>('POST', '/api/setup/git/start', body),
+  cancelGitInstall: () =>
+    getBridge().request<GitInstallStatus>('POST', '/api/setup/git/cancel', {}),
+  clearCustomGit: () =>
+    getBridge().request<SetupResponse>('POST', '/api/setup/git/clear-custom', {}),
   clearCustomInstances: () =>
     getBridge().request<SetupResponse>('POST', '/api/setup/instances/clear-custom', {}),
 

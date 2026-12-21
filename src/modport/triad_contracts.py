@@ -9,6 +9,8 @@ from typing import Any
 
 from dispatcher_sdk.workflows import BuildCacheMount, Role, StepContext, StepHandle, roles_from_spec, step
 
+from .environment_repair import REPAIR_ACTIONS
+
 
 def _obj(req: Mapping[str, Any], *, opt: Mapping[str, Any] | None = None, extra: bool = True) -> dict[str, Any]:
     return {"type": "object", "properties": {**dict(req), **dict(opt or {})}, "required": sorted(req), "additionalProperties": extra}
@@ -270,7 +272,15 @@ SUPERVISOR_INPUT_SCHEMA = _obj(
 
 
 def build_cache_mounts_factory() -> tuple[BuildCacheMount, ...]:
-    """Resolve host-shared read-only Gradle/Minecraft caches via O(1) symlink mounts."""
+    """Resolve host-shared read-only Gradle/Minecraft caches via O(1) symlink mounts on POSIX.
+
+    Windows AppContainer builds forbid workspace reparse points/junctions and
+    instead mount shared caches directly via ``windows_build``.
+    """
+    import os
+
+    if os.name == "nt":
+        return ()
     from .shared_environment import storage_root
 
     base = storage_root() / "toolchains" / "gradle-cache"
@@ -316,7 +326,7 @@ STEP_SPECS: dict[str, dict[str, Any]] = {
         {}, prod_git=True,
     ),
     "environment": _step_cfg(
-        _obj({"source": SOURCE_OUT_SCHEMA}), ENV_OUT_SCHEMA,
+        _obj({"source": SOURCE_OUT_SCHEMA}, opt={"repairs": S_LIST}), ENV_OUT_SCHEMA,
         {
             "locked_manifest": ".modport/out/locked-manifest.json",
             "mdk_bundle": ".modport/out/mdk-files.json",
@@ -646,6 +656,20 @@ MODPORT_AGENT_SPEC: dict[str, Any] = {
             "writable_paths": ["probe/**", ".modport/out/**"],
             "forbidden_paths": [".modport/in/**", ".git/**"],
             "reworkable": False,
+        },
+        "environment_repair": {
+            "input": {"schema": _obj({"diagnostic": S_NE, "allowed_actions": S_LIST, "attempted": S_LIST})},
+            "output": {"schema": _obj({
+                "action": {"type": "string", "enum": [*REPAIR_ACTIONS, "escalate"]},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+            }, extra=False), "declared": {}},
+            "consumed_artifacts": {},
+            "requires_git_commit": False,
+            "produces_git_commit": False,
+            "files": {"mode": "tools", "read": [], "write": []},
+            "tools": {"shell": False, "network": False},
+            "reworkable": False,
+            "session_mode": "new",
         },
         "supervisor": {
             "prompt_text": "Diagnose branch faults, pre-park escalation/stagnation audits, periodic progress checks, or operator questions.",

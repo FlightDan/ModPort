@@ -21,7 +21,7 @@ static RUN_ID_RE: OnceLock<Regex> = OnceLock::new();
 fn get_allowlist() -> &'static Regex {
     GET_ALLOWLIST.get_or_init(|| {
         Regex::new(
-            r"^/api/(bootstrap|runs|setup/java|model-settings|budget-settings|usage-summary|remote-monitor|runs/[A-Za-z0-9_-]{1,96}(?:/(?:artifact/[A-Za-z0-9_.-]{1,120}|chat-attachments/[a-f0-9]{32}))?|github/(status|login)|wiki/(?:distill(?:/[a-f0-9-]{8,64})?|contributions(?:/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?))$",
+            r"^/api/(bootstrap|runs|setup/(?:java|git)|model-settings|budget-settings|usage-summary|remote-monitor|runs/[A-Za-z0-9_-]{1,96}(?:/(?:artifact/[A-Za-z0-9_.-]{1,120}|invocations/[A-Za-z0-9_.-]{1,200}|chat-attachments/[a-f0-9]{32}))?|github/(status|login)|wiki/(?:distill(?:/[a-f0-9-]{8,64})?|contributions(?:/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?))$",
         )
         .expect("valid GET regex")
     })
@@ -30,7 +30,7 @@ fn get_allowlist() -> &'static Regex {
 fn post_allowlist() -> &'static Regex {
     POST_ALLOWLIST.get_or_init(|| {
         Regex::new(
-            r"^/api/(repository|runs|setup(?:/java/(?:start|cancel|clear-custom)|/instances/clear-custom)?|model-settings(?:/probe)?|budget-settings|billing-settings(?:/fetch-prices)?|preferences|remote-monitor|cache/prune|runs/[A-Za-z0-9_-]{1,96}/(chat|cancel|rework)|github/login(?:/cancel)?|wiki/(distill|export|update|contributions/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:/submit(?:-json)?)?))$",
+            r"^/api/(repository|runs|setup(?:/(?:java|git)/(?:start|cancel|clear-custom)|/instances/clear-custom)?|model-settings(?:/probe)?|budget-settings|billing-settings(?:/fetch-prices)?|preferences|remote-monitor|cache/prune|runs/[A-Za-z0-9_-]{1,96}/(chat|cancel|rework)|github/login(?:/cancel)?|wiki/(distill|export|update|contributions/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:/submit(?:-json)?)?))$",
         )
         .expect("valid POST regex")
     })
@@ -52,7 +52,11 @@ pub fn is_allowed_renderer_route(method: &str, path: &str) -> bool {
         return false;
     }
     // Host-only endpoints are strictly excluded from renderer allowlist.
-    if path == "/api/local-source" || path == "/api/local-java" || path == "/api/local-instances" {
+    if path == "/api/local-source"
+        || path == "/api/local-java"
+        || path == "/api/local-git"
+        || path == "/api/local-instances"
+    {
         return false;
     }
     match method {
@@ -107,7 +111,10 @@ pub async fn forward_to_sidecar(
 ) -> Result<Value, String> {
     let is_host_local = allow_host_local_source
         && method == "POST"
-        && (path == "/api/local-source" || path == "/api/local-java" || path == "/api/local-instances");
+        && (path == "/api/local-source"
+            || path == "/api/local-java"
+            || path == "/api/local-git"
+            || path == "/api/local-instances");
     if !is_host_local && !is_allowed_renderer_route(method, path) {
         return Err("Unsupported application request".to_string());
     }
@@ -334,6 +341,10 @@ mod tests {
     fn route_allowlist_permits_valid_desktop_routes_and_blocks_traversal_and_host_only() {
         assert!(is_allowed_renderer_route("GET", "/api/bootstrap"));
         assert!(is_allowed_renderer_route("GET", "/api/runs"));
+        let detail = "/api/runs/desktop-0123456789abcdef0123456789abcdef/invocations/supervisor-1234";
+        assert!(is_allowed_renderer_route("GET", detail));
+        assert!(!is_allowed_renderer_route("POST", detail));
+        assert!(!is_allowed_renderer_route("GET", &format!("{detail}/../other")));
         assert!(is_allowed_renderer_route("GET", "/api/runs/desktop-0123456789abcdef0123456789abcdef"));
         assert!(is_allowed_renderer_route(
             "GET",
@@ -348,10 +359,14 @@ mod tests {
             "/api/runs/desktop-0123456789abcdef0123456789abcdef/chat-attachments/not-hex.png"
         ));
         assert!(is_allowed_renderer_route("GET", "/api/setup/java"));
+        assert!(is_allowed_renderer_route("GET", "/api/setup/git"));
         assert!(is_allowed_renderer_route("POST", "/api/setup"));
         assert!(is_allowed_renderer_route("POST", "/api/setup/java/start"));
         assert!(is_allowed_renderer_route("POST", "/api/setup/java/cancel"));
         assert!(is_allowed_renderer_route("POST", "/api/setup/java/clear-custom"));
+        assert!(is_allowed_renderer_route("POST", "/api/setup/git/start"));
+        assert!(is_allowed_renderer_route("POST", "/api/setup/git/cancel"));
+        assert!(is_allowed_renderer_route("POST", "/api/setup/git/clear-custom"));
         assert!(is_allowed_renderer_route("POST", "/api/setup/instances/clear-custom"));
         assert!(is_allowed_renderer_route("POST", "/api/runs"));
         assert!(is_allowed_renderer_route("POST", "/api/model-settings/probe"));
@@ -369,6 +384,7 @@ mod tests {
         // Host-only local path endpoints MUST be blocked from renderer proxy
         assert!(!is_allowed_renderer_route("POST", "/api/local-source"));
         assert!(!is_allowed_renderer_route("POST", "/api/local-java"));
+        assert!(!is_allowed_renderer_route("POST", "/api/local-git"));
         assert!(!is_allowed_renderer_route("POST", "/api/local-instances"));
         // Query strings, fragments, percent encoding, traversal, and other HTTP methods MUST be blocked
         assert!(!is_allowed_renderer_route("GET", "/api/bootstrap?foo=1"));

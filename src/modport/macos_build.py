@@ -436,6 +436,17 @@ def build_command(
                 GIT_ATTR_NOSYSTEM="1",
                 GIT_OPTIONAL_LOCKS="0",
             )
+            from .git_installer import discover_git_runtime
+
+            discovered_git = discover_git_runtime(root_p, which_fn=shutil.which)
+            if discovered_git is not None and discovered_git.git_home not in {Path("/"), Path("/usr")}:
+                try:
+                    assert_no_reparse(discovered_git.git_home)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    _add_mount(discovered_git.git_home, "/git-home", True)
+                    extra_environment["MODPORT_GIT_HOME"] = str(discovered_git.git_executable.parent)
 
         # Normalize executable token to an explicit absolute path.
         if not argv:

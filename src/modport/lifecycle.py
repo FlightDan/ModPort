@@ -46,6 +46,8 @@ def driver_snapshot_from_observation(obs: Mapping[str, Any] | None, *, now: floa
         if not isinstance(birth, str) or not birth:
             boot, ticks = hist.get("boot_id"), hist.get("start_ticks")
             birth = f"{boot}:{ticks}" if boot and ticks is not None else str(ticks or "")
+        if os.name == "nt" and birth.isdecimal():
+            birth = f"windows:{birth}"
         snap: dict[str, Any] = {
             "run_id": obs.get("run_id"),
             "pid": pid,
@@ -158,14 +160,14 @@ def read_driver_observation_readonly(run_dir: str | Path, run_id: str | None = N
     }
     if not db_path.is_file():
         return obs
-    cols = "run_id, status, revision, reopen_epoch, driver_owner, driver_epoch, error_json, parked_report_json"
+    cols = "run_id, status, revision, reopen_epoch, driver_owner, driver_epoch, error_json, parked_report_json, updated_at"
     with closing(open_sdk_state_readonly(db_path)) as conn:
         row = conn.execute(f"SELECT {cols} FROM wf_runs WHERE run_id = ?", (run_id,)).fetchone() if run_id is not None else conn.execute(f"SELECT {cols} FROM wf_runs ORDER BY created_at DESC LIMIT 1").fetchone()
         if row is None:
             return obs
         resolved_id, status = str(row[0]), str(row[1])
         obs.update(run_id=resolved_id, status=status, revision=int(row[2] or 0), reopen_epoch=int(row[3] or 0),
-                   driver_owner=row[4], driver_epoch=int(row[5] or 0),
+                   driver_owner=row[4], driver_epoch=int(row[5] or 0), run_updated_at=row[8],
                    error=json.loads(row[6]) if row[6] else None, parked_report=json.loads(row[7]) if row[7] else None)
         waits = conn.execute("SELECT wait_key FROM wf_waits WHERE run_id = ? AND state = 'open' ORDER BY created_at ASC", (resolved_id,)).fetchall()
         obs["open_waits"] = [str(w[0]) for w in waits]
@@ -197,6 +199,31 @@ def read_business_progress_key_readonly(run_dir: str | Path, run_id: str | None 
     return tuple((str(r[0]), int(r[1])) for r in rows if int(r[1] or 0) > 0)
 
 
+_UNSET: Any = object()
+
+
+def effective_run_budget(header: Mapping[str, Any], run_cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Return effective budget limits overlaying mutable continuation budget_policy onto frozen request.budget."""
+    req = header.get("request") if isinstance(header.get("request"), Mapping) else {}
+    raw_budget = req.get("budget") if isinstance(req.get("budget"), Mapping) else {}
+    out: dict[str, Any] = dict(raw_budget)
+    for src in (header.get("budget_policy"), (run_cfg or {}).get("budget_policy")):
+        if not isinstance(src, Mapping):
+            continue
+        if src.get("unlimited_budget") is True:
+            out["unlimited_budget"] = True
+            out["max_seconds"] = None
+            out["max_tokens"] = None
+            out["max_agent_assignments"] = None
+            continue
+        if "unlimited_budget" in src:
+            out["unlimited_budget"] = bool(src["unlimited_budget"])
+        for key in ("max_seconds", "max_tokens", "max_agent_assignments"):
+            if key in src:
+                out[key] = src[key]
+    return out
+
+
 def read_sql_run_config_readonly(run_dir: str | Path, run_id: str | None = None) -> dict[str, Any]:
     """Read authoritative run configuration solely from state.sqlite3 (wf_runs + wf_effects)."""
     root = Path(run_dir).resolve()
@@ -211,25 +238,214 @@ def read_sql_run_config_readonly(run_dir: str | Path, run_id: str | None = None)
                 for raw in (row[1], *(r[0] for r in effs)):
                     doc = json.loads(raw) if raw else None
                     if isinstance(doc, Mapping):
-                        if type(doc.get("deadline_epoch")) in (int, float):
-                            cfg["deadline_epoch"] = doc["deadline_epoch"]
+                        if type(doc.get("deadline_epoch")) in (int, float) and math.isfinite(doc["deadline_epoch"]):
+                            cfg["deadline_epoch"] = float(doc["deadline_epoch"])
                         elif "deadline_epoch" in doc and doc.get("deadline_epoch") is None:
                             cfg["deadline_epoch"] = None
-                        cfg.update({k: dict(doc[k]) for k in ("target_runtime_selection", "model_policy", "continuation") if isinstance(doc.get(k), Mapping)})
+                        for pkey in ("paused_remaining_seconds", "paused_at", "paused_idle_seconds"):
+                            val = doc.get(pkey)
+                            if type(val) in (int, float) and math.isfinite(val):
+                                cfg[pkey] = max(0.0, float(val)) if pkey != "paused_at" else float(val)
+                            elif pkey in doc and val is None and pkey != "paused_idle_seconds":
+                                cfg[pkey] = None
+                        cfg.update({
+                            k: dict(doc[k])
+                            for k in ("target_runtime_selection", "model_policy", "continuation", "budget_policy")
+                            if isinstance(doc.get(k), Mapping)
+                        })
+    return cfg
+
+
+def _merge_header_and_sql_run_config(
+    header: Mapping[str, Any],
+    root: Path,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Build run configuration from a caller-supplied header overlaid with authoritative state.sqlite3 config."""
+    cfg: dict[str, Any] = {
+        k: dict(header[k])
+        for k in ("target_runtime_selection", "model_policy", "budget_policy")
+        if isinstance(header.get(k), Mapping)
+    }
+    if isinstance(header.get("deadline_epoch"), (int, float)) and not isinstance(header.get("deadline_epoch"), bool) and math.isfinite(header["deadline_epoch"]):
+        cfg["deadline_epoch"] = float(header["deadline_epoch"])
+    elif "deadline_epoch" in header and header.get("deadline_epoch") is None:
+        cfg["deadline_epoch"] = None
+    for pkey in ("paused_remaining_seconds", "paused_at", "paused_idle_seconds"):
+        val = header.get(pkey)
+        if type(val) in (int, float) and math.isfinite(val):
+            cfg[pkey] = max(0.0, float(val)) if pkey != "paused_at" else float(val)
+        elif pkey in header and val is None and pkey != "paused_idle_seconds":
+            cfg[pkey] = None
+    cfg.update(read_sql_run_config_readonly(root, run_id))
     return cfg
 
 
 def read_run_config_readonly(run_dir: str | Path, run_id: str | None = None) -> dict[str, Any]:
-    """Read frozen/updated target_runtime_selection and model_policy from state.sqlite3 or run.json."""
+    """Read frozen/updated target_runtime_selection, model_policy, and budget state from state.sqlite3 or run.json."""
     root = Path(run_dir).resolve()
+    return _merge_header_and_sql_run_config(_load_run_header(root), root, run_id)
+
+
+def compute_time_budget_state(
+    run_dir: str | Path,
+    run_id: str | None,
+    header: Mapping[str, Any],
+    *,
+    obs: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Compute active-only time budget state, excluding paused/blocked/waiting idle wall-clock intervals."""
+    root = Path(run_dir).resolve()
+    eff_now = time.time() if now is None else float(now)
+    cfg = _merge_header_and_sql_run_config(header, root, run_id)
+    eff_budget = effective_run_budget(header, cfg)
+    obs_doc = obs if obs is not None else read_driver_observation_readonly(root, run_id)
+    lease_held = bool(obs_doc.get("lease_held"))
+    run_status = str(obs_doc.get("status") or "unknown")
+    hist = obs_doc.get("driver_history") if isinstance(obs_doc.get("driver_history"), Mapping) else None
+
+    started_raw = header.get("started_at")
+    started_at = float(started_raw) if (type(started_raw) in (int, float) and math.isfinite(started_raw)) else None
+    paused_idle = float(cfg.get("paused_idle_seconds") or 0.0)
+    paused_at_raw = cfg.get("paused_at")
+    paused_at = float(paused_at_raw) if (type(paused_at_raw) in (int, float) and math.isfinite(paused_at_raw)) else None
+
+    raw_max_seconds = eff_budget.get("max_seconds")
+    dl = cfg["deadline_epoch"] if "deadline_epoch" in cfg else header.get("deadline_epoch")
+    unlimited = (
+        ("deadline_epoch" in cfg and cfg["deadline_epoch"] is None)
+        or (raw_max_seconds is None)
+        or ("deadline_epoch" not in cfg and "deadline_epoch" in header and header.get("deadline_epoch") is None)
+    )
+
+    paused = False
+    remaining_seconds: float | None = None
+    exhausted = False
+    eff_pause_at: float | None = paused_at
+    if unlimited:
+        dl_out: float | None = None
+    else:
+        dl_out = float(dl) if (type(dl) in (int, float) and math.isfinite(dl)) else None
+        saved_rem = cfg.get("paused_remaining_seconds")
+        if not lease_held and type(saved_rem) in (int, float) and math.isfinite(saved_rem):
+            remaining_seconds = max(0.0, float(saved_rem))
+            paused = True
+            exhausted = remaining_seconds <= 0.0
+        elif dl_out is not None:
+            hist_rel = hist.get("released_at") if hist else None
+            hist_epoch = int(hist.get("reopen_epoch", 0) or 0) if hist else -1
+            cur_epoch = int(obs_doc.get("reopen_epoch", 0) or 0)
+            if (
+                not lease_held
+                and run_status in {"parked_action_required", "waiting", "cancelled", "failed"}
+                and not is_budget_exhausted_error(obs_doc.get("error"))
+                and hist is not None
+                and type(hist_rel) in (int, float)
+                and math.isfinite(hist_rel)
+                and hist_epoch == cur_epoch
+                and float(hist_rel) < dl_out
+            ):
+                remaining_seconds = max(0.0, dl_out - float(hist_rel))
+                paused = True
+                exhausted = False
+                eff_pause_at = float(hist_rel)
+            else:
+                remaining_seconds = max(0.0, dl_out - eff_now)
+                paused = False
+                exhausted = eff_now >= dl_out
+
+    ref_end = eff_now
+    if not lease_held:
+        if eff_pause_at is not None:
+            ref_end = eff_pause_at
+        elif (
+            run_status in {"parked_action_required", "waiting", "cancelled", "failed", "succeeded"}
+            and hist is not None
+            and type(hist.get("released_at")) in (int, float)
+            and math.isfinite(hist["released_at"])
+        ):
+            ref_end = float(hist["released_at"])
+    active_elapsed = max(0.0, ref_end - started_at - paused_idle) if started_at is not None else 0.0
+    return {
+        "unlimited": unlimited,
+        "max_seconds": None if unlimited or raw_max_seconds is None else int(raw_max_seconds),
+        "deadline_epoch": dl_out,
+        "remaining_seconds": remaining_seconds,
+        "paused": paused,
+        "paused_at": eff_pause_at,
+        "exhausted": exhausted,
+        "active_elapsed_seconds": active_elapsed,
+    }
+
+
+def _put_run_config_patch(store: Any, root: Path, run_id: str, patch: Mapping[str, Any]) -> None:
+    """Persist mutable run configuration updates to modport_run_config:{epoch:06d} (and run.json if reopened)."""
+    epoch = int(store.get_reopen_epoch(run_id) or 0)
+    effect_key = f"modport_run_config:{epoch:06d}"
+    _, existing = store.get_effect(run_id, effect_key)
+    merged = {**(dict(existing) if isinstance(existing, Mapping) else {}), **dict(patch)}
+    merged.setdefault("generation", epoch + 1)
+    store.put_effect(run_id, effect_key, merged)
     header = _load_run_header(root)
-    cfg: dict[str, Any] = {k: dict(header[k]) for k in ("target_runtime_selection", "model_policy") if isinstance(header.get(k), Mapping)}
-    if isinstance(header.get("deadline_epoch"), (int, float)) and not isinstance(header.get("deadline_epoch"), bool):
-        cfg["deadline_epoch"] = float(header["deadline_epoch"])
-    elif "deadline_epoch" in header and header.get("deadline_epoch") is None:
-        cfg["deadline_epoch"] = None
-    cfg.update(read_sql_run_config_readonly(root, run_id))
-    return cfg
+    if header.get("run_id") == run_id and isinstance(header.get("continuation"), Mapping):
+        restore_run_config(root, run_id)
+
+
+def pause_run_time_budget(
+    store: Any,
+    root: Path,
+    run_id: str,
+    header: Mapping[str, Any],
+    *,
+    remaining_seconds: float,
+    now: float | None = None,
+) -> None:
+    """Freeze remaining execution time budget when a Run stops in a non-running state."""
+    del header
+    ts = time.time() if now is None else float(now)
+    rem = max(0.0, float(remaining_seconds))
+    _put_run_config_patch(
+        store,
+        root,
+        run_id,
+        {"paused_remaining_seconds": rem, "paused_at": ts},
+    )
+
+
+def resume_run_time_budget_on_driver_start(
+    store: Any,
+    root: Path,
+    run_id: str,
+    header: Mapping[str, Any],
+    *,
+    now: float | None = None,
+) -> float | None:
+    """Materialize a fresh active deadline_epoch from paused_remaining_seconds when a driver resumes."""
+    ts = time.time() if now is None else float(now)
+    cfg = read_run_config_readonly(root, run_id)
+    eff_budget = effective_run_budget(header, cfg)
+    if eff_budget.get("max_seconds") is None or ("deadline_epoch" in cfg and cfg["deadline_epoch"] is None):
+        return None
+    saved_rem = cfg.get("paused_remaining_seconds")
+    if type(saved_rem) not in (int, float) or not math.isfinite(saved_rem):
+        return float(cfg["deadline_epoch"]) if type(cfg.get("deadline_epoch")) in (int, float) else None
+    new_dl = ts + max(0.0, float(saved_rem))
+    prev_idle = float(cfg.get("paused_idle_seconds") or 0.0)
+    paused_at = cfg.get("paused_at")
+    extra_idle = max(0.0, ts - float(paused_at)) if (type(paused_at) in (int, float) and math.isfinite(paused_at)) else 0.0
+    _put_run_config_patch(
+        store,
+        root,
+        run_id,
+        {
+            "deadline_epoch": new_dl,
+            "paused_remaining_seconds": None,
+            "paused_at": None,
+            "paused_idle_seconds": prev_idle + extra_idle,
+        },
+    )
+    return new_dl
 
 
 def _authoritative_deadline_epoch(root: Path, run_id: str | None, header: Mapping[str, Any]) -> Any:
@@ -268,6 +484,23 @@ def cancel_run(
             eng = open_modport_workflow_engine(root, enable_dbos=False)
             try:
                 result = _apply_cancel(eng)
+                if str(result.get("status")) == "cancelled" and reason == "user_cancelled" and (root / "run.json").is_file():
+                    header_for_pause = _load_run_header(root)
+                    tstate_for_pause = compute_time_budget_state(root, run_id, header_for_pause)
+                    if (
+                        not tstate_for_pause["unlimited"]
+                        and not tstate_for_pause["exhausted"]
+                        and not tstate_for_pause["paused"]
+                        and tstate_for_pause["remaining_seconds"] is not None
+                    ):
+                        pause_run_time_budget(
+                            eng.store,
+                            root,
+                            run_id,
+                            header_for_pause,
+                            remaining_seconds=float(tstate_for_pause["remaining_seconds"]),
+                            now=time.time(),
+                        )
             finally:
                 eng.close()
             if str(result.get("status")) == "cancelled" and reason == "user_cancelled" and (root / "run.json").is_file():
@@ -401,6 +634,7 @@ def _reset_watchdog_state_on_reopen(root: Path, run_id: str, *, reason: str, reo
     if isinstance(saved, Mapping) and saved.get("execution_run_id") == run_id:
         reset_wd = {
             **dict(saved),
+            **({"pid": None, "birth": None} if saved.get("state") == "terminal" else {}),
             "zero_progress_crashes": 0,
             "crash_tracker": {},
             "last_driver_restart": None,
@@ -422,6 +656,7 @@ def _record_reopen_config_and_receipt(
     header: Mapping[str, Any],
     *,
     epoch: int,
+    target_epoch: int | None = None,
     reason: str,
     res: Mapping[str, Any],
     receipt_key: str,
@@ -430,11 +665,17 @@ def _record_reopen_config_and_receipt(
     authorized_deadline_epoch: float | None = None,
     selection: Mapping[str, Any] | None = None,
     reset_watchdog: bool = True,
+    budget_policy: Mapping[str, Any] | None = None,
+    exact_deadline_epoch: Any = _UNSET,
+    paused_remaining_seconds: Any = _UNSET,
+    paused_at: Any = _UNSET,
+    paused_idle_seconds: float | None = None,
 ) -> None:
     _, previous = store.get_effect(run_id, f"modport_run_config:{epoch:06d}")
     effective = {**header, **(previous or {})}
+    eff_target_epoch = epoch + 1 if target_epoch is None else int(target_epoch)
     cfg: dict[str, Any] = {
-        "generation": epoch + 2,
+        "generation": eff_target_epoch + 1,
         "continuation": {
             "previous_run_id": run_id,
             "reason": reason,
@@ -446,7 +687,9 @@ def _record_reopen_config_and_receipt(
         cfg["model_policy"] = dict(effective_policy)
     elif isinstance(effective.get("model_policy"), Mapping):
         cfg["model_policy"] = dict(effective["model_policy"])
-    if "deadline_epoch" in effective:
+    if exact_deadline_epoch is not _UNSET:
+        cfg["deadline_epoch"] = None if exact_deadline_epoch is None else float(exact_deadline_epoch)
+    elif "deadline_epoch" in effective:
         eff_dl = effective.get("deadline_epoch")
         if isinstance(eff_dl, (int, float)) and not isinstance(eff_dl, bool):
             cfg["deadline_epoch"] = min(float(eff_dl), float(authorized_deadline_epoch) if authorized_deadline_epoch is not None else float(eff_dl))
@@ -454,11 +697,27 @@ def _record_reopen_config_and_receipt(
             cfg["deadline_epoch"] = float(authorized_deadline_epoch)
         elif eff_dl is None:
             cfg["deadline_epoch"] = None
+    if budget_policy is not None:
+        cfg["budget_policy"] = dict(budget_policy)
+    elif isinstance(effective.get("budget_policy"), Mapping):
+        cfg["budget_policy"] = dict(effective["budget_policy"])
+    if paused_remaining_seconds is not _UNSET:
+        cfg["paused_remaining_seconds"] = None if paused_remaining_seconds is None else max(0.0, float(paused_remaining_seconds))
+    elif "paused_remaining_seconds" in effective:
+        cfg["paused_remaining_seconds"] = effective.get("paused_remaining_seconds")
+    if paused_at is not _UNSET:
+        cfg["paused_at"] = None if paused_at is None else float(paused_at)
+    elif "paused_at" in effective:
+        cfg["paused_at"] = effective.get("paused_at")
+    if paused_idle_seconds is not None:
+        cfg["paused_idle_seconds"] = max(0.0, float(paused_idle_seconds))
+    elif isinstance(effective.get("paused_idle_seconds"), (int, float)) and not isinstance(effective.get("paused_idle_seconds"), bool):
+        cfg["paused_idle_seconds"] = max(0.0, float(effective["paused_idle_seconds"]))
     if selection is not None:
         cfg["target_runtime_selection"] = dict(selection)
     elif isinstance(effective.get("target_runtime_selection"), Mapping):
         cfg["target_runtime_selection"] = dict(effective["target_runtime_selection"])
-    store.put_effect(run_id, f"modport_run_config:{epoch+1:06d}", cfg)
+    store.put_effect(run_id, f"modport_run_config:{eff_target_epoch:06d}", cfg)
     result_metadata = {key: value for key, value in res.items() if key != "request"}
     store.put_effect(run_id, receipt_key, {"change": dict(change), "result": result_metadata})
 
@@ -884,9 +1143,18 @@ def _resolve_recommendation_from_records(
             return False
         return True
 
+    def _is_selectable_target(t: Mapping[str, Any]) -> bool:
+        if t.get("state") == "invalidated":
+            return False
+        if str(t.get("kind") or "") == "subworkflow":
+            return False
+        if str(t.get("role") or "") == "supervisor":
+            return False
+        return True
+
     def _is_selectable_tid(tid: str) -> bool:
         row = tickets_by_id.get(tid)
-        if row is None or row.get("state") == "invalidated":
+        if row is None or not _is_selectable_target(row):
             return False
         return True
 
@@ -902,12 +1170,7 @@ def _resolve_recommendation_from_records(
         return out
 
     reworkable_targets = [t for t in tickets_in_order if _is_active_reworkable(t)]
-    gate_targets = [
-        t for t in tickets_in_order
-        if t.get("state") != "invalidated"
-        and not bool(t.get("reworkable"))
-        and str(t.get("role") or "") in _RESETTABLE_GATE_ROLES
-    ]
+    selectable_targets = [t for t in tickets_in_order if _is_selectable_target(t)]
     available_targets = [
         {
             "ticket_id": str(t["ticket_id"]),
@@ -917,7 +1180,7 @@ def _resolve_recommendation_from_records(
             "reworkable": bool(t.get("reworkable")),
             "state": str(t.get("state") or "unknown"),
         }
-        for t in (*reworkable_targets, *gate_targets)[:24]
+        for t in selectable_targets[:128]
     ]
 
     user_cancelled = sdk_status == "cancelled" or bool(
@@ -931,12 +1194,18 @@ def _resolve_recommendation_from_records(
 
     disabled_reason: str | None = None
     can_unblock = False
-    if user_cancelled or superseded:
+    if superseded:
         block_kind = "terminal"
-        disabled_reason = "superseded" if superseded else "cancelled"
+        disabled_reason = "superseded"
     elif hard_budget_stop:
         block_kind = "budget_exhausted"
         disabled_reason = "budget_or_quota_exhausted"
+    elif has_research_wait:
+        block_kind = "research_import_required"
+        disabled_reason = "research_import_required"
+    elif user_cancelled:
+        can_unblock = True
+        block_kind = "user_cancelled"
     elif sdk_status == "succeeded":
         if available_targets:
             can_unblock = True
@@ -944,9 +1213,6 @@ def _resolve_recommendation_from_records(
         else:
             block_kind = "terminal"
             disabled_reason = "succeeded"
-    elif has_research_wait:
-        block_kind = "research_import_required"
-        disabled_reason = "research_import_required"
     elif sdk_status == "running" and lease_held and not open_waits:
         block_kind = "active"
         disabled_reason = "driver_active"
@@ -1066,7 +1332,7 @@ def _resolve_recommendation_from_records(
         rec_tids = _valid_tids(wdata.get("target_ticket_ids")) or _valid_tids(active_wait_decision.get("target_ticket_id"))
     if not rec_tids and sdk_status == "failed":
         err_tid = err.get("ticket_id")
-        if isinstance(err_tid, str) and err_tid in tickets_by_id and _is_active_reworkable(tickets_by_id[err_tid]):
+        if isinstance(err_tid, str) and err_tid in tickets_by_id and _is_selectable_target(tickets_by_id[err_tid]):
             rec_tids = [err_tid]
     if not rec_tids and sdk_status == "succeeded" and available_targets:
         integrate_row = next(
@@ -1096,7 +1362,7 @@ def _resolve_recommendation_from_records(
         None,
     )
 
-    if rec_instructions is None and sdk_status != "succeeded":
+    if rec_instructions is None and sdk_status not in {"succeeded", "cancelled"} and not user_cancelled:
         for candidate in (
             parked.get("instructions"),
             (parked.get("senior_escalation_audit") or {}).get("auditor_reason") if isinstance(parked.get("senior_escalation_audit"), Mapping) else None,
@@ -1105,11 +1371,19 @@ def _resolve_recommendation_from_records(
             parked.get("reason"),
             (active_wait_decision or {}).get("reason") if active_wait_decision else None,
             wait_reason,
-            err.get("message"),
         ):
             if isinstance(candidate, str) and candidate.strip():
                 rec_instructions = candidate.strip()
                 break
+
+    orig_err = err.get("original_error") if isinstance(err.get("original_error"), Mapping) else {}
+    orig_msg = str(orig_err.get("message") or "").strip()
+    top_err_msg = str(err.get("message") or "").strip()
+    combined_err_msg = (
+        f"{orig_msg} (Supervisor: {top_err_msg})"
+        if orig_msg and top_err_msg and orig_msg not in top_err_msg
+        else (orig_msg or top_err_msg or None)
+    )
 
     block_reason: str | None = None
     for candidate in (
@@ -1117,7 +1391,7 @@ def _resolve_recommendation_from_records(
         parked.get("reason"),
         (active_wait_decision or {}).get("reason") if active_wait_decision else None,
         wait_reason,
-        err.get("message"),
+        combined_err_msg,
         (wd_state or {}).get("reason"),
     ):
         if isinstance(candidate, str) and candidate.strip():
@@ -1125,8 +1399,16 @@ def _resolve_recommendation_from_records(
             break
 
     rec_displays = [_ticket_display(tickets_by_id[tid]) for tid in rec_tids if tid in tickets_by_id]
+    can_extend_budget = bool(
+        not superseded
+        and not has_research_wait
+        and not (sdk_status == "running" and lease_held and not open_waits)
+    )
     return {
         "can_unblock": can_unblock,
+        "can_extend_budget": can_extend_budget,
+        "time_exhausted": bool(deadline_exhausted),
+        "token_exhausted": bool(token_exhausted),
         "block_kind": block_kind,
         "block_reason": block_reason,
         "disabled_reason": disabled_reason,
@@ -1144,6 +1426,9 @@ def inspect_rework_recommendation_readonly(run_dir: str | Path, run_id: str | No
     if not db_path.is_file() or db_path.is_symlink():
         return {
             "can_unblock": False,
+            "can_extend_budget": False,
+            "time_exhausted": False,
+            "token_exhausted": False,
             "block_kind": "unavailable",
             "block_reason": None,
             "disabled_reason": "storage_unavailable",
@@ -1158,6 +1443,9 @@ def inspect_rework_recommendation_readonly(run_dir: str | Path, run_id: str | No
     if not isinstance(resolved_id, str) or not resolved_id:
         return {
             "can_unblock": False,
+            "can_extend_budget": False,
+            "time_exhausted": False,
+            "token_exhausted": False,
             "block_kind": "unavailable",
             "block_reason": None,
             "disabled_reason": "storage_unavailable",
@@ -1172,8 +1460,8 @@ def inspect_rework_recommendation_readonly(run_dir: str | Path, run_id: str | No
     wd_state = _read_bounded_control_json(root / "desktop-watchdog-state.json")
     from .desktop_state import read_sdk_token_budget_readonly
 
-    deadline = _authoritative_deadline_epoch(root, resolved_id, header)
-    deadline_exhausted = isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and time.time() >= float(deadline)
+    tstate = compute_time_budget_state(root, resolved_id, header, obs=obs)
+    deadline_exhausted = bool(tstate["exhausted"])
     token_exhausted = bool(read_sdk_token_budget_readonly(root, resolved_id).get("exhausted"))
 
     tickets_in_order: list[dict[str, Any]] = []
@@ -1295,9 +1583,15 @@ def submit_rework_or_unblock(
     instructions: str | None = None,
     reason: str | None = None,
     resume_only: bool = False,
+    model_config: Mapping[str, Any] | str | Path | None = None,
     operation_id: str | None = None,
+    additional_seconds: int | None = None,
+    additional_tokens: int | None = None,
+    additional_agent_assignments: int | None = None,
+    unlimited_budget: bool | None = None,
 ) -> dict[str, Any]:
-    """Atomically reopen a blocked/parked/interrupted Run and optionally dispatch rework to target tickets."""
+    """Atomically reopen a blocked/parked/interrupted Run, optionally extending budget or dispatching rework."""
+    from dispatcher_sdk import BudgetSpec
     from dispatcher_sdk.workflows import Decision
     from dispatcher_sdk.workflows.convergence import apply_unified_decision
     from .desktop_state import ensure_driver_workspace, read_sdk_token_budget_readonly
@@ -1307,6 +1601,20 @@ def submit_rework_or_unblock(
 
     if type(resume_only) is not bool:
         raise ValueError("resume_only must be a boolean")
+    if unlimited_budget is not None and type(unlimited_budget) is not bool:
+        raise ValueError("unlimited_budget must be a boolean")
+    if additional_seconds is not None and (
+        type(additional_seconds) is not int or not 0 <= additional_seconds <= 31_536_000
+    ):
+        raise ValueError("additional_seconds must be an integer between 0 and 31536000")
+    if additional_tokens is not None and (
+        type(additional_tokens) is not int or not 0 <= additional_tokens <= 100_000_000_000
+    ):
+        raise ValueError("additional_tokens must be an integer between 0 and 100000000000")
+    if additional_agent_assignments is not None and (
+        type(additional_agent_assignments) is not int or not 0 <= additional_agent_assignments <= 1_000_000
+    ):
+        raise ValueError("additional_agent_assignments must be an integer between 0 and 1000000")
     if instructions is not None and (not isinstance(instructions, str) or len(instructions) > 8000):
         raise ValueError("instructions must be a string of at most 8000 characters")
     if target_ticket_ids is not None:
@@ -1322,6 +1630,22 @@ def submit_rework_or_unblock(
         eff_reason = "operator rework"
     root = Path(run_dir).resolve()
     op_id = operation_id or uuid4().hex
+    has_any_budget_extension = bool(
+        unlimited_budget is True
+        or (additional_seconds or 0) > 0
+        or (additional_tokens or 0) > 0
+        or (additional_agent_assignments or 0) > 0
+    )
+    budget_ext_sig = (
+        {
+            **({"additional_seconds": additional_seconds} if additional_seconds is not None else {}),
+            **({"additional_tokens": additional_tokens} if additional_tokens is not None else {}),
+            **({"additional_agent_assignments": additional_agent_assignments} if additional_agent_assignments is not None else {}),
+            **({"unlimited_budget": unlimited_budget} if unlimited_budget is not None else {}),
+        }
+        if any(v is not None for v in (additional_seconds, additional_tokens, additional_agent_assignments, unlimited_budget))
+        else None
+    )
 
     try:
         stack = ExitStack()
@@ -1339,28 +1663,90 @@ def submit_rework_or_unblock(
         if header.get("run_id") != run_id:
             raise ValueError("Run identity mismatch")
         ctrl_state = _read_bounded_control_json(root / "desktop-watchdog-control.json")
-        if ctrl_state and ctrl_state.get("suppressed") is True and ctrl_state.get("reason") == "user_cancelled":
-            raise ValueError("cancelled workflow run cannot be reopened")
-        dl = _authoritative_deadline_epoch(root, run_id, header)
-        if isinstance(dl, (int, float)) and not isinstance(dl, bool) and time.time() >= float(dl):
-            raise ValueError("原有执行总时间预算已用完，无法继续返工或恢复")
-        if read_sdk_token_budget_readonly(root, run_id).get("exhausted"):
-            raise ValueError("原有 Token 预算已用完，无法继续返工或恢复")
+        if ctrl_state and ctrl_state.get("suppressed") is True and str(ctrl_state.get("reason") or "").startswith("superseded"):
+            raise ValueError("superseded workflow run cannot be reopened")
+        now = time.time()
+        cur_cfg = read_run_config_readonly(root, run_id)
+        eff_budget = effective_run_budget(header, cur_cfg)
+        obs = read_driver_observation_readonly(root, run_id)
+        tstate = compute_time_budget_state(root, run_id, header, obs=obs, now=now)
+        tok_info = read_sdk_token_budget_readonly(root, run_id)
+        if unlimited_budget is True:
+            next_deadline_epoch: float | None = None
+            next_max_seconds: int | None = None
+            next_max_tokens: int | None = None
+            next_max_calls: int | None = None
+            next_budget_policy: dict[str, Any] = {
+                "unlimited_budget": True,
+                "max_seconds": None,
+                "max_tokens": None,
+                "max_agent_assignments": None,
+            }
+        else:
+            if tstate["unlimited"]:
+                next_max_seconds = None
+                next_deadline_epoch = None
+            else:
+                base_rem = float(tstate["remaining_seconds"] or 0.0)
+                add_sec = int(additional_seconds or 0)
+                next_rem = base_rem + add_sec
+                cur_max_s = eff_budget.get("max_seconds")
+                next_max_seconds = int(cur_max_s if cur_max_s is not None else 0) + add_sec
+                next_deadline_epoch = (now + next_rem) if next_rem > 0 else float(tstate["deadline_epoch"] or now)
+            cur_max_tok = tok_info.get("max_tokens") if tok_info.get("max_tokens") is not None else eff_budget.get("max_tokens")
+            used_tok = int(tok_info.get("used_tokens") or 0)
+            add_tok = int(additional_tokens or 0)
+            if cur_max_tok is None:
+                next_max_tokens = None
+            else:
+                next_max_tokens = (max(int(cur_max_tok), used_tok) + add_tok) if add_tok > 0 else int(cur_max_tok)
+            cur_max_calls = tok_info.get("max_calls") if tok_info.get("max_calls") is not None else eff_budget.get("max_agent_assignments")
+            used_calls = int(tok_info.get("used_calls") or 0)
+            add_calls = int(additional_agent_assignments or 0)
+            if cur_max_calls is None:
+                next_max_calls = None
+            else:
+                next_max_calls = (max(int(cur_max_calls), used_calls) + add_calls) if add_calls > 0 else int(cur_max_calls)
+            next_budget_policy = {
+                "unlimited_budget": bool(next_max_seconds is None and next_max_tokens is None and next_max_calls is None),
+                "max_seconds": next_max_seconds,
+                "max_tokens": next_max_tokens,
+                "max_agent_assignments": next_max_calls,
+            }
+        prev_idle = float(cur_cfg.get("paused_idle_seconds") or 0.0)
+        pause_started = tstate.get("paused_at")
+        next_paused_idle = prev_idle + (
+            max(0.0, now - float(pause_started))
+            if (type(pause_started) in (int, float) and math.isfinite(pause_started))
+            else 0.0
+        )
+        if next_deadline_epoch is not None and now >= float(next_deadline_epoch):
+            raise ValueError("原有执行总时间预算已用完，请追加执行时长或切换为无限预算后继续")
+        if next_max_tokens is not None and int(tok_info.get("used_tokens") or 0) >= int(next_max_tokens):
+            raise ValueError("原有 Token 预算已用完，请追加 Token 预算或切换为无限预算后继续")
+        if next_max_calls is not None and int(tok_info.get("used_calls") or 0) >= int(next_max_calls):
+            raise ValueError("原有调用次数预算已用完，请追加预算或切换为无限预算后继续")
         check_storage_budget(root, phase="recover-reopen")
+        policy = None if model_config is None else (
+            validate_model_config(model_config) if isinstance(model_config, Mapping) else load_model_config(model_config)
+        )
 
         eng = open_modport_workflow_engine(root, enable_dbos=False)
+        budget_applied = False
         try:
             store = eng.store
-            if store.get_run(run_id)["status"] != "cancelled":
-                ensure_driver_workspace(header)
+            ensure_driver_workspace(header)
             with store.run_transaction(run_id, control=True):
                 cur = store.get_run(run_id)
                 epoch = store.get_reopen_epoch(run_id)
-                if cur["status"] == "cancelled":
-                    raise ValueError("cancelled workflow run cannot be reopened")
+                is_cancelled_reopen = cur["status"] == "cancelled"
                 is_succeeded_rework = cur["status"] == "succeeded"
-                if _hard_stop(cur):
-                    raise ValueError("原有预算或配额已耗尽，无法继续返工或恢复")
+                if (
+                    is_budget_exhausted_error(cur.get("error"))
+                    and not has_any_budget_extension
+                    and (tstate["exhausted"] or tok_info.get("exhausted"))
+                ):
+                    raise ValueError("原有预算或配额已耗尽，请追加预算或切换为无限预算后继续")
                 open_waits = store.list_open_waits(run_id)
                 if any(str(w.get("wait_key") or "").startswith("research_cancelled:") for w in open_waits):
                     raise ValueError("存在待导入研究结果等待门禁，请先完成 research-import")
@@ -1377,6 +1763,8 @@ def submit_rework_or_unblock(
                         "requested_instructions": (instructions or "").strip() or None,
                         "resume_only": resume_only,
                         "reason": eff_reason,
+                        **({"model_policy": policy} if policy is not None else {}),
+                        **({"budget_extension": budget_ext_sig} if budget_ext_sig is not None else {}),
                     }
                     if saved_change.get("action") != "rework_or_unblock" or saved_change.get("request_signature") != req_change_sig:
                         raise ValueError("operation_id already used with different rework parameters")
@@ -1429,7 +1817,7 @@ def submit_rework_or_unblock(
                             reason=eff_reason,
                             reset_stage=chosen_tids[0] if is_succeeded_rework else None,
                             release_waits=True,
-                            allow_cancelled=False,
+                            allow_cancelled=is_cancelled_reopen,
                             max_rounds_delta=1 if is_succeeded_rework else 0,
                         )
                         apply_unified_decision(
@@ -1450,21 +1838,50 @@ def submit_rework_or_unblock(
                         applied_action = "rework"
                     elif chosen_tids:
                         reopen_reason = f"{eff_reason}: {final_instructions}"[:500] if final_instructions else eff_reason
+                        needs_cancelled_clear = False
+                        if is_cancelled_reopen:
+                            from dispatcher_sdk.core.machines import TicketLineageMachine
+
+                            inv_cone = set(TicketLineageMachine.compute_rework_invalidation(tickets_by_id, chosen_tids[0]).keys())
+                            needs_cancelled_clear = any(
+                                t.get("state") == "cancelled" and str(t["ticket_id"]) not in inv_cone
+                                for t in tickets
+                            )
+                        if needs_cancelled_clear:
+                            eng.reopen_run(
+                                run_id,
+                                reason=reopen_reason,
+                                reset_stage=None,
+                                release_waits=True,
+                                allow_cancelled=True,
+                            )
                         res = eng.reopen_run(
                             run_id,
                             reason=reopen_reason,
                             reset_stage=chosen_tids[0],
                             release_waits=True,
-                            allow_cancelled=False,
+                            allow_cancelled=is_cancelled_reopen and not needs_cancelled_clear,
                             max_rounds_delta=1 if is_succeeded_rework else 0,
                         )
                         applied_action = "reset_stage"
                     else:
                         reopen_reason = f"{eff_reason}: {final_instructions}"[:500] if final_instructions else eff_reason
-                        res = eng.reopen_run(run_id, reason=reopen_reason, reset_stage=None, release_waits=True, allow_cancelled=False)
+                        res = eng.reopen_run(
+                            run_id,
+                            reason=reopen_reason,
+                            reset_stage=None,
+                            release_waits=True,
+                            allow_cancelled=is_cancelled_reopen,
+                            max_rounds_delta=1 if rec_info.get("block_kind") == "converge_breaker" else 0,
+                        )
                         applied_action = "reopen"
 
                     new_reopen_epoch = store.get_reopen_epoch(run_id)
+                    effective_policy = policy or (
+                        validate_model_config(cur_cfg["model_policy"])
+                        if isinstance(cur_cfg.get("model_policy"), Mapping)
+                        else None
+                    )
                     change = {
                         "action": "rework_or_unblock",
                         "applied_action": applied_action,
@@ -1472,24 +1889,63 @@ def submit_rework_or_unblock(
                         "instructions": final_instructions,
                         "resume_only": resume_only,
                         "reason": eff_reason,
+                        "model_policy": policy,
                         "request_signature": {
                             "action": "rework_or_unblock",
                             "requested_targets": list(target_ticket_ids) if target_ticket_ids is not None else None,
                             "requested_instructions": user_inst or None,
                             "resume_only": resume_only,
                             "reason": eff_reason,
+                            **({"model_policy": policy} if policy is not None else {}),
+                            **({"budget_extension": budget_ext_sig} if budget_ext_sig is not None else {}),
                         },
                     }
-                    cur_cfg = read_run_config_readonly(root, run_id)
                     _record_reopen_config_and_receipt(
                         store, root, run_id, header,
-                        epoch=epoch, reason=eff_reason, res=res,
+                        epoch=epoch, target_epoch=new_reopen_epoch, reason=eff_reason, res=res,
                         receipt_key=receipt_key, change=change,
-                        effective_policy=cur_cfg.get("model_policy") if isinstance(cur_cfg.get("model_policy"), Mapping) else None,
+                        effective_policy=effective_policy,
                         selection=cur_cfg.get("target_runtime_selection") if isinstance(cur_cfg.get("target_runtime_selection"), Mapping) else None,
                         reset_watchdog=True,
+                        budget_policy=next_budget_policy,
+                        exact_deadline_epoch=next_deadline_epoch,
+                        paused_remaining_seconds=None,
+                        paused_at=None,
+                        paused_idle_seconds=next_paused_idle,
                     )
+                    budget_applied = True
+            if budget_applied:
+                eng.configure_run_budget(
+                    run_id,
+                    BudgetSpec(
+                        seconds=None if next_deadline_epoch is None else max(0.0, float(next_deadline_epoch) - now),
+                        agent_calls=next_max_calls,
+                        model_turns=None,
+                        tokens=next_max_tokens,
+                    ),
+                    now=now,
+                    replace_limits=True,
+                    deadline=next_deadline_epoch,
+                )
             restore_run_config(root, run_id)
+            if ctrl_state and ctrl_state.get("suppressed") is True and not str(ctrl_state.get("reason") or "").startswith("superseded"):
+                from .desktop_state import managed_instance_id
+
+                inst_for_ctrl = ctrl_state.get("instance") or managed_instance_id(header) or run_id
+                atomic_publish_file(
+                    root / "desktop-watchdog-control.json",
+                    json.dumps(
+                        {
+                            "instance": inst_for_ctrl,
+                            "suppressed": False,
+                            "reason": "operator_resume" if resume_only else "operator_rework",
+                            "at": time.time(),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                )
             _reset_watchdog_state_on_reopen(root, run_id, reason=eff_reason, reopen_epoch=new_reopen_epoch)
             return {
                 "run_id": run_id,
@@ -1504,11 +1960,27 @@ def submit_rework_or_unblock(
             eng.close()
 
 
+def _await_worker(root: Path, run_id: str, baseline: Mapping[str, Any], timeout: float) -> bool:
+    """A supervisor receipt alone does not prove entry into the run."""
+    deadline = time.monotonic() + timeout
+    while True:
+        current = read_driver_observation_readonly(root, run_id)
+        if current.get("reopen_epoch") != baseline.get("reopen_epoch"):
+            return False
+        if current.get("lease_held") or current.get("driver_epoch", 0) > baseline.get("driver_epoch", 0):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or current.get("status") != "running":
+            return False
+        time.sleep(min(0.1, remaining))
+
+
 def ensure_run_driver_active(
     run_dir: str | Path,
     run_id: str,
     *,
     supervisor: Any = None,
+    startup_timeout: float = 2.5,
     environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Ensure a background driver is running for a reopened Run (desktop supervisor or CLI drive)."""
@@ -1546,70 +2018,105 @@ def ensure_run_driver_active(
         if d_state is not None and instance_id is not None:
             with d_state.transaction() as db:
                 db.execute("UPDATE instances SET desired_state='running', launch_error=NULL WHERE id=?", (instance_id,))
+            d_state.update_supervisor_atomic(
+                instance_id,
+                lambda cur, _lc: (
+                    {**cur, "watchdog": {**(cur.get("watchdog") or {}), "state": "reopened", "reason": "operator_rework"}}
+                    if isinstance(cur.get("watchdog"), Mapping) and (cur.get("watchdog") or {}).get("state") == "suppressed"
+                    else None
+                ),
+            )
             atomic_publish_file(
                 root / "desktop-watchdog-control.json",
                 json.dumps({"instance": instance_id, "suppressed": False, "reason": "operator_rework", "at": time.time()}, indent=2, sort_keys=True) + "\n",
             )
             publish_snapshot_safely(header, snap, force=True)
-            wd_state = _read_bounded_control_json(root / "desktop-watchdog-state.json")
-            if (
-                wd_state
-                and wd_state.get("instance") == instance_id
-                and wd_state.get("execution_run_id") == run_id
-                and wd_state.get("state") != "terminal"
-                and driver_namespace_match(wd_state) is not False
-                and process_identity_state(wd_state.get("pid"), wd_state.get("birth")) is True
-            ):
+            from .desktop_driver import PersistentSupervisor, _read_saved_host_environment, refresh_saved_host_environment
+
+            eff_env = environment
+            if eff_env is None:
+                settings_file = d_state.root / "model-settings" / "settings.json"
+                if settings_file.is_file() and not settings_file.is_symlink():
+                    from .desktop_model_settings import ModelSettingsStore
+
+                    eff_env = {**ModelSettingsStore(d_state.root).runtime_environment(), "MODPORT_DATA_ROOT": str(d_state.root)}
+            if eff_env is not None:
+                refresh_saved_host_environment(d_state, instance_id, eff_env)
+
+
+    # Worker admission takes the continuation lock non-blockingly. Polling or
+    # launching while holding it can make the worker fail before taking a lease.
+    def receipt(mode: str) -> dict[str, Any]:
+        confirmed = _await_worker(root, run_id, obs, startup_timeout)
+        return {"driver_launched": confirmed, "driver_mode": mode if confirmed else "worker_unconfirmed"}
+
+    if d_state is not None and instance_id is not None:
+        wd_state = _read_bounded_control_json(root / "desktop-watchdog-state.json")
+        if (
+            wd_state
+            and wd_state.get("instance") == instance_id
+            and wd_state.get("execution_run_id") == run_id
+            and wd_state.get("state") != "terminal"
+            and driver_namespace_match(wd_state) is not False
+            and process_identity_state(wd_state.get("pid"), wd_state.get("birth")) is True
+        ):
+            result = receipt("watchdog_respawn")
+            if result["driver_launched"]:
+                return result
+            current = read_driver_observation_readonly(root, run_id)
+            ctrl = _read_bounded_control_json(root / "desktop-watchdog-control.json") or {}
+            if (current.get("status") != "running" or current.get("open_waits")
+                    or current.get("reopen_epoch") != obs.get("reopen_epoch") or ctrl.get("suppressed")):
+                return result
+            if current.get("lease_held") or current.get("driver_epoch", 0) > obs.get("driver_epoch", 0):
                 return {"driver_launched": True, "driver_mode": "watchdog_respawn"}
 
-            from .desktop_driver import PersistentSupervisor, _read_saved_host_environment
-
-            sup = supervisor or PersistentSupervisor(d_state)
-            watchdog_enabled = (header.get("watchdog_policy") or {}).get("enabled") is not False
-            if not watchdog_enabled and callable(getattr(sup, "launch_driver", None)):
-                sup.launch_driver(instance_id, environment=environment)
-                return {"driver_launched": True, "driver_mode": "persistent_driver"}
-            sup_ready = callable(getattr(sup, "check", None)) and sup.check()[0]
-            if sup_ready and callable(getattr(sup, "launch", None)):
-                sup.launch(instance_id, environment=environment)
-                return {"driver_launched": True, "driver_mode": "persistent_supervisor"}
-            from .platform_files import file_os as _fos
-
-            saved_env = _read_saved_host_environment(d_state, instance_id)
-            child_env = {**os.environ, **saved_env, **(dict(environment) if environment else {}), "MODPORT_DATA_ROOT": str(d_state.root)}
-            log_path = root / "desktop-driver.log"
-            fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
-            popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-            with os.fdopen(fd, "ab") as log_stream:
-                subprocess.Popen(
-                    sup.command(instance_id),
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_stream,
-                    stderr=log_stream,
-                    env=child_env,
-                    start_new_session=True,
-                    close_fds=True,
-                    **popen_extra,
-                )
-            return {"driver_launched": True, "driver_mode": "detached_desktop_driver"}
-
+        sup = supervisor or PersistentSupervisor(d_state)
+        watchdog_enabled = (header.get("watchdog_policy") or {}).get("enabled") is not False
+        if not watchdog_enabled and callable(getattr(sup, "launch_driver", None)):
+            sup.launch_driver(instance_id, environment=eff_env)
+            return receipt("persistent_driver")
+        sup_ready = callable(getattr(sup, "check", None)) and sup.check()[0]
+        if sup_ready and callable(getattr(sup, "launch", None)):
+            sup.launch(instance_id, environment=eff_env)
+            return receipt("persistent_supervisor")
         from .platform_files import file_os as _fos
 
-        source_dir = str(Path(__file__).resolve().parents[1])
-        code = f"import sys; sys.path.insert(0, {source_dir!r}); from modport.cli import main; raise SystemExit(main())"
-        argv = [sys.executable, "-I", "-c", code, "drive", "--run-dir", str(root), "--run-id", run_id]
-        log_path = root / "web-driver.log"
+        saved_env = _read_saved_host_environment(d_state, instance_id)
+        child_env = {**os.environ, **saved_env, **(dict(eff_env) if eff_env else {}), "MODPORT_DATA_ROOT": str(d_state.root)}
+        log_path = root / "desktop-driver.log"
         fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
         popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         with os.fdopen(fd, "ab") as log_stream:
             subprocess.Popen(
-                argv,
+                sup.command(instance_id),
                 stdin=subprocess.DEVNULL,
                 stdout=log_stream,
                 stderr=log_stream,
-                env={**os.environ, **(dict(environment) if environment else {})},
+                env=child_env,
                 start_new_session=True,
                 close_fds=True,
                 **popen_extra,
             )
-        return {"driver_launched": True, "driver_mode": "detached_cli_driver"}
+        return receipt("detached_desktop_driver")
+
+    from .platform_files import file_os as _fos
+
+    source_dir = str(Path(__file__).resolve().parents[1])
+    code = f"import sys; sys.path.insert(0, {source_dir!r}); from modport.cli import main; raise SystemExit(main())"
+    argv = [sys.executable, "-I", "-c", code, "drive", "--run-dir", str(root), "--run-id", run_id]
+    log_path = root / "web-driver.log"
+    fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
+    popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    with os.fdopen(fd, "ab") as log_stream:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=log_stream,
+            stderr=log_stream,
+            env={**os.environ, **(dict(environment) if environment else {})},
+            start_new_session=True,
+            close_fds=True,
+            **popen_extra,
+        )
+    return receipt("detached_cli_driver")

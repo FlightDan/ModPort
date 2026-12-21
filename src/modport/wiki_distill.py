@@ -289,15 +289,18 @@ def collect_sanitized_migration_digest(
         else:
             diff_cmd.append("HEAD~1..HEAD")
         try:
-            proc = subprocess.run(diff_cmd, capture_output=True, text=True, timeout=15, check=False)
+            run_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+            proc = subprocess.run(diff_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False, **run_extra)
             diff_text = proc.stdout if proc.returncode == 0 and proc.stdout else ""
             if not diff_text:
                 proc2 = subprocess.run(
                     ["git", "-C", str(workspace), "diff", "--unified=0", "HEAD"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=15,
                     check=False,
+                    **run_extra,
                 )
                 diff_text = proc2.stdout or ""
         except (OSError, subprocess.TimeoutExpired):

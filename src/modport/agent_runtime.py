@@ -185,6 +185,7 @@ _READONLY_STAGE_CUSTOM_TOOLS: tuple[str, ...] = ("graph", "archive")
 _AUTHORING_STAGE_CUSTOM_TOOLS: tuple[str, ...] = ("build", "graph", "archive")
 _PROBE_ADAPTER_CUSTOM_TOOLS: tuple[str, ...] = ("archive",)
 ROLE_ALLOWED_CUSTOM_TOOLS: dict[str, tuple[str, ...]] = {
+    "environment_repair": (),
     "supervisor": _SUPERVISOR_CUSTOM_TOOLS,
     "code_review": _READONLY_STAGE_CUSTOM_TOOLS,
     "skill_review": (),

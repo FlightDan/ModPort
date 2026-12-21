@@ -367,9 +367,10 @@ def main():
                 'rules_sha256': hashlib.sha256(raw).hexdigest(), 'excluded': sorted(excluded | set(args.exclude_dir)),
                 'custom_excluded': sorted(set(args.exclude_dir)),
                 'max_file_bytes': args.max_file_bytes, 'max_findings': args.max_findings}
+        run_extra = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}
         result = subprocess.run([sys.executable, '-I', str(Path(__file__).resolve()), '--_worker'],
                                 input=json.dumps(spec), text=True, encoding='utf-8', capture_output=True,
-                                timeout=args.timeout, check=False)
+                                timeout=args.timeout, check=False, **run_extra)
         require(result.returncode == 0, result.stderr.strip() or f'scan worker failed: {result.returncode}')
         report = json.loads(result.stdout)
         rendered = markdown(report)

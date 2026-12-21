@@ -1933,6 +1933,161 @@ class WindowsCrossPlatformRegressionTests(unittest.TestCase):
             diag = diagnose_process_exit(-9, before=before, after=after, exclusive_scope=True)
             self.assertEqual("confirmed_oom", diag.classification)
 
+    def test_windows_sandboxed_build_command_dispatches_to_windows_build_without_bwrap(self):
+        from modport import build_environment as be
+        from modport.opencode_shell_mcp import _build_project_command_args
+        from modport.triad_contracts import build_cache_mounts_factory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "run-win"
+            ws = root / "workspaces" / "wt"
+            ws.mkdir(parents=True)
+            (ws / "gradle" / "wrapper").mkdir(parents=True)
+            (ws / "gradle" / "wrapper" / "gradle-wrapper.jar").write_bytes(b"stub")
+            (ws / "gradlew.bat").write_text("@echo off\r\n", encoding="utf-8")
+            jdk = root / "toolchains" / "jdk21"
+            (jdk / "bin").mkdir(parents=True)
+            (jdk / "bin" / "java.exe").write_bytes(b"stub-java")
+            py_dir = root / "toolchains" / "py"
+            py_dir.mkdir(parents=True)
+            (py_dir / "python.exe").write_bytes(b"stub-py")
+            (py_dir / "python313._pth").write_text("python313.zip\n.\n../runtime\n", encoding="utf-8")
+
+            # Verify python ._pth stripping of ../runtime in materialized sandbox runtime
+            mat_py = _materialize_runtime(root, py_dir, "python")
+            self.assertEqual((mat_py / "python313._pth").read_text(encoding="utf-8"), "python313.zip\n.\n")
+
+            fake_os = SimpleNamespace(**{k: getattr(be.os, k) for k in dir(be.os) if not k.startswith("__")}, name="nt")
+            with patch.object(be, "os", fake_os), \
+                 patch("modport.build_environment.shutil.which", return_value=None), \
+                 patch("modport.windows_build._materialize_runtime", side_effect=lambda _r, s, k: mat_py if k == "python" else jdk):
+                cmd = be._sandboxed_build_command(
+                    root,
+                    ws,
+                    ["bash", "/workspace/gradlew", "--no-daemon", "compileJava"],
+                    java_home=jdk,
+                    runtime_selection={"environment_id": "a" * 32, "reason": "windows sandbox test"},
+                    timeout_seconds=30.0,
+                    _defer_shared_lease=True,
+                )
+            self.assertIn("windows_sandbox", cmd[3])
+            spec_path = Path(cmd[cmd.index("--spec") + 1])
+            spec_doc = json.loads(spec_path.read_text(encoding="utf-8"))
+            self.assertTrue(any("GradleWrapperMain" in a or "gradle-launch.py" in a for a in spec_doc["argv"]))
+
+            # Windows BuildCacheMount factory avoids workspace junctions/reparse points
+            with patch("os.name", "nt"):
+                self.assertEqual(build_cache_mounts_factory(), ())
+
+            # Windows gradlew.bat & compound wrapper commands normalize cleanly
+            self.assertEqual(
+                _build_project_command_args(r".\gradlew.bat compileJava"),
+                ["bash", "/workspace/gradlew", "compileJava"],
+            )
+            self.assertEqual(
+                _build_project_command_args("gradlew.bat test --info"),
+                ["bash", "/workspace/gradlew", "test", "--info"],
+            )
+            compound = _build_project_command_args(r".\gradlew.bat compileJava && echo done", has_shared_launcher=True)
+            self.assertEqual(compound[:2], ["/bin/sh", "-lc"])
+            self.assertIn("gradle-launch.py -- /workspace/gradlew compileJava", compound[2])
+
+    def test_msys_and_cygwin_python_raise_explicit_sandbox_diagnostic(self):
+        from modport import build_environment as be
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "run-msys"
+            ws = root / "workspaces" / "wt"
+            ws.mkdir(parents=True)
+            fake_os = SimpleNamespace(**{k: getattr(be.os, k) for k in dir(be.os) if not k.startswith("__")}, name="posix")
+            for plat in ("msys", "cygwin"):
+                with patch.object(be, "os", fake_os), \
+                     patch.object(be.sys, "platform", plat), \
+                     patch("modport.build_environment.shutil.which", return_value=None):
+                    with self.assertRaisesRegex(RuntimeError, r"MSYS2/Cygwin Python cannot run Windows AppContainer or Linux bubblewrap"):
+                        be._sandboxed_build_command(
+                            root,
+                            ws,
+                            ["bash", "/workspace/gradlew", "--no-daemon", "compileJava"],
+                            _defer_shared_lease=True,
+                        )
+
+    def test_windows_file_os_move_uses_zero_flags_for_directories_and_clears_readonly_on_files(self):
+        from contextlib import nullcontext
+        from modport import platform_files as pf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src_dir = root / "stage-mdk"
+            src_dir.mkdir()
+            (src_dir / "build.gradle").write_text("// ok\n", encoding="utf-8")
+            dst_dir = root / "mdk"
+
+            move_calls: list[tuple[str, str, int]] = []
+
+            def fake_move(src: str, dst: str, flags: int) -> int:
+                move_calls.append((src, dst, int(flags)))
+                os.rename(src, dst)
+                return 1
+
+            fake_api = SimpleNamespace(MoveFileExW=fake_move)
+            fake_pf_os = SimpleNamespace(**{**{k: getattr(os, k) for k in dir(os) if not k.startswith("__")}, "name": "nt"})
+            with patch.object(pf, "os", fake_pf_os), \
+                 patch.object(pf, "pinned_windows_path", side_effect=lambda *_a, **_kw: nullcontext(1)), \
+                 patch("modport.windows_process.kernel32", return_value=fake_api):
+                pf.file_os.replace(src_dir, dst_dir)
+                self.assertTrue(dst_dir.is_dir())
+                self.assertEqual(move_calls[-1][2], 0)
+
+                src_file = root / "tmp.json"
+                dst_file = root / "out.json"
+                src_file.write_text("new", encoding="utf-8")
+                dst_file.write_text("old", encoding="utf-8")
+                dst_file.chmod(0o444)
+                pf.file_os.replace(src_file, dst_file)
+                self.assertEqual(move_calls[-1][2], 1 | 8)
+                self.assertEqual(dst_file.read_text(encoding="utf-8"), "new")
+
+    def test_windows_task_scheduler_uses_pythonw_and_attaches_driver_log_stdio(self):
+        from modport.desktop_driver import PersistentSupervisor, _ensure_driver_stdio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            py_dir = root / "python"
+            py_dir.mkdir()
+            py_exe = py_dir / "python.exe"
+            pyw_exe = py_dir / "pythonw.exe"
+            py_exe.write_bytes(b"stub")
+            pyw_exe.write_bytes(b"stub")
+
+            self.assertEqual(PersistentSupervisor._windowless_python_executable(str(py_exe)), str(pyw_exe))
+            self.assertEqual(PersistentSupervisor._console_python_executable(str(pyw_exe)), str(py_exe))
+
+            data_root = root / "data"
+            store = DesktopState(data_root)
+            iid = "desktop-" + ("c" * 32)
+            run_dir = store.run_dir(iid)
+            run_dir.mkdir(parents=True)
+
+            saved_out, saved_err = sys.stdout, sys.stderr
+            stream = None
+            try:
+                sys.stdout = None  # type: ignore[assignment]
+                sys.stderr = None  # type: ignore[assignment]
+                stream = _ensure_driver_stdio(str(data_root), iid)
+                self.assertIsNotNone(stream)
+                self.assertIsNotNone(sys.stdout)
+                self.assertIsNotNone(sys.stderr)
+                print("windowless driver log line")
+                stream.flush()
+            finally:
+                sys.stdout, sys.stderr = saved_out, saved_err
+                if stream is not None:
+                    stream.close()
+            self.assertIn("windowless driver log line", (run_dir / "desktop-driver.log").read_text(encoding="utf-8"))
+
 
 class ProviderProbeErrorDetailTests(unittest.TestCase):
     """Verify connectivity probe preserves and safely formats upstream HTTP error details."""

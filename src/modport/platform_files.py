@@ -80,7 +80,144 @@ unsafe because close/reopen can reuse both identities.
         time.sleep(0.05)
 
 
+def win_long_path_str(path: Path | str) -> str:
+    """Return a Win32 extended-length path string (`\\\\?\\...`) on Windows even when LongPathsEnabled=0."""
+    raw = os.fspath(path)
+    if os.name != "nt":
+        return raw
+    if raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return raw
+    norm = os.path.abspath(raw)
+    if norm.startswith(("\\\\?\\", "\\\\.\\")):
+        return norm
+    if norm.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + norm[2:]
+    if len(norm) >= 3 and norm[0].isalpha() and norm[1] == ":" and norm[2] == "\\":
+        return "\\\\?\\" + norm
+    return norm
+
+
+def win_long_path(path: Path | str) -> Path:
+    """Return a `Path` using Win32 extended-length prefix on Windows (`LongPathsEnabled=0` safe)."""
+    return Path(win_long_path_str(path)) if os.name == "nt" else Path(path)
+
+
+def strip_win_long_path(path: Path | str) -> Path:
+    """Strip any Win32 `\\\\?\\` prefix for subprocess arguments, logs, or lexical confinement checks."""
+    raw = os.fspath(path)
+    if os.name != "nt":
+        return Path(raw)
+    if raw.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + raw[8:])
+    if raw.startswith("\\\\?\\") and len(raw) >= 7 and raw[4].isalpha() and raw[5] == ":" and raw[6] in ("\\", "/"):
+        return Path(raw[4:])
+    return Path(raw)
+
+
+def win_rmtree(target: Path | str, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree safely past 260-char MAX_PATH on Windows (`LongPathsEnabled=0`)."""
+    import shutil
+
+    lp = win_long_path(target)
+    try:
+        st = lp.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        if ignore_errors:
+            return
+        raise
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        try:
+            if os.name == "nt" and not stat.S_ISLNK(st.st_mode):
+                try:
+                    os.chmod(lp, stat.S_IWRITE)
+                except OSError:
+                    pass
+            lp.unlink(missing_ok=True)
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+
+    needs_retry_walk = False
+    allow_defer_walk = True
+
+    def _make_writable_no_follow(candidate: Path) -> None:
+        try:
+            cst = candidate.lstat()
+        except OSError:
+            return
+        if stat.S_ISLNK(cst.st_mode):
+            return
+        try:
+            if stat.S_ISDIR(cst.st_mode):
+                os.chmod(candidate, stat.S_IWRITE if os.name == "nt" else 0o700)
+            elif os.name == "nt":
+                os.chmod(candidate, stat.S_IWRITE)
+        except OSError:
+            pass
+
+    def _onexc(func: Any, path_str: str, exc: BaseException) -> None:
+        nonlocal needs_retry_walk
+        lp_item = win_long_path_str(path_str)
+        item_p = Path(lp_item)
+        parent_p = item_p.parent
+        if parent_p == lp or lp in parent_p.parents:
+            _make_writable_no_follow(parent_p)
+        if item_p == lp or lp in item_p.parents:
+            _make_writable_no_follow(item_p)
+        if func in (os.unlink, os.remove, os.rmdir):
+            try:
+                func(lp_item)
+            except OSError:
+                if not ignore_errors and not (allow_defer_walk and needs_retry_walk):
+                    raise
+            return
+        if allow_defer_walk and func in (os.open, os.scandir, os.listdir, os.lstat):
+            needs_retry_walk = True
+            return
+        if not ignore_errors:
+            raise exc
+
+    shutil.rmtree(lp, ignore_errors=False, onexc=_onexc)
+    if needs_retry_walk:
+        try:
+            still_dir = stat.S_ISDIR(lp.lstat().st_mode)
+        except FileNotFoundError:
+            still_dir = False
+        except OSError:
+            if not ignore_errors:
+                raise
+            still_dir = False
+        if still_dir:
+            allow_defer_walk = False
+            needs_retry_walk = False
+            _make_writable_no_follow(lp)
+            for cur_root, dirs, files in os.walk(lp, topdown=True, followlinks=False):
+                cur_p = Path(cur_root)
+                _make_writable_no_follow(cur_p)
+                for dname in dirs:
+                    _make_writable_no_follow(cur_p / dname)
+                if os.name == "nt":
+                    for fname in files:
+                        _make_writable_no_follow(cur_p / fname)
+            shutil.rmtree(lp, ignore_errors=ignore_errors, onexc=_onexc)
+
+
 def _absolute(path: Path | str) -> Path:
+    if os.name == "nt":
+        raw_in = os.fspath(path)
+        if (
+            isinstance(raw_in, str)
+            and raw_in.startswith("\\\\?\\")
+            and len(raw_in) >= 7
+            and raw_in[4].isalpha()
+            and raw_in[5] == ":"
+            and raw_in[6] in ("\\", "/")
+            and ".." not in Path(raw_in[4:]).parts
+        ):
+            path = Path(raw_in[4:])
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise UnsafePathError("anchored access requires an absolute path without '..'")
@@ -110,7 +247,7 @@ validated component being renamed or replaced while these handles are held.
     try:
         for index, part in enumerate(parts):
             final = index == len(parts) - 1
-            handle = api.CreateFileW(str(part), access if final else 0x80,
+            handle = api.CreateFileW(win_long_path_str(part), access if final else 0x80,
                                      1 | 2 | (4 if final and share_delete else 0),
                                      None, create if final else 3,
                                      0x02000000 | 0x00200000, None)
@@ -259,12 +396,13 @@ def atomic_write(path: Path | str, data: bytes, mode: int = 0o600) -> None:
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
-                if path.exists() or path.is_symlink():
+                lp_path = win_long_path(path)
+                if lp_path.exists() or lp_path.is_symlink():
                     assert_no_reparse(path)
                 file_os.replace(path.parent / temporary, path)
             finally:
                 try:
-                    (path.parent / temporary).unlink()
+                    win_long_path(path.parent / temporary).unlink()
                 except FileNotFoundError:
                     pass
         return
@@ -484,7 +622,7 @@ class _FileOS:
             return os.open(path, flags, mode, dir_fd=dir_fd)
         path = self._path(path, dir_fd)
         if (flags & self._WINDOWS_FLAGS["O_DIRECTORY"]
-                or (not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and path.is_dir())):
+                or (not flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and win_long_path(path).is_dir())):
             return NativeDirectory(path)
         flags &= ~(0x10000000 | 0x20000000 | 0x40000000)
         return safe_open(path.parent, path.name, flags, mode, share_delete=True,
@@ -507,7 +645,7 @@ class _FileOS:
             return os.fstat(descriptor)
         import msvcrt
         if isinstance(descriptor, NativeDirectory):
-            return _NativeStat(descriptor.path.stat(), windows_handle_is_host_owned(descriptor.handle))
+            return _NativeStat(win_long_path(descriptor.path).stat(), windows_handle_is_host_owned(descriptor.handle))
         return _NativeStat(os.fstat(descriptor),
                            windows_handle_is_host_owned(msvcrt.get_osfhandle(descriptor)))
 
@@ -519,10 +657,12 @@ class _FileOS:
         return os.fsync(descriptor)
 
     def listdir(self, path="."):
-        return os.listdir(path.path if isinstance(path, NativeDirectory) else path)
+        raw = path.path if isinstance(path, NativeDirectory) else path
+        return os.listdir(win_long_path(raw) if os.name == "nt" else raw)
 
     def scandir(self, path="."):
-        return os.scandir(path.path if isinstance(path, NativeDirectory) else path)
+        raw = path.path if isinstance(path, NativeDirectory) else path
+        return os.scandir(win_long_path(raw) if os.name == "nt" else raw)
 
     def dup(self, descriptor):
         if isinstance(descriptor, NativeDirectory):
@@ -534,21 +674,21 @@ class _FileOS:
             return os.mkdir(path, mode, dir_fd=dir_fd)
         destination = self._path(path, dir_fd)
         with pinned_windows_path(destination.parent):
-            return os.mkdir(destination, mode)
+            return os.mkdir(win_long_path(destination), mode)
 
     def stat(self, path, *, dir_fd=None, follow_symlinks=True):
         if os.name != "nt":
             return os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
         value = self._path(path, dir_fd)
         with pinned_windows_path(value, access=0x80 | 0x20000) as handle:
-            return _NativeStat(value.stat(), windows_handle_is_host_owned(handle))
+            return _NativeStat(win_long_path(value).stat(), windows_handle_is_host_owned(handle))
 
     def unlink(self, path, *, dir_fd=None):
         if os.name != "nt":
             return os.unlink(path, dir_fd=dir_fd)
         destination = self._path(path, dir_fd)
         with pinned_windows_path(destination.parent):
-            return os.unlink(destination)
+            return os.unlink(win_long_path(destination))
 
     def _move(self, source, destination, source_fd, destination_fd, replace):
         if os.name != "nt":
@@ -556,11 +696,26 @@ class _FileOS:
             return function(source, destination, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
         from .windows_process import kernel32, check, DWORD, BOOL
         source, destination = self._path(source, source_fd), self._path(destination, destination_fd)
+        src_lp, dst_lp = win_long_path(source), win_long_path(destination)
         api = kernel32()
         api.MoveFileExW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, DWORD]
         api.MoveFileExW.restype = BOOL
         with pinned_windows_path(source.parent), pinned_windows_path(destination.parent):
-            check(api.MoveFileExW(str(source), str(destination), (1 if replace else 0) | 8),
+            is_dir = src_lp.is_dir() and not src_lp.is_symlink()
+            if is_dir:
+                # Win32 MoveFileExW rejects MOVEFILE_REPLACE_EXISTING and MOVEFILE_WRITE_THROUGH
+                # on directories with ERROR_ACCESS_DENIED (WinError 5).
+                if replace and dst_lp.exists() and not dst_lp.is_symlink() and dst_lp.is_dir():
+                    os.rmdir(dst_lp)
+                check(api.MoveFileExW(str(src_lp), str(dst_lp), 0),
+                      "MoveFileExW(directory)")
+                return
+            if replace and dst_lp.exists() and not dst_lp.is_symlink() and dst_lp.is_file():
+                try:
+                    os.chmod(dst_lp, 0o600)
+                except OSError:
+                    pass
+            check(api.MoveFileExW(str(src_lp), str(dst_lp), (1 if replace else 0) | 8),
                   "MoveFileExW(write through)")
 
     def rename(self, source, destination, *, src_dir_fd=None, dst_dir_fd=None):
@@ -580,7 +735,7 @@ class _FileOS:
         api.CreateHardLinkW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p]
         api.CreateHardLinkW.restype = BOOL
         with pinned_windows_path(source, share_delete=True), pinned_windows_path(destination.parent):
-            check(api.CreateHardLinkW(str(destination), str(source), None), "CreateHardLinkW")
+            check(api.CreateHardLinkW(win_long_path_str(destination), win_long_path_str(source), None), "CreateHardLinkW")
 
     def fchmod(self, descriptor, mode):
         if os.name != "nt":

@@ -1897,6 +1897,8 @@ class SharedJavaPreparationTests(unittest.TestCase):
         self.assertEqual(self.base / 'host/cache/gradle/9.2.1', selected.gradle_user_home)
         stale = self.executable(self.root / 'toolchains/gradle-cache')
         acquired = self.executable(selected.gradle_user_home)
+        (acquired.parent / 'javac').touch()
+        (acquired.parent.parent / 'release').write_text('JAVA_VERSION="25.0.1"\n')
         calls = []
 
         def execute(arguments, **kwargs):

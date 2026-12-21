@@ -7,6 +7,7 @@ import type {
   BootstrapResponse,
   Capabilities,
   CreateRunRequest,
+  GitInstallStatus,
   JavaInstallStatus,
   RepositoryInspectResponse,
   RunDetail,
@@ -41,6 +42,7 @@ export function LaunchpadView({
   capabilities,
   draft,
   javaInstall,
+  gitInstall,
   onUpdateDraft,
   onRunCreated,
   onOpenEnvironmentSettings,
@@ -50,6 +52,7 @@ export function LaunchpadView({
   capabilities: Capabilities;
   draft: LaunchpadDraft;
   javaInstall?: JavaInstallStatus | null;
+  gitInstall?: GitInstallStatus | null;
   onUpdateDraft: (patch: Partial<LaunchpadDraft>) => void;
   onRunCreated: (runId: string, initialRun?: RunDetail) => void;
   onOpenEnvironmentSettings?: () => void;
@@ -75,6 +78,17 @@ export function LaunchpadView({
     typeof effectiveJavaInstall?.percent === 'number' && Number.isFinite(effectiveJavaInstall.percent)
       ? `${Math.round(effectiveJavaInstall.percent)}%`
       : t(`settings.javaSteps.${effectiveJavaInstall?.stage === 'extracting' ? 'extract' : effectiveJavaInstall?.stage === 'verifying' ? 'verify' : effectiveJavaInstall?.stage === 'configuring' ? 'configure' : effectiveJavaInstall?.stage === 'downloading' ? 'download' : 'resolve'}`);
+  const effectiveGitInstall = gitInstall ?? bootstrap?.environment?.git_install ?? null;
+  const gitInstalling = Boolean(
+    effectiveGitInstall &&
+      (effectiveGitInstall.active ||
+        effectiveGitInstall.state === 'running' ||
+        effectiveGitInstall.state === 'cancelling'),
+  );
+  const gitInstallProgressText =
+    typeof effectiveGitInstall?.percent === 'number' && Number.isFinite(effectiveGitInstall.percent)
+      ? `${Math.round(effectiveGitInstall.percent)}%`
+      : t(`settings.javaSteps.${effectiveGitInstall?.stage === 'extracting' ? 'extract' : effectiveGitInstall?.stage === 'verifying' ? 'verify' : effectiveGitInstall?.stage === 'configuring' ? 'configure' : effectiveGitInstall?.stage === 'downloading' ? 'download' : 'resolve'}`);
   const modelConfig = bootstrap?.model_config;
   const coderModel = modelConfig?.roles?.coder?.model || modelConfig?.default?.model || '—';
   const defaults = bootstrap?.defaults;
@@ -725,11 +739,13 @@ export function LaunchpadView({
                   <li className="flex items-center gap-2">
                     {envReady ? (
                       <Check className="h-3.5 w-3.5 text-patina shrink-0" />
-                    ) : javaInstalling ? (
+                    ) : javaInstalling || gitInstalling ? (
                       <RefreshCw
                         className={cn(
                           'h-3.5 w-3.5 shrink-0 animate-spin',
-                          effectiveJavaInstall?.stalled ? 'text-brass' : 'text-patina',
+                          (javaInstalling ? effectiveJavaInstall?.stalled : effectiveGitInstall?.stalled)
+                            ? 'text-brass'
+                            : 'text-patina',
                         )}
                       />
                     ) : (
@@ -751,6 +767,19 @@ export function LaunchpadView({
                         )}
                       >
                         {t('launchpad.envInstallingJava', { progress: javaInstallProgressText })}
+                      </button>
+                    ) : gitInstalling ? (
+                      <button
+                        type="button"
+                        onClick={onOpenEnvironmentSettings}
+                        className={cn(
+                          'text-left underline underline-offset-2 tabular-nums',
+                          effectiveGitInstall?.stalled
+                            ? 'text-brass hover:opacity-85'
+                            : 'text-patina hover:opacity-85',
+                        )}
+                      >
+                        {t('launchpad.envInstallingGit', { progress: gitInstallProgressText })}
                       </button>
                     ) : (
                       <button

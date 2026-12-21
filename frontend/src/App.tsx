@@ -4,10 +4,13 @@ import { useTranslation } from 'react-i18next';
 import { api } from './api/client';
 import { getBridge } from './api/transport';
 import type {
+  BootstrapResponse,
   Capabilities,
+  GitInstallStatus,
   JavaInstallStatus,
   RunArtifactResponse,
   RunDetail,
+  RunSummary,
   UpdateStatus,
 } from './api/types';
 import { LoginPage } from './components/Auth/LoginPage';
@@ -32,6 +35,7 @@ import { ThemeStudioDrawer } from './components/ThemeStudio/ThemeStudioDrawer';
 import { WorkbenchView } from './components/Workbench/WorkbenchView';
 import { applyLocale, type AppLocale } from './i18n';
 import { createInitialLaunchpadDraft, type LaunchpadDraft } from './lib/draftStore';
+import { generateUuidHex } from './lib/format';
 import type { WorkbenchTask } from './lib/stageMap';
 import { useThemeStudio } from './lib/useThemeStudio';
 
@@ -73,6 +77,7 @@ export function App() {
   const [activeView, setActiveView] = useState<ActiveView>('workbench');
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('providers');
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const pendingCreatedRunIdRef = useRef<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [banner, setBanner] = useState<{
     kind: 'info' | 'success' | 'error' | 'warning';
@@ -100,6 +105,8 @@ export function App() {
   const [reworkOpen, setReworkOpen] = useState(false);
   const [reworkInitialTargets, setReworkInitialTargets] = useState<string[]>([]);
   const [reworkInitialInstructions, setReworkInitialInstructions] = useState('');
+  const [reworkInitialResumeOnly, setReworkInitialResumeOnly] = useState<boolean | undefined>(undefined);
+  const [resumingRun] = useState(false);
   const [artifactOpen, setArtifactOpen] = useState(false);
   const [artifactData, setArtifactData] = useState<RunArtifactResponse | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
@@ -235,16 +242,88 @@ export function App() {
     prevJavaInstallRef.current = { active: nowActive, finishedAt };
   }, [effectiveJavaInstall, notify, queryClient, t]);
 
+  // Shared background Git install status across views/tabs (survives EnvironmentTab unmount)
+  const [gitInstallOverride, setGitInstallOverride] = useState<GitInstallStatus | null>(null);
+  const bootstrapGitInstall = bootstrap?.environment?.git_install ?? null;
+  const effectiveGitInstall = useMemo<GitInstallStatus | null>(() => {
+    if (gitInstallOverride && bootstrapGitInstall) {
+      const ovTs = gitInstallOverride.updated_at ?? 0;
+      const bsTs = bootstrapGitInstall.updated_at ?? 0;
+      return ovTs >= bsTs ? gitInstallOverride : bootstrapGitInstall;
+    }
+    return gitInstallOverride ?? bootstrapGitInstall;
+  }, [bootstrapGitInstall, gitInstallOverride]);
+
+  const isGitInstallActive = Boolean(
+    effectiveGitInstall &&
+      (effectiveGitInstall.active ||
+        effectiveGitInstall.state === 'running' ||
+        effectiveGitInstall.state === 'cancelling'),
+  );
+
+  const gitInstallQuery = useQuery({
+    queryKey: ['git-install-status', locale],
+    queryFn: () => api.getGitInstallStatus(),
+    enabled: Boolean(authenticated && capabilities.configure_environment && isGitInstallActive),
+    refetchInterval: 750,
+    retry: 1,
+  });
+
+  useEffect(() => {
+    if (gitInstallQuery.data) {
+      setGitInstallOverride(gitInstallQuery.data);
+    }
+  }, [gitInstallQuery.data]);
+
+  const prevGitInstallRef = useRef<{ active: boolean; finishedAt: number | null }>({
+    active: false,
+    finishedAt: null,
+  });
+
+  useEffect(() => {
+    if (!effectiveGitInstall) return;
+    const prev = prevGitInstallRef.current;
+    const nowActive = Boolean(
+      effectiveGitInstall.active ||
+        effectiveGitInstall.state === 'running' ||
+        effectiveGitInstall.state === 'cancelling',
+    );
+    const finishedAt = effectiveGitInstall.finished_at ?? null;
+    if (prev.active && !nowActive && (finishedAt === null || finishedAt !== prev.finishedAt)) {
+      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      if (effectiveGitInstall.state === 'succeeded') {
+        notify('success', effectiveGitInstall.message || t('settings.gitInstallSucceeded'));
+      } else if (effectiveGitInstall.state === 'failed') {
+        notify('error', effectiveGitInstall.error || t('settings.gitInstallFailed'));
+      } else if (effectiveGitInstall.state === 'cancelled') {
+        notify('info', effectiveGitInstall.message || t('settings.gitInstallCancelled'));
+      }
+    }
+    prevGitInstallRef.current = { active: nowActive, finishedAt };
+  }, [effectiveGitInstall, notify, queryClient, t]);
+
   // Auto-select first run when none selected yet
   useEffect(() => {
     if (!authenticated) return;
-    if (activeRunId && runs.some((r) => r.id === activeRunId)) return;
+    if (activeRunId && runs.some((r) => r.id === activeRunId)) {
+      if (pendingCreatedRunIdRef.current === activeRunId) {
+        pendingCreatedRunIdRef.current = null;
+      }
+      return;
+    }
+    if (
+      activeRunId &&
+      (pendingCreatedRunIdRef.current === activeRunId ||
+        Boolean(queryClient.getQueryData(['run', activeRunId, locale])))
+    ) {
+      return;
+    }
     if (runs.length > 0) {
       setActiveRunId(runs[0].id);
     } else if (capabilities.create_run && activeView === 'workbench') {
       setActiveView('launchpad');
     }
-  }, [activeRunId, activeView, authenticated, capabilities.create_run, runs]);
+  }, [activeRunId, activeView, authenticated, capabilities.create_run, locale, queryClient, runs]);
 
   // Enforce capability boundaries if mode changes or route is restricted
   useEffect(() => {
@@ -301,12 +380,16 @@ export function App() {
     void handleSetLocale(locale === 'zh-CN' ? 'en' : 'zh-CN');
   }, [handleSetLocale, locale]);
 
-  const refreshAll = useCallback(async () => {
-    await queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
-    if (activeRunId) {
-      await queryClient.invalidateQueries({ queryKey: ['run', activeRunId] });
-    }
-  }, [activeRunId, queryClient]);
+  const refreshAll = useCallback(
+    async (targetRunId?: string) => {
+      await queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      const runToRefresh = targetRunId ?? activeRunId;
+      if (runToRefresh) {
+        await queryClient.invalidateQueries({ queryKey: ['run', runToRefresh] });
+      }
+    },
+    [activeRunId, queryClient],
+  );
 
   const handleOpenArtifact = useCallback(
     async (filename: string) => {
@@ -330,20 +413,34 @@ export function App() {
   const handleOpenRework = useCallback(
     (task: WorkbenchTask | null, prefillInstructions = '') => {
       const avail = activeRun?.unblock_action?.available_targets ?? [];
-      const matched = task
-        ? avail.find(
-            (tg) =>
-              tg.ticket_id === task.id ||
-              tg.display === task.id ||
-              tg.role === task.stageId,
-          )
-        : null;
+      let matched = null;
+      if (task) {
+        matched =
+          avail.find((tg) => tg.ticket_id === task.id) ??
+          avail.find((tg) => {
+            const canonical = tg.instance_key ? `${tg.role}.${tg.instance_key}` : tg.role;
+            return canonical === task.id || tg.display === task.id;
+          }) ??
+          (() => {
+            const roleMatches = avail.filter((tg) => tg.role === task.stageId);
+            return roleMatches.length === 1 ? roleMatches[0] : null;
+          })();
+      }
       setReworkInitialTargets(matched ? [matched.ticket_id] : []);
       setReworkInitialInstructions(prefillInstructions);
+      setReworkInitialResumeOnly(undefined);
       setReworkOpen(true);
     },
     [activeRun],
   );
+
+  const handleResumeRun = useCallback(() => {
+    if (!activeRunId) return;
+    setReworkInitialTargets([]);
+    setReworkInitialInstructions('');
+    setReworkInitialResumeOnly(true);
+    setReworkOpen(true);
+  }, [activeRunId]);
 
   const handleOpenWorkspace = useCallback(async () => {
     if (!activeRunId) return;
@@ -475,6 +572,7 @@ export function App() {
   const handleLogout = useCallback(async () => {
     try {
       await api.logout();
+      pendingCreatedRunIdRef.current = null;
       setActiveRunId(null);
       notify('info', t('app.loggedOut'));
       await queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
@@ -589,9 +687,11 @@ export function App() {
         activeView={activeView}
         locale={locale}
         javaInstall={effectiveJavaInstall}
+        gitInstall={effectiveGitInstall}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectRun={(rid, view) => {
+          pendingCreatedRunIdRef.current = null;
           setActiveRunId(rid);
           setActiveView(view);
         }}
@@ -630,6 +730,8 @@ export function App() {
             onOpenArtifacts={() => void handleOpenArtifactsFolder()}
             onOpenArtifactViewer={(name) => void handleOpenArtifact(name)}
             onOpenRework={(task) => handleOpenRework(task)}
+            onResumeRun={() => void handleResumeRun()}
+            resumingRun={resumingRun}
             onContributeWiki={() => void handleContributeWiki()}
             onOpenCancel={() => setCancelOpen(true)}
             onOpenSupervisor={(task) => {
@@ -701,17 +803,44 @@ export function App() {
             capabilities={capabilities}
             draft={launchpadDraft}
             javaInstall={effectiveJavaInstall}
+            gitInstall={effectiveGitInstall}
             onUpdateDraft={(patch) => setLaunchpadDraft((prev) => ({ ...prev, ...patch }))}
             onRunCreated={(newId, initialRun) => {
+              pendingCreatedRunIdRef.current = newId;
               if (initialRun) {
                 queryClient.setQueryData(['run', newId, locale], initialRun);
               }
+              queryClient.setQueryData<BootstrapResponse | undefined>(
+                ['bootstrap', locale],
+                (prev) => {
+                  if (!prev) return prev;
+                  const existing = prev.recent_runs ?? [];
+                  if (existing.some((r) => r.id === newId)) return prev;
+                  const nowSec = initialRun?.observed_at ?? Date.now() / 1000;
+                  const optimisticSummary: RunSummary = {
+                    id: newId,
+                    project_name: initialRun?.project_name || newId,
+                    status: initialRun?.status || 'preparing',
+                    source_minecraft: initialRun?.request?.source_minecraft ?? null,
+                    target_minecraft: initialRun?.request?.target_minecraft ?? null,
+                    source_loader: initialRun?.request?.source_loader ?? null,
+                    target_loader: initialRun?.request?.target_loader ?? null,
+                    branch: initialRun?.workspace_branch ?? null,
+                    created_at: nowSec,
+                    updated_at: nowSec,
+                  };
+                  return {
+                    ...prev,
+                    recent_runs: [optimisticSummary, ...existing],
+                  };
+                },
+              );
               setLaunchpadDraft(
                 createInitialLaunchpadDraft(bootstrap?.defaults?.default_workspace_mode ?? 'git_worktree'),
               );
               setActiveRunId(newId);
               setActiveView('workbench');
-              void refreshAll();
+              void refreshAll(newId);
             }}
             onOpenEnvironmentSettings={() => {
               setSettingsTab('environment');
@@ -732,6 +861,11 @@ export function App() {
               setJavaInstallOverride(next);
               queryClient.setQueryData(['java-install-status', locale], next);
             }}
+            gitInstall={effectiveGitInstall}
+            onGitInstallChange={(next) => {
+              setGitInstallOverride(next);
+              queryClient.setQueryData(['git-install-status', locale], next);
+            }}
             activeTab={settingsTab}
             onChangeTab={setSettingsTab}
             onSetLocale={(lang) => void handleSetLocale(lang)}
@@ -750,6 +884,9 @@ export function App() {
           run={activeRun}
           initialTargetIds={reworkInitialTargets}
           initialInstructions={reworkInitialInstructions}
+          initialResumeOnly={reworkInitialResumeOnly}
+          billing={bootstrap?.billing ?? null}
+          defaults={bootstrap?.defaults ?? null}
           onSubmitted={() => void refreshAll()}
           onNotify={notify}
         />

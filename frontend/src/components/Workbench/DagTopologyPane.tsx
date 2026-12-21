@@ -16,33 +16,22 @@ import {
   buildDagLayout,
   type FoundryFlowNode,
 } from '../../lib/dagLayout';
-import { isFaultState, type WorkbenchTask } from '../../lib/stageMap';
+import { StatusMark, statusColor, taskSurface } from './StatusMark';
+import { type WorkbenchTask } from '../../lib/stageMap';
 import { cn } from '../ui/Primitives';
 
 function FoundryTaskNode({ data }: NodeProps<FoundryFlowNode>) {
   const { t } = useTranslation();
   const { task, selected } = data;
-  const fault = isFaultState(task.state);
-  const running = task.state === 'running';
   const done = task.state === 'completed';
-  const statusText = t(`status.${task.state}`, { defaultValue: task.state });
+  const statusText = t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
 
   return (
     <div
       style={{ width: DAG_NODE_WIDTH, minHeight: DAG_NODE_HEIGHT }}
       className={cn(
         'rounded-[6px] border px-3 py-2.5 text-left transition-colors duration-150 select-none',
-        fault
-          ? selected
-            ? 'border-oxide bg-oxide-tint ring-1 ring-oxide'
-            : 'border-oxide-rule bg-oxide-tint'
-          : running
-            ? selected
-              ? 'border-patina bg-patina-tint ring-1 ring-patina'
-              : 'border-patina-rule bg-patina-tint'
-            : selected
-              ? 'border-patina bg-elevated'
-              : 'border-rule bg-bench',
+        taskSurface(task.state, selected),
       )}
     >
       <Handle
@@ -51,10 +40,11 @@ function FoundryTaskNode({ data }: NodeProps<FoundryFlowNode>) {
         className="!h-2 !w-2 !border-rule !bg-rule-strong"
       />
       <div className="flex items-start justify-between gap-2">
+        <StatusMark state={task.state} />
         <span
           className={cn(
-            'text-[12.5px] font-semibold truncate',
-            done ? 'text-ink-secondary' : 'text-ink-primary',
+            'text-[12.5px] font-semibold flex-1 truncate',
+            done ? 'text-ink-secondary' : task.state === 'pending' ? 'text-ink-muted' : 'text-ink-primary',
           )}
         >
           {task.label}
@@ -62,15 +52,14 @@ function FoundryTaskNode({ data }: NodeProps<FoundryFlowNode>) {
         <span
           className={cn(
             'shrink-0 text-[11px] font-medium',
-            fault && 'text-oxide',
-            running && 'text-patina',
-            !fault && !running && 'text-ink-muted',
+            statusColor(task.state),
           )}
         >
           {statusText}
         </span>
       </div>
       <div className="mt-1.5 text-[11px] text-ink-muted truncate">
+        {task.errorCode && <span className={statusColor(task.state)}>{task.errorCode} · </span>}
         {task.detail || task.stageId}
       </div>
       <Handle
@@ -85,6 +74,7 @@ function FoundryTaskNode({ data }: NodeProps<FoundryFlowNode>) {
 const DAG_CSS_VAR_COLORS = {
   running: 'var(--accent-patina)',
   fault: 'var(--signal-oxide)',
+  waiting: 'var(--boundary-brass)',
   defaultEdge: 'var(--border-strong)',
 };
 
@@ -143,7 +133,7 @@ function DagCanvasInner({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-4 py-2 text-[11.5px] shrink-0">
         <div className="flex flex-wrap items-center gap-3.5 text-ink-secondary">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-ink-done" />
+            <StatusMark state="completed" />
             {t('dag.legendDone')}
           </span>
           <span className="inline-flex items-center gap-1.5">
@@ -151,8 +141,12 @@ function DagCanvasInner({
             {t('dag.legendRunning')}
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-oxide" />
+            <StatusMark state="blocked" />
             {t('dag.legendBlocked')}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <StatusMark state="failed" />
+            {t('status.failed')}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-full border border-ink-muted" />

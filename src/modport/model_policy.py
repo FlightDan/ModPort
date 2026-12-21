@@ -18,7 +18,7 @@ DEFAULT_CONTEXT_POLICY = {
     "compaction": {"mode": "native", "reserved_tokens": 20000},
 }
 ROLE_STAGES = {
-    "planner": frozenset({"architect", "skill_diff"}),
+    "planner": frozenset({"architect", "skill_diff", "environment_repair"}),
     "coder": frozenset({"coder", "probe_adapter"}),
     "supervisor": frozenset({"supervisor"}),
     "contract_review": frozenset({"code_review", "skill_review"}),

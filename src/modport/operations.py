@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+import json
 import math
 from pathlib import Path
 import re
@@ -17,6 +18,11 @@ import uuid
 import warnings
 
 from dispatcher_sdk import BudgetSpec
+from dispatcher_sdk.workflows._run_lease import (
+    LeaseLostError,
+    _ACTIVE_OWNERS as _SDK_ACTIVE_OWNERS,
+    _ACTIVE_OWNERS_LOCK as _SDK_ACTIVE_OWNERS_LOCK,
+)
 
 from .agent_runtime import AgentRuntimeContext, bind_agent_runtime_context, build_agent_app
 from .contracts import FORMAT_VERSION, json_copy
@@ -30,16 +36,26 @@ from .execution_budget import (
     unlimited_budget_from_env,
 )
 from .lifecycle import (
-    breaker_open, decode_crash_tracker, restore_run_config, cancel_run, import_research as lifecycle_import_research, read_business_progress_key_readonly,
-    read_driver_observation_readonly, read_run_config_readonly, recover_run as lifecycle_recover_run,
-    reopen_run as lifecycle_reopen_run, watchdog_recover as lifecycle_watchdog_recover,
+    breaker_open, compute_time_budget_state, decode_crash_tracker, effective_run_budget,
+    is_budget_exhausted_error, pause_run_time_budget, restore_run_config,
+    resume_run_time_budget_on_driver_start, cancel_run, import_research as lifecycle_import_research,
+    read_business_progress_key_readonly, read_driver_observation_readonly, read_run_config_readonly,
+    recover_run as lifecycle_recover_run, reopen_run as lifecycle_reopen_run,
+    watchdog_recover as lifecycle_watchdog_recover,
 )
 from .memory_admission import MemoryPolicy, host_memory_snapshot
 from .model_policy import load_model_config, validate_model_config
 from .models import MigrationRequest
 from .native_projection import ASSIGNMENT_BASE, inspect_work_availability_readonly, read_run_snapshot_readonly
 from .runner import DriverLease, DriverLeaseError
-from .sdk_compat import COMPATIBLE_RUN_SDK_VERSIONS, SDK_VERSION, inspect_runtime, require_compatible_storage, sdk_state_db_path
+from .sdk_compat import (
+    COMPATIBLE_RUN_SDK_VERSIONS,
+    SDK_VERSION,
+    inspect_runtime,
+    require_compatible_storage,
+    sdk_state_db_path,
+    sdk_state_dir,
+)
 from .sdk_workflows import build_supervised_workflow, modport_migration_workflow, open_modport_workflow_engine
 from .storage_budget import check_storage_budget
 from .triad_contracts import AGENT_ROLES
@@ -51,9 +67,54 @@ EXECUTION_TERMINAL = TERMINAL | {"timed_out", "dead"}
 _CONTINUATION_MUTABLE_HEADER_KEYS = frozenset({
     "model_policy", "watchdog_policy", "registry_revision", "sdk_identity",
     "continuation", "target_runtime_selection", "header_sha256", "generation", "deadline_epoch",
+    "budget_policy", "paused_remaining_seconds", "paused_at", "paused_idle_seconds",
 })
 _ACTIVE_ENGINES_LOCK = threading.Lock()
 _ACTIVE_ENGINES: dict[Path, Any] = {}
+
+
+def _abort_engine_run_on_lease_loss(active_engine: Any, run_id: str) -> None:
+    if active_engine is None:
+        return
+    with getattr(active_engine, "_lock", nullcontext()):
+        for ev in (getattr(active_engine, "_run_cancel_events", None) or {}).get(run_id, ()):
+            ev.set()
+    db = getattr(active_engine, "db", None)
+    db_url = getattr(getattr(db, "target", None), "url", None)
+    with _SDK_ACTIVE_OWNERS_LOCK:
+        for sdk_lease in _SDK_ACTIVE_OWNERS.values():
+            if sdk_lease.run_id == run_id and (db_url is None or sdk_lease.database_url == db_url):
+                sdk_lease.cancel_event.set()
+
+
+def _gc_succeeded_run_blobs(root: Path) -> int:
+    from dispatcher_sdk import BlobStore, DatabaseManager, WorkspaceBusyError
+    from dispatcher_sdk.workflows import WorkflowStore
+    from dispatcher_sdk.workflows._store_control import artifact_digests
+
+    state_dir = sdk_state_dir(root)
+    blobs_dir = state_dir / ".sdk" / "blobs"
+    if not blobs_dir.is_dir():
+        return 0
+    blobs = BlobStore(blobs_dir)
+    db = DatabaseManager(state_dir, enable_dbos=False)
+    try:
+        store = WorkflowStore(db)
+        with blobs.offline_maintenance():
+            live = set(store.live_blob_digests())
+            for path in (state_dir / ".sdk" / "settlements").glob("*.json"):
+                try:
+                    live.update(artifact_digests(json.loads(path.read_bytes())))
+                except (FileNotFoundError, ValueError):
+                    pass
+            return int(blobs.gc(live))
+    except WorkspaceBusyError:
+        return 0
+    except OSError as exc:
+        warnings.warn(f"blob garbage collection encountered OS error in {root}: {exc}", RuntimeWarning)
+        return 0
+    finally:
+        db.close()
 
 
 class LegacyRunError(ValueError):
@@ -137,9 +198,14 @@ def _deployment_revision() -> str:
     return digest({"schema": "modport-native-workflow.v2", "sdk": SDK_VERSION, "workflow": WORKFLOW_VERSION})
 
 
-def _budget_spec_from_header(header: Mapping[str, Any], *, now: float, deadline: float | None) -> BudgetSpec:
-    req = header.get("request") if isinstance(header.get("request"), Mapping) else {}
-    budget = req.get("budget") if isinstance(req.get("budget"), Mapping) else {}
+def _budget_spec_from_header(
+    header: Mapping[str, Any],
+    *,
+    now: float,
+    deadline: float | None,
+    run_cfg: Mapping[str, Any] | None = None,
+) -> BudgetSpec:
+    budget = effective_run_budget(header, run_cfg)
     max_assign, max_tok = budget.get("max_agent_assignments"), budget.get("max_tokens")
     return BudgetSpec(
         seconds=None if deadline is None else max(0.0, float(deadline - now)),
@@ -167,15 +233,32 @@ class MigrationOperations:
         self.memory_probe = memory_probe or host_memory_snapshot
         self.memory_policy = memory_policy or MemoryPolicy.from_env()
 
-    def _effective_deadline(self, header: Mapping[str, Any], app: Mapping[str, Any] | None = None) -> float | None:
-        limits = [v for v in ((app or {}).get("effective_deadline"), header.get("deadline_epoch")) if type(v) in (int, float)]
+    def _effective_deadline(
+        self,
+        header: Mapping[str, Any],
+        app: Mapping[str, Any] | None = None,
+        *,
+        run_cfg: Mapping[str, Any] | None = None,
+    ) -> float | None:
+        cfg = run_cfg or {}
+        eff_budget = effective_run_budget(header, cfg)
+        if (
+            eff_budget.get("max_seconds") is None
+            or ("deadline_epoch" in cfg and cfg["deadline_epoch"] is None)
+            or ("deadline_epoch" not in cfg and "deadline_epoch" in header and header.get("deadline_epoch") is None)
+        ):
+            return None
+        saved_rem = cfg.get("paused_remaining_seconds") if "paused_remaining_seconds" in cfg else (
+            header.get("paused_remaining_seconds") if "deadline_epoch" not in cfg else None
+        )
+        if type(saved_rem) in (int, float) and math.isfinite(saved_rem):
+            return float(self.clock()) + max(0.0, float(saved_rem))
+        cfg_dl = cfg.get("deadline_epoch") if "deadline_epoch" in cfg else header.get("deadline_epoch")
+        limits = [v for v in ((app or {}).get("effective_deadline"), cfg_dl) if type(v) in (int, float) and math.isfinite(v)]
         if limits:
             return float(min(limits))
-        max_seconds = ((header.get("request") or {}).get("budget") or {}).get("max_seconds")
-        if max_seconds is None or ("deadline_epoch" in header and header.get("deadline_epoch") is None):
-            return None
         started_at = float(header.get("started_at") or self.clock())
-        return started_at + float(int(max_seconds))
+        return started_at + float(int(eff_budget["max_seconds"]))
 
     @staticmethod
     def _header(root: Path, run_id: str) -> dict[str, Any]:
@@ -423,13 +506,14 @@ class MigrationOperations:
             return MigrationRun(run.run_id, root, initial_snap)
 
         run_cfg = read_run_config_readonly(root, run.run_id)
-        deadline = self._effective_deadline(header, initial_snap.get("application_state"))
+        deadline = self._effective_deadline(header, initial_snap.get("application_state"), run_cfg=run_cfg)
+        eff_budget = effective_run_budget(header, run_cfg)
         eff_models = run_cfg.get("model_policy") or header.get("model_policy")
         eff_rt_sel = run_cfg.get("target_runtime_selection") or header.get("target_runtime_selection")
         max_coders = int((header.get("request") or {}).get("max_parallel_coders", 3) or 3)
         handler_map = dict(self.handlers) if isinstance(self.handlers, Mapping) else None
         need_app = self.agent_app is not None or self.model_client is not None or handler_map is None or any(r not in handler_map for r in AGENT_ROLES)
-        unlimited = is_unlimited_budget((header.get("request") or {}).get("budget"))
+        unlimited = is_unlimited_budget(eff_budget)
         owned_app = (
             build_agent_app(root, model_client=self.model_client, model_policy=eff_models,
                             deadline_epoch=deadline, runtime_selection=eff_rt_sel,
@@ -440,16 +524,15 @@ class MigrationOperations:
         rt_ctx = AgentRuntimeContext(run_dir=root, deadline_epoch=deadline, runtime_selection=eff_rt_sel, model_policy=eff_models)
         engine: Any = None
         stop_monitor = threading.Event()
+        lease_lost = threading.Event()
         monitor_thread: threading.Thread | None = None
         lease_errors: list[DriverLeaseError] = []
 
         def _signal_driver_lease_loss(exc: DriverLeaseError) -> None:
-            lease_errors.append(exc)
-            stop_monitor.set()
-            if engine is not None:
-                with getattr(engine, "_lock", nullcontext()):
-                    for ev in (getattr(engine, "_run_cancel_events", None) or {}).get(run.run_id, ()):
-                        ev.set()
+            if not lease_errors:
+                lease_errors.append(exc)
+            lease_lost.set()
+            _abort_engine_run_on_lease_loss(engine, run.run_id)
 
         def publish_live() -> None:
             try:
@@ -464,22 +547,63 @@ class MigrationOperations:
 
         def _monitor_loop() -> None:
             interval = max(0.25, min(2.0, float(poll_interval or 1.0) if poll_interval >= 0.25 else 1.0))
-            while not stop_monitor.wait(interval):
+            while not stop_monitor.wait(0.02 if lease_lost.is_set() else interval):
+                if lease_lost.is_set():
+                    _abort_engine_run_on_lease_loss(engine, run.run_id)
+                    continue
                 try:
                     publish_live()
                 except DriverLeaseError as exc:
                     _signal_driver_lease_loss(exc)
-                    return
                 except Exception:
                     pass
 
+        run_succeeded = False
         try:
             engine = open_modport_workflow_engine(root, handlers=handler_map, agent_app=eff_app, max_workers=max(4, max_coders + 2), enable_dbos=False)
+            orig_lock_run = engine.store.lock_run
+            orig_get_ticket = engine.store.get_ticket
+
+            def _assert_driver_lease_healthy(target_run_id: str) -> None:
+                if target_run_id != run.run_id:
+                    return
+                if lease_lost.is_set():
+                    _abort_engine_run_on_lease_loss(engine, run.run_id)
+                    raise LeaseLostError(f"driver lease lost for {target_run_id!r}")
+                try:
+                    driver.check_health()
+                except DriverLeaseError as exc:
+                    _signal_driver_lease_loss(exc)
+                    raise LeaseLostError(f"driver lease lost for {target_run_id!r}") from exc
+
+            def _guarded_lock_run(conn: Any, target_run_id: str, *, control: bool = False) -> Any:
+                if not control:
+                    _assert_driver_lease_healthy(target_run_id)
+                return orig_lock_run(conn, target_run_id, control=control)
+
+            def _guarded_get_ticket(target_run_id: str, ticket_id: str) -> dict[str, Any] | None:
+                if engine.store.current_driver_epoch(target_run_id) > 0:
+                    _assert_driver_lease_healthy(target_run_id)
+                return orig_get_ticket(target_run_id, ticket_id)
+
+            engine.store.lock_run = _guarded_lock_run
+            engine.store.get_ticket = _guarded_get_ticket
             with _ACTIVE_ENGINES_LOCK:
                 _ACTIVE_ENGINES[root] = engine
-            if not engine.has_run_budget(run.run_id):
-                now = float(self.clock())
-                engine.configure_run_budget(run.run_id, _budget_spec_from_header(header, now=now, deadline=deadline), now=now)
+            if type(run_cfg.get("paused_remaining_seconds")) in (int, float) and math.isfinite(run_cfg["paused_remaining_seconds"]):
+                resumed_dl = resume_run_time_budget_on_driver_start(engine.store, root, run.run_id, header, now=float(self.clock()))
+                if resumed_dl is not None:
+                    deadline = resumed_dl
+                    run_cfg = read_run_config_readonly(root, run.run_id)
+                    header = self._header(root, run.run_id)
+            now = float(self.clock())
+            engine.configure_run_budget(
+                run.run_id,
+                _budget_spec_from_header(header, now=now, deadline=deadline, run_cfg=run_cfg),
+                now=now,
+                replace_limits=True,
+                deadline=deadline,
+            )
             atomic_json(root / "artifacts" / "sdk-observation-binding.json", {"schema_version": 1, "run_id": run.run_id, "updated_at": float(self.clock())})
             monitor_thread = threading.Thread(target=_monitor_loop, name=f"modport-wf-pub-{run.run_id[:20]}", daemon=True)
             monitor_thread.start()
@@ -493,16 +617,38 @@ class MigrationOperations:
                     and header_matches_sdk_input(stored_req, header, generation=int(initial_snap.get("generation", 0) or 0)))
                 else build_native_request_envelope(header)
             )
-            with bind_agent_runtime_context(rt_ctx):
-                engine.run(wf_def, envelope, run_id=run.run_id, raise_on_park=False)
             if lease_errors:
                 raise lease_errors[0]
             driver.check_health()
             try:
-                if (engine.store.get_run(run.run_id) or {}).get("status") == "succeeded":
-                    engine.blobs.gc(engine.store.live_blob_digests())
-            except Exception:
-                pass
+                with bind_agent_runtime_context(rt_ctx):
+                    engine.run(wf_def, envelope, run_id=run.run_id, raise_on_park=False)
+            except LeaseLostError as exc:
+                if lease_errors:
+                    raise lease_errors[0] from exc
+                raise
+            if lease_errors:
+                raise lease_errors[0]
+            driver.check_health()
+            cur_run = engine.store.get_run(run.run_id) or {}
+            run_status_after = str(cur_run.get("status") or "")
+            run_succeeded = run_status_after == "succeeded"
+            if (
+                deadline is not None
+                and run_status_after in {"parked_action_required", "waiting", "cancelled", "failed"}
+                and not is_budget_exhausted_error(cur_run.get("error"))
+            ):
+                stop_now = float(self.clock())
+                if stop_now < float(deadline):
+                    pause_run_time_budget(
+                        engine.store,
+                        root,
+                        run.run_id,
+                        header,
+                        remaining_seconds=float(deadline) - stop_now,
+                        now=stop_now,
+                    )
+                    header = self._header(root, run.run_id)
         finally:
             stop_monitor.set()
             if monitor_thread is not None and monitor_thread.is_alive():
@@ -514,6 +660,9 @@ class MigrationOperations:
                 engine.close()
             if owned_app is not None and callable(getattr(owned_app, "close", None)):
                 owned_app.close()
+
+        if run_succeeded:
+            _gc_succeeded_run_blobs(root)
 
         final_state = read_run_snapshot_readonly(root, run.run_id)
         publish_snapshot_safely(header, final_state, force=True)
@@ -528,9 +677,8 @@ class MigrationOperations:
     def watchdog_recover(self, run_dir: str | Path, run_id: str) -> dict[str, Any]:
         root = Path(run_dir).resolve()
         header = self._header(root, run_id)
-        run_cfg = read_run_config_readonly(root, run_id)
-        dl = run_cfg.get("deadline_epoch") if "deadline_epoch" in run_cfg else header.get("deadline_epoch")
-        deadline_exhausted = isinstance(dl, (int, float)) and not isinstance(dl, bool) and float(self.clock()) >= float(dl)
+        tstate = compute_time_budget_state(root, run_id, header, now=float(self.clock()))
+        deadline_exhausted = bool(tstate["exhausted"])
         if deadline_exhausted or read_sdk_token_budget_readonly(root, run_id).get("exhausted"):
             return {"status": "terminal", "reason": "original_budget_exhausted", "run_id": run_id}
         wd_path = root / "desktop-watchdog-state.json"

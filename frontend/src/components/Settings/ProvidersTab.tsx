@@ -11,6 +11,13 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { api } from '../../api/client';
 import type { ProviderModelSpec, ProviderSpec } from '../../api/types';
+import {
+  type DiscoveredModelsCache,
+  getCachedDiscoveredModels,
+  loadDiscoveredModelsCache,
+  normalizeProviderBaseUrl,
+  saveDiscoveredModelsCache,
+} from '../../lib/discoveredModelsCache';
 import { formatInteger } from '../../lib/format';
 import { Button, Input, Select, StatusPill, Switch, cn } from '../ui/Primitives';
 
@@ -86,7 +93,7 @@ function useAnchoredPopover({
   open: boolean;
   anchorRef: React.RefObject<HTMLElement | null>;
   popoverRef: React.RefObject<HTMLElement | null>;
-  onClose: () => void;
+  onClose: (reason?: 'outside' | 'escape') => void;
   minWidth: number;
   maxWidth: number;
   estimatedHeight: number;
@@ -132,12 +139,12 @@ function useAnchoredPopover({
       const target = ev.target as Node | null;
       if (!target) return;
       if (anchorRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
-      onClose();
+      onClose('outside');
     };
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         ev.stopPropagation();
-        onClose();
+        onClose('escape');
       }
     };
     document.addEventListener('pointerdown', handlePointerDown, true);
@@ -272,79 +279,235 @@ function ModelIdCombobox({
   const [activeIdx, setActiveIdx] = useState(0);
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const openRef = useRef(open);
+  const queryRef = useRef(query);
+  const discoveredModelsRef = useRef(discoveredModels);
+  const onChangeRef = useRef(onChange);
+  const prevDiscoveredCountRef = useRef(discoveredModels.length);
 
-  const close = useCallback(() => setOpen(false), []);
-  const pos = useAnchoredPopover({
-    open,
-    anchorRef,
-    popoverRef,
-    onClose: close,
-    minWidth: 300,
-    maxWidth: 420,
-    estimatedHeight: 310,
-  });
+  openRef.current = open;
+  queryRef.current = query;
+  discoveredModelsRef.current = discoveredModels;
+  onChangeRef.current = onChange;
+
+  const isSearchMode = open && discoveredModels.length > 0;
+  const trimmedQuery = query.trim();
 
   const existingSet = useMemo(() => new Set(existingModelIds), [existingModelIds]);
 
   const filteredModels = useMemo(() => {
-    const tokens = query
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
+    const rawLower = query.trim().toLowerCase();
+    const tokens = rawLower.split(/\s+/).filter(Boolean);
     if (tokens.length === 0) return discoveredModels;
-    return discoveredModels.filter((mid) => {
+    const matched = discoveredModels.filter((mid) => {
       const lower = mid.toLowerCase();
       return tokens.every((tok) => lower.includes(tok));
     });
+    return matched.sort((a, b) => {
+      const al = a.toLowerCase();
+      const bl = b.toLowerCase();
+      const aRank = al === rawLower ? 0 : al.startsWith(rawLower) ? 1 : 2;
+      const bRank = bl === rawLower ? 0 : bl.startsWith(rawLower) ? 1 : 2;
+      if (aRank !== bRank) return aRank - bRank;
+      return al.localeCompare(bl);
+    });
   }, [discoveredModels, query]);
+
+  const filteredModelsRef = useRef(filteredModels);
+  filteredModelsRef.current = filteredModels;
 
   const visibleModels = useMemo(
     () => filteredModels.slice(0, MAX_VISIBLE_MODEL_RESULTS),
     [filteredModels],
   );
 
-  useEffect(() => {
-    if (!open) return;
+  const canUseCustomQuery =
+    isSearchMode &&
+    trimmedQuery.length > 0 &&
+    !/\s/.test(trimmedQuery) &&
+    !discoveredModels.includes(trimmedQuery);
+
+  const openDropdown = useCallback(() => {
+    if (openRef.current) return;
+    openRef.current = true;
+    setOpen(true);
     setQuery('');
     setActiveIdx(0);
-    window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-    });
-  }, [open]);
+  }, []);
+
+  const cancelAndClose = useCallback(() => {
+    openRef.current = false;
+    setOpen(false);
+    setQuery('');
+  }, []);
+
+  const closeWithCommit = useCallback(() => {
+    if (openRef.current && discoveredModelsRef.current.length > 0) {
+      const trimmed = queryRef.current.trim();
+      if (trimmed && !/\s/.test(trimmed)) {
+        if (
+          discoveredModelsRef.current.includes(trimmed) ||
+          filteredModelsRef.current.length === 0
+        ) {
+          onChangeRef.current(trimmed);
+        }
+      }
+    }
+    openRef.current = false;
+    setOpen(false);
+    setQuery('');
+  }, []);
+
+  const handlePopoverClose = useCallback(
+    (reason?: 'outside' | 'escape') => {
+      if (reason === 'escape') {
+        cancelAndClose();
+      } else {
+        closeWithCommit();
+      }
+    },
+    [cancelAndClose, closeWithCommit],
+  );
+
+  const pos = useAnchoredPopover({
+    open,
+    anchorRef,
+    popoverRef,
+    onClose: handlePopoverClose,
+    minWidth: 300,
+    maxWidth: 420,
+    estimatedHeight: 310,
+  });
+
+  useEffect(() => {
+    const prevCount = prevDiscoveredCountRef.current;
+    prevDiscoveredCountRef.current = discoveredModels.length;
+    if (open && prevCount === 0 && discoveredModels.length > 0) {
+      setQuery('');
+      setActiveIdx(0);
+      window.requestAnimationFrame(() => {
+        inputRef.current?.focus();
+      });
+    }
+  }, [discoveredModels.length, open]);
 
   useEffect(() => {
     setActiveIdx(0);
   }, [query, discoveredModels]);
 
-  const selectModel = useCallback(
-    (mid: string) => {
-      onChange(mid);
-      setOpen(false);
-    },
-    [onChange],
-  );
+  useEffect(() => {
+    if (!open || visibleModels.length === 0) return;
+    const el = optionRefs.current[activeIdx];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIdx, open, visibleModels.length]);
+
+  const selectModel = useCallback((mid: string) => {
+    onChangeRef.current(mid);
+    openRef.current = false;
+    setOpen(false);
+    setQuery('');
+  }, []);
 
   return (
     <div
       ref={anchorRef}
       className="flex h-7 w-full min-w-[190px] items-center rounded-[4px] border border-rule bg-canvas focus-within:border-patina transition-colors"
     >
+      {isSearchMode && <Search className="ml-2 h-3 w-3 shrink-0 text-patina" />}
       <input
+        ref={inputRef}
         type="text"
-        value={value}
+        role="combobox"
         aria-label={t('settings.modelId')}
-        onChange={(e) => onChange(e.target.value)}
-        className="h-full min-w-0 flex-1 bg-transparent px-2 font-mono text-[11.5px] text-ink-primary placeholder:text-ink-muted focus:outline-none"
+        aria-expanded={open}
+        aria-autocomplete="list"
+        value={isSearchMode ? query : value}
+        placeholder={isSearchMode ? t('settings.modelPickerSearchPlaceholder') : undefined}
+        onFocus={() => openDropdown()}
+        onClick={() => openDropdown()}
+        onChange={(e) => {
+          const nextVal = e.target.value;
+          if (isSearchMode) {
+            setQuery(nextVal);
+            return;
+          }
+          if (discoveredModels.length > 0) {
+            openRef.current = true;
+            setOpen(true);
+            setQuery(nextVal);
+            setActiveIdx(0);
+            return;
+          }
+          onChange(nextVal);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            if (!open) {
+              openDropdown();
+            } else if (visibleModels.length > 0) {
+              setActiveIdx((i) => Math.min(i + 1, visibleModels.length - 1));
+            }
+          } else if (e.key === 'ArrowUp') {
+            if (open && visibleModels.length > 0) {
+              e.preventDefault();
+              setActiveIdx((i) => Math.max(i - 1, 0));
+            }
+          } else if (e.key === 'Enter' && open && isSearchMode) {
+            e.preventDefault();
+            if (visibleModels[activeIdx]) {
+              selectModel(visibleModels[activeIdx]);
+            } else if (trimmedQuery && !/\s/.test(trimmedQuery)) {
+              selectModel(trimmedQuery);
+            }
+          } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelAndClose();
+          } else if (e.key === 'Tab' && open) {
+            closeWithCommit();
+          }
+        }}
+        className={cn(
+          'h-full min-w-0 flex-1 bg-transparent font-mono text-[11.5px] text-ink-primary placeholder:text-ink-muted focus:outline-none',
+          isSearchMode ? 'pl-1.5 pr-1' : 'px-2',
+        )}
       />
+      {isSearchMode && query && (
+        <button
+          type="button"
+          aria-label={t('app.close')}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            setQuery('');
+            inputRef.current?.focus();
+          }}
+          className="mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-ink-muted hover:bg-hover hover:text-ink-primary"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      )}
       <button
         type="button"
         aria-label={t('settings.modelPickerToggle')}
         aria-expanded={open}
         aria-haspopup="listbox"
         title={t('settings.modelPickerToggle')}
-        onClick={() => setOpen((prev) => !prev)}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => {
+          if (open) {
+            closeWithCommit();
+          } else {
+            openDropdown();
+            window.requestAnimationFrame(() => {
+              inputRef.current?.focus();
+            });
+          }
+        }}
         className={cn(
           'inline-flex h-full w-7 shrink-0 items-center justify-center border-l border-rule/80 text-ink-muted hover:bg-hover hover:text-ink-primary transition-colors',
           open && 'bg-hover text-ink-primary',
@@ -364,47 +527,6 @@ function ModelIdCombobox({
             style={pos.style}
             className="foundry-combobox-popover fixed z-50 flex flex-col overflow-hidden rounded-[6px] border border-rule-strong bg-bench text-ink-primary shadow-xl"
           >
-            {/* Search input */}
-            <div className="flex items-center gap-1.5 border-b border-rule bg-canvas/60 px-2.5 py-2">
-              <Search className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={query}
-                placeholder={t('settings.modelPickerSearchPlaceholder')}
-                aria-label={t('settings.modelPickerSearchPlaceholder')}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setActiveIdx((i) =>
-                      visibleModels.length ? Math.min(i + 1, visibleModels.length - 1) : 0,
-                    );
-                  } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setActiveIdx((i) => Math.max(i - 1, 0));
-                  } else if (e.key === 'Enter' && visibleModels[activeIdx]) {
-                    e.preventDefault();
-                    selectModel(visibleModels[activeIdx]);
-                  }
-                }}
-                className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-ink-primary placeholder:text-ink-muted focus:outline-none"
-              />
-              {query && (
-                <button
-                  type="button"
-                  aria-label={t('app.close')}
-                  onClick={() => {
-                    setQuery('');
-                    searchInputRef.current?.focus();
-                  }}
-                  className="inline-flex h-4 w-4 items-center justify-center rounded-[3px] text-ink-muted hover:bg-hover hover:text-ink-primary"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-
             {/* Model list / empty state */}
             {discoveredModels.length === 0 ? (
               <div className="flex flex-col items-start gap-2.5 px-3 py-3.5 text-[12px] text-ink-secondary">
@@ -418,6 +540,7 @@ function ModelIdCombobox({
                   size="sm"
                   variant="primary"
                   disabled={isReading}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => void onReadModels()}
                 >
                   <RefreshCw className={cn('h-3.5 w-3.5', isReading && 'animate-spin')} />
@@ -425,8 +548,20 @@ function ModelIdCombobox({
                 </Button>
               </div>
             ) : visibleModels.length === 0 ? (
-              <div className="px-3 py-4 text-[12px] text-ink-muted leading-relaxed">
-                {t('settings.modelPickerNoMatch', { query: query.trim() })}
+              <div className="flex flex-col items-start gap-2 px-3 py-3.5 text-[12px] text-ink-muted leading-relaxed">
+                <p className="m-0">{t('settings.modelPickerNoMatch', { query: trimmedQuery })}</p>
+                {canUseCustomQuery && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => selectModel(trimmedQuery)}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-[4px] border border-patina-rule bg-patina-tint px-2 py-1 font-mono text-[11.5px] text-patina hover:brightness-110 transition-colors"
+                  >
+                    <span className="truncate">
+                      {t('settings.modelPickerUseCustom', { id: trimmedQuery })}
+                    </span>
+                  </button>
+                )}
               </div>
             ) : (
               <div role="listbox" className="max-h-[240px] overflow-y-auto py-1">
@@ -437,9 +572,13 @@ function ModelIdCombobox({
                   return (
                     <button
                       key={mid}
+                      ref={(el) => {
+                        optionRefs.current[idx] = el;
+                      }}
                       type="button"
                       role="option"
                       aria-selected={isSelected}
+                      onMouseDown={(e) => e.preventDefault()}
                       onMouseEnter={() => setActiveIdx(idx)}
                       onClick={() => selectModel(mid)}
                       className={cn(
@@ -469,6 +608,18 @@ function ModelIdCombobox({
                     </button>
                   );
                 })}
+                {canUseCustomQuery && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => selectModel(trimmedQuery)}
+                    className="mt-1 flex w-full items-center gap-1.5 border-t border-rule/60 px-3 py-1.5 text-left font-mono text-[11.5px] text-patina hover:bg-hover transition-colors"
+                  >
+                    <span className="truncate">
+                      {t('settings.modelPickerUseCustom', { id: trimmedQuery })}
+                    </span>
+                  </button>
+                )}
                 {filteredModels.length > MAX_VISIBLE_MODEL_RESULTS && (
                   <div className="border-t border-rule/60 px-3 py-1.5 text-[11px] text-ink-muted">
                     {t('settings.modelPickerMoreHint', { limit: MAX_VISIBLE_MODEL_RESULTS })}
@@ -489,6 +640,7 @@ function ModelIdCombobox({
                 <button
                   type="button"
                   disabled={isReading}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => void onReadModels()}
                   className="inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink-primary disabled:opacity-50"
                 >
@@ -874,7 +1026,23 @@ export function ProvidersTab({
   const [editingModel, setEditingModel] = useState<{ pIdx: number; mIdx: number } | null>(null);
   const [probingMode, setProbingMode] = useState<Record<string, 'read' | 'test'>>({});
   const [probeResults, setProbeResults] = useState<Record<string, ProbeFeedback>>({});
-  const [discoveredModels, setDiscoveredModels] = useState<Record<string, string[]>>({});
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModelsCache>(() =>
+    loadDiscoveredModelsCache(),
+  );
+  const discoveredModelsRef = useRef(discoveredModels);
+  discoveredModelsRef.current = discoveredModels;
+
+  const updateDiscoveredModels = useCallback(
+    (updater: (prev: DiscoveredModelsCache) => DiscoveredModelsCache) => {
+      const prev = discoveredModelsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      discoveredModelsRef.current = next;
+      saveDiscoveredModelsCache(next);
+      setDiscoveredModels(next);
+    },
+    [],
+  );
 
   function updateProvider(pIdx: number, patch: Partial<ProviderSpec>, meta?: ProviderChangeMeta) {
     const prev = providers[pIdx];
@@ -899,7 +1067,7 @@ export function ProvidersTab({
           nextExpanded[nextId] = wasOpen;
           return nextExpanded;
         });
-        setDiscoveredModels((curr) => renameRecordKey(curr, prev.id, nextId));
+        updateDiscoveredModels((curr) => renameRecordKey(curr, prev.id, nextId));
         setProbeResults((curr) => renameRecordKey(curr, prev.id, nextId));
         setProbingMode((curr) => renameRecordKey(curr, prev.id, nextId));
       }
@@ -914,7 +1082,7 @@ export function ProvidersTab({
     if (providers.length <= 1) return;
     const removed = providers[pIdx];
     setEditingModel(null);
-    setDiscoveredModels((curr) => omitRecordKey(curr, removed.id));
+    updateDiscoveredModels((curr) => omitRecordKey(curr, removed.id));
     setProbeResults((curr) => omitRecordKey(curr, removed.id));
     setProbingMode((curr) => omitRecordKey(curr, removed.id));
     onChangeProviders(
@@ -989,6 +1157,8 @@ export function ProvidersTab({
     const p = providers[pIdx];
     if (!p || probingMode[p.id]) return;
     const pid = p.id;
+    const normalizedBaseUrl = normalizeProviderBaseUrl(p.base_url);
+    const apiType = p.api_type;
     setProbingMode((prev) => ({ ...prev, [pid]: mode }));
     try {
       const res = await api.probeProvider({
@@ -1000,7 +1170,14 @@ export function ProvidersTab({
       if (res.ok) {
         const foundModels = res.models ?? [];
         if (mode === 'read' || foundModels.length > 0) {
-          setDiscoveredModels((prev) => ({ ...prev, [pid]: foundModels }));
+          updateDiscoveredModels((prev) => ({
+            ...prev,
+            [pid]: {
+              baseUrl: normalizedBaseUrl,
+              apiType,
+              models: foundModels,
+            },
+          }));
         }
         if (mode === 'read') {
           setProbeResults((prev) => ({
@@ -1048,7 +1225,7 @@ export function ProvidersTab({
         const probe = probeResults[provider.id];
         const activeProbeMode = probingMode[provider.id];
         const isProbing = Boolean(activeProbeMode);
-        const discovered = discoveredModels[provider.id] ?? [];
+        const discovered = getCachedDiscoveredModels(discoveredModels, provider);
         return (
           <div
             key={`${provider.id}-${pIdx}`}

@@ -71,7 +71,7 @@ WEB_CAPABILITIES: dict[str, bool] = {
     "app_updates": False,
 }
 
-_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\\\|/)[^\s\"'，。；]+")
+_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\+|\\\\|/)[^\s\"'，。；]+")
 _SAFE_ARTIFACT_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/])(?:[A-Za-z]:\\\\|/(?:root|home|Users|tmp|var|etc|opt|mnt|srv|usr|private)/)[^\s\"'，。；,\}\]]+"
 )
@@ -271,7 +271,9 @@ def _normalize_stage_state(state: str) -> str:
         "succeeded": "completed",
         "completed": "completed",
         "running": "running",
-        "leased": "running",
+        "leased": "queued",
+        "launching": "running",
+        "waiting": "waiting",
         "queued": "queued",
         "pending_dispatch": "queued",
         "planned": "pending",
@@ -381,15 +383,17 @@ def signature_of_run_detail(detail: Mapping[str, Any]) -> tuple[Any, ...]:
         last_msg.get("thread_id") if isinstance(last_msg, Mapping) else None,
         last_msg.get("error_code") if isinstance(last_msg, Mapping) else None,
         len(last_msg.get("attachments") or ()) if isinstance(last_msg, Mapping) else 0,
-        len(live) if isinstance(live, list) else 0,
-        live[0].get("id") if isinstance(live, list) and live and isinstance(live[0], Mapping) else None,
-        live[0].get("state") if isinstance(live, list) and live and isinstance(live[0], Mapping) else None,
+        tuple((ev.get("id"), ev.get("state"), ev.get("updated_at"), ev.get("target_task_id"),
+               ev.get("decision_action"), ev.get("summary")) for ev in live if isinstance(ev, Mapping)),
         tuple(g.get("status") for g in gates if isinstance(g, Mapping)),
         len(delivery.get("jars") or ()),
         unblock.get("can_unblock"),
         unblock.get("block_kind"),
         driver.get("status"),
         driver.get("lease_held"),
+        driver.get("driver_identity"),
+        driver.get("worker_active"),
+        driver.get("stalled_without_worker"),
         bootstrap.get("active"),
         bootstrap.get("phase"),
         bootstrap.get("revision"),
@@ -439,6 +443,10 @@ class DesktopProjectionProvider:
         instructions: str | None = None,
         resume_only: bool = False,
         operation_id: str | None = None,
+        additional_seconds: int | None = None,
+        additional_tokens: int | None = None,
+        additional_agent_assignments: int | None = None,
+        unlimited_budget: bool | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"resume_only": resume_only}
         if target_ticket_ids is not None:
@@ -447,6 +455,14 @@ class DesktopProjectionProvider:
             payload["instructions"] = instructions
         if operation_id is not None:
             payload["operation_id"] = operation_id
+        if additional_seconds is not None:
+            payload["additional_seconds"] = additional_seconds
+        if additional_tokens is not None:
+            payload["additional_tokens"] = additional_tokens
+        if additional_agent_assignments is not None:
+            payload["additional_agent_assignments"] = additional_agent_assignments
+        if unlimited_budget is not None:
+            payload["unlimited_budget"] = unlimited_budget
         run_detail = self.application.request("POST", f"/api/runs/{run_id}/rework", payload)
         return {
             "ok": True,
@@ -571,11 +587,26 @@ class StandaloneProjectionProvider:
                 except Exception:
                     header = None
             if header is not None:
+                from ..lifecycle import compute_time_budget_state, effective_run_budget, read_run_config_readonly
+
                 req_raw = header.get("request") if isinstance(header.get("request"), Mapping) else {}
-                budget_raw = req_raw.get("budget") if isinstance(req_raw.get("budget"), Mapping) else {}
-                enriched["budget"]["max_seconds"] = budget_raw.get("max_seconds")
+                run_cfg = read_run_config_readonly(run_path, str(header.get("run_id") or ""))
+                eff_budget = effective_run_budget(header, run_cfg)
+                tstate = compute_time_budget_state(run_path, str(header.get("run_id") or ""), header)
+                enriched["budget"]["max_seconds"] = tstate["max_seconds"]
+                enriched["budget"]["remaining_seconds"] = (
+                    round(float(tstate["remaining_seconds"]), 1) if tstate["remaining_seconds"] is not None else None
+                )
                 if enriched["budget"].get("max_tokens") is None:
-                    enriched["budget"]["max_tokens"] = budget_raw.get("max_tokens")
+                    enriched["budget"]["max_tokens"] = eff_budget.get("max_tokens")
+                eff_max_tok = enriched["budget"].get("max_tokens")
+                enriched["budget"]["unlimited_budget"] = bool(tstate["unlimited"] and eff_max_tok is None)
+                enriched["budget"]["time_exhausted"] = bool(tstate["exhausted"])
+                enriched["budget"]["token_exhausted"] = bool(tok.get("exhausted"))
+                enriched["budget"]["exhausted"] = bool(tstate["exhausted"] or tok.get("exhausted"))
+                enriched["budget"]["deadline_paused"] = bool(tstate["paused"])
+                if enriched["status"] not in TERMINAL:
+                    enriched["elapsed_seconds"] = tstate["active_elapsed_seconds"]
                 for key in (
                     "mod_id",
                     "source_minecraft",
@@ -592,7 +623,7 @@ class StandaloneProjectionProvider:
                 ws_raw = req_raw.get("local_workspace") if isinstance(req_raw.get("local_workspace"), Mapping) else {}
                 if isinstance(ws_raw.get("branch"), str):
                     workspace_branch = _safe(ws_raw["branch"], 120)
-                raw_nodes, raw_events = _read_graph_and_live_readonly(run_path, str(header.get("run_id") or ""))
+                raw_nodes, raw_events = _read_graph_and_live_readonly(run_path, str(header.get("run_id") or ""), web=True)
                 for node in raw_nodes:
                     clean_node = dict(node)
                     clean_node["detail"] = _redact_artifact_paths(_safe(node.get("detail") or "", 1000))
@@ -617,7 +648,7 @@ class StandaloneProjectionProvider:
 
         runner_health = enriched.get("runner_health") if isinstance(enriched.get("runner_health"), Mapping) else {}
         watchdog_health = enriched.get("watchdog_health") if isinstance(enriched.get("watchdog_health"), Mapping) else {}
-        enriched["driver_health"] = {
+        enriched["driver_health"] = enriched.get("driver_health") or {
             "lease_held": runner_health.get("status") == "healthy",
             "status": str(runner_health.get("status") or "unknown"),
             "heartbeat_age_seconds": runner_health.get("heartbeat_age_seconds"),
@@ -634,6 +665,9 @@ class StandaloneProjectionProvider:
         enriched["workspace"] = None
         enriched["workspace_branch"] = workspace_branch
         return localize_run_display(enriched)
+
+    def read_invocation_detail(self, run_id: str, invocation_id: str) -> dict[str, Any]:
+        return self.store.read_invocation_detail(run_id, invocation_id)
 
     def read_artifact(self, run_id: str, filename: str) -> dict[str, Any]:
         if not self._is_real_store:
@@ -663,6 +697,10 @@ class StandaloneProjectionProvider:
         instructions: str | None = None,
         resume_only: bool = False,
         operation_id: str | None = None,
+        additional_seconds: int | None = None,
+        additional_tokens: int | None = None,
+        additional_agent_assignments: int | None = None,
+        unlimited_budget: bool | None = None,
     ) -> dict[str, Any]:
         return self.store.submit_rework(
             run_id,
@@ -670,4 +708,8 @@ class StandaloneProjectionProvider:
             instructions=instructions,
             resume_only=resume_only,
             operation_id=operation_id,
+            additional_seconds=additional_seconds,
+            additional_tokens=additional_tokens,
+            additional_agent_assignments=additional_agent_assignments,
+            unlimited_budget=unlimited_budget,
         )

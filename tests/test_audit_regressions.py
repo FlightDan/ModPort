@@ -19,7 +19,13 @@ from dispatcher_sdk.workflows import Decision
 from modport.artifact_verification import execute_artifact_verification
 from modport.build_environment import discover_package_jars
 from modport.continuation import continue_from_planner
-from modport.handlers import execute_client_smoke, execute_server_probe, execute_target_build, step_delivery
+from modport.handlers import (
+    execute_client_smoke,
+    execute_server_probe,
+    execute_target_build,
+    step_delivery,
+    step_target_verify,
+)
 from modport.manifest_alignment import align_manifests, extract_jar_manifest
 from modport.models import Budget, MigrationRequest
 from modport.native_projection import inspect_work_availability_readonly
@@ -312,6 +318,56 @@ class PackageEvidenceTests(unittest.TestCase):
                 build=built,
                 verify={"preflight_status": "passed"},
             )
+
+    def test_target_verify_rejects_missing_or_empty_manifest_alignment_report(self) -> None:
+        for idx, raw_report in enumerate((None, "{}", "[]", "{bad", b"\xff\xfecorrupt", '{"status":"failed"}')):
+            with TemporaryDirectory() as td:
+                root, sha = make_run_root(
+                    Path(td),
+                    run_id=f"align-gate-{idx}",
+                    files={
+                        "gradle.properties": "neo_version=21.1.77\n",
+                        "build.gradle": "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }\n",
+                    },
+                )
+                ctx = make_step_context(root, ticket_id="root/target_verify", role="target_verify", base_sha=sha)
+                in_report = ctx.workspace / ".modport/in/manifest-alignment-report.json"
+                if raw_report is not None:
+                    in_report.parent.mkdir(parents=True, exist_ok=True)
+                    if isinstance(raw_report, bytes):
+                        in_report.write_bytes(raw_report)
+                    else:
+                        in_report.write_text(raw_report, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "manifest_alignment_failed"):
+                    step_target_verify.fn(
+                        ctx,
+                        source={"workflow_mode": "migration"},
+                        env={"java_version": "17"},
+                        scope="compile_package",
+                    )
+                self.assertFalse((ctx.workspace / ".modport/out/manifest-alignment-report.json").exists())
+
+        with TemporaryDirectory() as td:
+            root, sha = make_run_root(
+                Path(td),
+                run_id="align-gate-ok",
+                files={
+                    "gradle.properties": "neo_version=21.1.77\n",
+                    "build.gradle": "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }\n",
+                },
+            )
+            ctx = make_step_context(root, ticket_id="root/target_verify", role="target_verify", base_sha=sha)
+            in_report = ctx.workspace / ".modport/in/manifest-alignment-report.json"
+            in_report.parent.mkdir(parents=True, exist_ok=True)
+            in_report.write_text('{"schema_version": 1, "status": "passed", "errors": []}', encoding="utf-8")
+            out = step_target_verify.fn(
+                ctx,
+                source={"workflow_mode": "migration"},
+                env={"java_version": "17"},
+                scope="compile_package",
+            )
+            self.assertEqual("passed", out["alignment_status"])
+            self.assertEqual("passed", json.loads((ctx.workspace / ".modport/out/manifest-alignment-report.json").read_text(encoding="utf-8"))["status"])
 
     def test_multi_module_companion_jar_alignment_and_primary_probe_selection(self) -> None:
         self.jar.unlink()

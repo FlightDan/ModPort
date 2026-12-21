@@ -1,3 +1,4 @@
+import { StatusMark, statusColor, taskSurface } from './StatusMark';
 import { Check, ChevronRight, Terminal, X } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -54,7 +55,10 @@ export function TaskListPane({
         );
 
   const runningCount = currentTasks.filter((tk) => tk.state === 'running').length;
-  const blockedCount = currentTasks.filter((tk) => isFaultState(tk.state)).length;
+  const blockedCount = currentTasks.filter((tk) => tk.state === 'blocked' && tk.displayState !== 'waiting').length;
+  const waitingCount = currentTasks.filter((tk) => tk.displayState === 'waiting').length;
+  const queuedCount = currentTasks.filter((tk) => tk.state === 'queued').length;
+  const failedCount = currentTasks.filter((tk) => tk.state === 'failed').length;
   const completedCount = currentTasks.filter((tk) => tk.state === 'completed').length;
 
   const roleUsage = (run.token_by_role ?? []).slice(0, 4);
@@ -76,17 +80,26 @@ export function TaskListPane({
               </span>
             )}
           </div>
-          <div className="flex items-center gap-3 text-[11.5px] font-medium tabular-nums">
+          <div className="flex flex-wrap items-center gap-3 text-[11.5px] font-medium tabular-nums">
             {runningCount > 0 && (
               <span className="text-patina">{t('workbench.runningCount', { count: runningCount })}</span>
             )}
+            {queuedCount > 0 && (
+              <span className="text-brass">{t('workbench.queuedCount', { count: queuedCount })}</span>
+            )}
+            {waitingCount > 0 && (
+              <span className="text-brass">{t('workbench.waitingCount', { count: waitingCount })}</span>
+            )}
+            {failedCount > 0 && (
+              <span className="text-oxide">{t('workbench.failedCount', { count: failedCount })}</span>
+            )}
             {blockedCount > 0 && (
-              <span className="text-oxide">{t('workbench.blockedCount', { count: blockedCount })}</span>
+              <span className="text-brass">{t('workbench.blockedCount', { count: blockedCount })}</span>
             )}
             {completedCount > 0 && (
-              <span className="text-ink-muted">{t('workbench.completedCount', { count: completedCount })}</span>
+              <span className="text-patina">{t('workbench.completedCount', { count: completedCount })}</span>
             )}
-            {runningCount === 0 && blockedCount === 0 && completedCount === 0 && (
+            {runningCount === 0 && waitingCount === 0 && queuedCount === 0 && failedCount === 0 && blockedCount === 0 && completedCount === 0 && (
               <span className="text-ink-muted">{t('workbench.taskCount', { count: currentTasks.length })}</span>
             )}
           </div>
@@ -103,7 +116,7 @@ export function TaskListPane({
               const fault = isFaultState(task.state);
               const running = task.state === 'running';
               const done = task.state === 'completed';
-              const statusText = t(`status.${task.state}`, { defaultValue: task.state });
+              const statusText = t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
 
               return (
                 <button
@@ -112,34 +125,16 @@ export function TaskListPane({
                   onClick={() => onSelectTask(task.id)}
                   className={cn(
                     'w-full rounded-[6px] border px-4 py-3 text-left transition-colors duration-150',
-                    fault
-                      ? selected
-                        ? 'border-oxide bg-oxide-tint'
-                        : 'border-oxide-rule bg-oxide-tint/85 hover:border-oxide'
-                      : running
-                        ? selected
-                          ? 'border-patina bg-patina-tint'
-                          : 'border-patina-rule bg-patina-tint/80 hover:border-patina'
-                        : selected
-                          ? 'border-rule-strong bg-elevated'
-                          : 'border-rule bg-bench hover:border-rule-strong hover:bg-elevated/70',
+                    taskSurface(task.state, selected),
                   )}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={cn(
-                          'h-1.5 w-1.5 shrink-0 rounded-full',
-                          fault && 'bg-oxide',
-                          running && 'bg-patina status-dot-running',
-                          done && 'bg-ink-done',
-                          !fault && !running && !done && 'bg-ink-muted',
-                        )}
-                      />
+                      <StatusMark state={task.state} />
                       <span
                         className={cn(
                           'text-[13px] font-semibold truncate',
-                          done ? 'text-ink-secondary' : 'text-ink-primary',
+                          done ? 'text-ink-secondary' : task.state === 'pending' ? 'text-ink-muted' : 'text-ink-primary',
                         )}
                       >
                         {task.label}
@@ -148,9 +143,7 @@ export function TaskListPane({
                     <span
                       className={cn(
                         'shrink-0 text-[11.5px] font-medium',
-                        fault && 'text-oxide',
-                        running && 'text-patina',
-                        !fault && !running && 'text-ink-muted',
+                        statusColor(task.state),
                       )}
                     >
                       {statusText}
@@ -169,8 +162,8 @@ export function TaskListPane({
                             (run.bootstrap?.steps && run.bootstrap.steps.length > 0
                               ? run.bootstrap.steps
                               : ([
-                                  { id: 'validate', state: 'completed' },
-                                  { id: 'workspace', state: 'running' },
+                                  { id: 'validate', state: 'pending' },
+                                  { id: 'workspace', state: 'pending' },
                                   { id: 'artifacts', state: 'pending' },
                                   { id: 'git_store', state: 'pending' },
                                   { id: 'driver', state: 'pending' },
@@ -280,7 +273,7 @@ export function TaskListPane({
                         <span>id: {task.id}</span>
                         <span>stage: {task.stageId}</span>
                         {task.errorCode && (
-                          <span className="text-oxide">{t('workbench.errorCode', { code: task.errorCode })}</span>
+                          <span className={statusColor(task.state)}>{t('workbench.errorCode', { code: task.errorCode })}</span>
                         )}
                         {task.attempts > 1 && (
                           <span>{t('workbench.attemptBadge', { count: task.attempts })}</span>
@@ -339,7 +332,7 @@ export function TaskListPane({
                         )}
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <Check className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                          <Check className="h-3.5 w-3.5 shrink-0 text-patina" />
                           <span className="truncate text-ink-secondary">{task.label}</span>
                           {task.detail && (
                             <span className="hidden sm:inline truncate text-[11.5px] text-ink-muted">

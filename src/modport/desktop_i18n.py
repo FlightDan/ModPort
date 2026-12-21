@@ -66,7 +66,7 @@ MESSAGES = {
     '未能可靠识别源 Minecraft 版本，请手动填写。': 'The source Minecraft version could not be reliably detected. Enter it manually.',
     '安装 Git 并加入 PATH；仓库识别只读取代码声明。': 'Install Git and add it to PATH. Repository inspection only reads code declarations.',
     '需要 OpenCode 1.19.6，并在本机配置模型提供方凭据。': 'OpenCode 1.19.6 and locally configured model provider credentials are required.',
-    '安装迁移版本需要的 JDK；具体版本在实例环境准备中解析。': 'Install the JDK required for the migration versions. The exact version is resolved during instance preparation.',
+    '环境准备会按项目需要自动下载 JDK 到 ModPort 目录，也可以手动安装。': 'Setup downloads required JDKs into the ModPort folder on demand. You can also install one manually.',
     '{path} · {version} · 需要 {required}': '{path} · {version} · requires {required}',
     '版本未知': 'version unknown',
     '项目代码隔离执行': 'Isolated project execution',
@@ -116,6 +116,18 @@ MESSAGES = {
     '已清除自定义 JDK 配置，恢复自动检测。': 'Cleared custom JDK path and restored automatic detection.',
     '不支持的 Java 安装参数。': 'Unsupported Java installation parameters.',
     '不支持的本地 JDK 目录参数。': 'Unsupported local JDK folder parameters.',
+    '检测到本机已安装 Git，已直接复用：{detail}': 'Detected existing Git installation and reused it: {detail}',
+    'Git 已安装到 ModPort 目录：{detail}': 'Git installed to ModPort folder: {detail}',
+    'Git 已安装到当前用户全局目录：{detail}': 'Git installed to current user global directory: {detail}',
+    '自动安装 Git 失败：{detail}': 'Automatic Git installation failed: {detail}',
+    '已开始在后台安装便携 Git。': 'Started installing portable Git in the background.',
+    '便携 Git 安装已在后台进行中。': 'Portable Git installation is already running in the background.',
+    '已取消 Git 安装，临时文件已清理。': 'Cancelled Git installation and cleaned up temporary files.',
+    '已绑定本地 Git：{detail}': 'Configured local Git: {detail}',
+    '已清除自定义 Git 配置，恢复自动检测。': 'Cleared custom Git path and restored automatic detection.',
+    '不支持的 Git 安装参数。': 'Unsupported Git installation parameters.',
+    '不支持的本地 Git 目录参数。': 'Unsupported local Git folder parameters.',
+    '所选目录中未找到有效的 Git 可执行文件（需要 cmd/git.exe 或 bin/git）。': 'No valid Git executable (cmd/git.exe or bin/git) was found in the selected folder.',
     '不支持的独立实例目录参数。': 'Unsupported instances folder parameters.',
     '已切换独立实例目录（新建迁移项目将保存在此目录）：{detail}': 'Updated instances folder (new migration projects will be stored here): {detail}',
     '已恢复默认独立实例目录：{detail}': 'Restored default instances folder: {detail}',
@@ -149,6 +161,10 @@ MESSAGES = {
     '模型列表响应超出读取上限': 'Model list response exceeded the read limit.',
     '不允许重定向到其他地址': 'Redirects to another address are not followed.',
     '连接成功': 'Connection succeeded',
+    '原有执行总时间预算已用完，请追加执行时长或切换为无限预算后继续': 'The execution time budget is exhausted. Add more hours or switch to unlimited budget to continue in place.',
+    '原有 Token 预算已用完，请追加 Token 预算或切换为无限预算后继续': 'The token budget is exhausted. Add more tokens or switch to unlimited budget to continue in place.',
+    '原有调用次数预算已用完，请追加预算或切换为无限预算后继续': 'The agent call budget is exhausted. Extend the budget or switch to unlimited budget to continue in place.',
+    '原有预算或配额已耗尽，请追加预算或切换为无限预算后继续': 'The budget or quota is exhausted. Extend the budget or switch to unlimited budget to continue in place.',
 }
 
 # Translations for fixed English service and supervisor validation messages.
@@ -203,6 +219,9 @@ STAGE_LABELS = {
     'codemod_prepare': '规则迁移与构建预备', 'compile_inventory': '预编译与迁移清单', 'architect': '架构适配与拆包规划',
     'plan_lock': '冻结拆包拓扑', 'target_integrate_build': '集成与目标构建', 'target_verify': '目标预检与运行探针',
     'skill_diff': '提取版本差异规则', 'skill_review': '迁移规则审查',
+    'probe_prepare_pipeline': '探针并行准备流水线', 'probe_prepare': '探针预检与缓存查找',
+    'environment_repair': '环境诊断与修复',
+    'probe_adapter': '探针版本适配编写', 'probe_validate': '探针编译与反例验证', 'probe_lock': '锁定只读探针',
 }
 for _scope, _name in [('contract', '契约'), ('target', '目标')]:
     for _suffix, _label in [('diagnose', '诊断'), ('repair_plan', '修复规划'), ('repair_tasks', '修复任务'), ('repair_review', '修复审查')]:
@@ -246,6 +265,22 @@ def localize_run_display(value):
         result['notice'] = '\n'.join(notices) or None
     elif isinstance(value.get('notice'), str):
         result['notice'] = owned_display(value['notice'])
+    unblock = value.get('unblock_action')
+    if isinstance(unblock, dict):
+        ua_copy = dict(unblock)
+        raw_targets = unblock.get('available_targets')
+        if isinstance(raw_targets, list):
+            loc_targets = []
+            for item in raw_targets:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get('role') or '')
+                display = str(item.get('display') or '')
+                role_lbl = stage_label(role) if role else display
+                lbl = f'{role_lbl} · {display}' if display and display != role else role_lbl
+                loc_targets.append({**item, 'label': lbl})
+            ua_copy['available_targets'] = loc_targets
+        result['unblock_action'] = ua_copy
     return result
 
 MESSAGES.update({

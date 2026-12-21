@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from fastapi.testclient import TestClient
@@ -26,6 +26,7 @@ from modport.ui_server import (
 )
 from modport.ui_server.schemas import (
     BootstrapResponse,
+    InvocationDetailResponse,
     RunArtifactResponse,
     RunDetail,
     RunListResponse,
@@ -363,6 +364,115 @@ class UnifiedUiServerTests(unittest.TestCase):
             self.assertNotIn("/root/private/workspace", art.content)
             self.assertEqual(client.get(f"/api/runs/{web_run_id}/artifact/run.json").status_code, 404)
 
+    def test_invocations_scoped_readonly_desktop_and_web(self) -> None:
+        from modport.invocation_details import read_invocations
+
+        identifier = self._create_sample_run()
+        root = self.application.state.run_dir(identifier)
+        run_id = json.loads((root / "run.json").read_text())["run_id"]
+        ticket = "root/converge:work/coder[u]"
+        incident = {
+            "kind": "branch_fault", "ticket_id": "root/environment", "rev": 1, "attempt": 2,
+            "error": {"original_error": {"type": "Build", "error_code": "BUILD", "message": "Compile failed",
+                                         "details": {"log_excerpt": r"at C:\private\build.log"}}},
+            "nested": {"api_key": "do-not-show", "authorization": "Bearer very-secret"},
+        }
+        row = {
+            "run_id": run_id, "invocation_id": "supervisor-123", "request_id": "inv-456", "agent": "supervisor",
+            "state": "succeeded", "created_at": 10, "updated_at": 14, "metadata_json": "{}",
+            "input_json": json.dumps(incident),
+            "output_json": json.dumps({"action": "escalate", "reason": "Review /home/private/build.log",
+                                       "report": "z" * 20000}), "error_json": None,
+        }
+        review = dict(row, invocation_id="review-1", request_id=f"wf:{run_id}:{ticket}:e2:v1:a1",
+                      agent="coder", input_json='{"decision_key":"review:r1"}', output_json=None,
+                      error_json='{"type":"ProviderError","message":"token=very-secret","details":{"password":"private"}}')
+        conn = Mock()
+
+        def execute(sql, params):
+            self.assertTrue(sql.startswith("SELECT"))
+            self.assertEqual(params[0], run_id)
+            if "FROM wf_tickets" in sql:
+                return [("root/environment", "environment", None, None), (ticket, "coder", "u", None)]
+            if "FROM wf_decisions" in sql:
+                found = None
+                if params[1] == "review:r1":
+                    found = dict(action="rework", target_ticket_id="root/environment", reason="repair", data_json="{}")
+                return Mock(fetchone=lambda: found)
+            self.assertIn("FROM sdk_invocations WHERE run_id=?", sql)
+            if len(params) == 2:
+                self.assertIn("AND invocation_id=?", sql)
+                return [item for item in [row, review] if item["invocation_id"] == params[1]]
+            self.assertIn("LIMIT 40", sql)
+            return [row, review]
+
+        conn.execute.side_effect = execute
+        desktop = create_app(mode="desktop", application=self.application, token=self.token, expected_host="testserver")
+        web = create_app(mode="web", store=ProgressStore(self.application.state.instances), password="remote-view-password")
+        with (patch("modport.invocation_details.open_sdk_state_readonly", return_value=conn),
+              patch("modport.invocation_details.sdk_state_db_path", return_value=root / "run.json"),
+              TestClient(desktop) as local, TestClient(web) as remote):
+            events = read_invocations(root, run_id, web=True)
+            self.assertEqual([ev["target_task_id"] for ev in events], ["environment", "coder.u"])
+            self.assertEqual(events[1]["target_stage_id"], "coder")
+            self.assertEqual(events[1]["decision_action"], "rework")
+            self.assertNotIn("private", json.dumps(events))
+            self.assertNotIn("input_preview", events[0])
+            path = f"/api/runs/{identifier}/invocations/supervisor-123"
+            self.assertIn(local.get(path).status_code, (401, 403))
+            local.headers.update({"Authorization": f"Bearer {self.token}"})
+            result = local.get(path)
+            self.assertEqual(result.status_code, 200, result.text)
+            parsed = InvocationDetailResponse.model_validate(result.json())
+            self.assertEqual(parsed.duration_seconds, 4)
+            self.assertEqual(parsed.trigger_kind, "branch_fault")
+            self.assertEqual(parsed.trigger_error.error_code, "BUILD")
+            self.assertEqual(parsed.decision.action, "escalate")
+            self.assertIn("/home/private", parsed.decision.reason)
+            self.assertNotIn("do-not-show", result.text)
+            self.assertLessEqual(len(parsed.output_preview), 12001)
+            self.assertEqual(local.get(path.replace("supervisor-123", "absent")).status_code, 404)
+            self.assertEqual(local.get(path.replace(identifier, "desktop-" + "0"*32)).status_code, 404)
+            self.assertIn(remote.get(path).status_code, (401, 403))
+            remote.post("/api/login", json={"password": "remote-view-password"})
+            alias = remote.get("/api/runs").json()["runs"][0]["id"]
+            path = path.replace(identifier, alias)
+            response = remote.get(path)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertNotIn("private", response.text)
+            self.assertNotIn("very-secret", response.text)
+            self.assertNotIn("do-not-show", response.text)
+            other = remote.get(path.replace("supervisor-123", "review-1"))
+            parsed = InvocationDetailResponse.model_validate(other.json())
+            self.assertEqual(parsed.decision.target_ticket_id, "root/environment")
+            self.assertEqual(parsed.target_task_id, "coder.u")
+            self.assertEqual(parsed.invocation_error.error_type, "ProviderError")
+            self.assertNotIn("very-secret", other.text)
+            self.assertEqual(remote.post(path, json={}).status_code, 405)
+
+            # SDK outputs above the inline threshold are scoped to this invocation.
+            outputs = root / "outputs"
+            outputs.mkdir(exist_ok=True)
+            output = outputs / "supervisor-123.output.json"
+            output.write_text(json.dumps({
+                "action": "rework", "target": "environment", "targets": ["environment", "coder[u]"],
+                "instructions": "repair both", "secret": "never-print",
+            }), encoding="utf-8")
+            row["output_json"] = json.dumps({"_sdk_offloaded": True, "_sdk_output_file": str(output)})
+            row["metadata_json"] = json.dumps({"decision_context": {
+                "ticket_id": "root/environment", "kind": "branch_fault",
+                "allowed_rework_targets": [{"ticket_id": ticket, "role": "coder", "instance_key": "u"},
+                                           {"ticket_id": "root/environment", "role": "environment"}],
+            }})
+            result = remote.get(path)
+            parsed = InvocationDetailResponse.model_validate(result.json())
+            self.assertEqual(parsed.decision.target_ticket_ids, ["root/environment", ticket])
+            self.assertEqual(parsed.target_task_id, "environment")
+            self.assertEqual(parsed.decision.reason, "repair both")
+            self.assertNotIn("never-print", result.text)
+            row["output_json"] = json.dumps({"_sdk_offloaded": True, "_sdk_output_file": str(root / "run.json")})
+            self.assertEqual(remote.get(path).json()["output_preview"], "")
+
     def test_openapi_export_script_and_schema_completeness(self) -> None:
         schema = export_unified_openapi_schema()
         self.assertIn("paths", schema)
@@ -374,6 +484,10 @@ class UnifiedUiServerTests(unittest.TestCase):
             "RunDetail",
             "RunSummary",
             "RunArtifactResponse",
+            "InvocationDetailResponse",
+            "InvocationDecision",
+            "InvocationTriggerError",
+            "InvocationError",
             "CreateRunRequest",
             "ReworkRequest",
             "ModelSettingsResponse",
@@ -382,6 +496,7 @@ class UnifiedUiServerTests(unittest.TestCase):
         ):
             self.assertIn(expected_model, schemas)
         for expected_path in (
+            "/api/runs/{run_id}/invocations/{invocation_id}",
             "/api/bootstrap",
             "/api/runs",
             "/api/runs/{run_id}",

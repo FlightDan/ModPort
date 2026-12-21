@@ -805,12 +805,20 @@ class ReleasePackagingTests(unittest.TestCase):
                             'Requires-Python: >=3.10\nProvides-Extra: opensandbox\n'
                             'Requires-Dist: opensandbox==0.1.16; extra == "opensandbox"\n'
                             '\nOfficial release description fixture.\n')
+                record_csv = (
+                    'dispatcher_sdk/__init__.py,,\n'
+                    'dispatcher_sdk/py.typed,,\n'
+                    'dispatcher_sdk-0.7.2.dist-info/METADATA,,\n'
+                    'dispatcher_sdk-0.7.2.dist-info/WHEEL,,\n'
+                    'dispatcher_sdk-0.7.2.dist-info/licenses/LICENSE,,\n'
+                    'dispatcher_sdk-0.7.2.dist-info/RECORD,,\n'
+                )
                 official_entries = {
                     'dispatcher_sdk/__init__.py': '# SDK official wheel source\n',
                     'dispatcher_sdk/py.typed': '',
                     'dispatcher_sdk-0.7.2.dist-info/METADATA': metadata,
                     'dispatcher_sdk-0.7.2.dist-info/WHEEL': 'Wheel-Version: 1.0\n',
-                    'dispatcher_sdk-0.7.2.dist-info/RECORD': 'official release record preserved\n',
+                    'dispatcher_sdk-0.7.2.dist-info/RECORD': record_csv,
                     'dispatcher_sdk-0.7.2.dist-info/licenses/LICENSE': 'Official SDK license fixture',
                 }
                 staged = root / 'build/sdk-release/0.7.2'

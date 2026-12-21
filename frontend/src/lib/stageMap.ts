@@ -22,6 +22,7 @@ export interface WorkbenchTask {
   label: string;
   objective: string | null;
   state: NormalizedTaskState;
+  displayState?: 'waiting' | 'launching';
   detail: string;
   errorCode: string | null;
   attempts: number;
@@ -120,7 +121,7 @@ export function phaseForStage(stageId: string | null | undefined): RailPhaseId {
 export function normalizeState(raw: string | null | undefined): NormalizedTaskState {
   switch (raw) {
     case 'running':
-    case 'leased':
+    case 'launching':
       return 'running';
     case 'failed':
     case 'dead':
@@ -136,6 +137,7 @@ export function normalizeState(raw: string | null | undefined): NormalizedTaskSt
     case 'superseded':
       return 'completed';
     case 'queued':
+    case 'leased':
     case 'pending_dispatch':
       return 'queued';
     case 'cancelled':
@@ -168,7 +170,8 @@ export function extractWorkbenchTasks(run: RunDetail | null | undefined): Workbe
   for (const node of graphNodes) {
     const paired = stageItemById.get(node.id);
     const stageId = node.stage_id || paired?.stage_id || node.id.split('.')[0] || 'coder';
-    const norm = normalizeState(node.state || paired?.state);
+    const raw = node.state || paired?.state;
+    const norm = normalizeState(raw);
     byId.set(node.id, {
       id: node.id,
       stageId,
@@ -176,6 +179,7 @@ export function extractWorkbenchTasks(run: RunDetail | null | undefined): Workbe
       label: node.label || paired?.label || node.id,
       objective: node.objective ?? null,
       state: norm,
+      displayState: raw === 'waiting' || raw === 'launching' ? raw : undefined,
       detail: node.detail || paired?.detail || '',
       errorCode: node.error_code ?? null,
       attempts: node.attempt_count || paired?.attempts || 0,
@@ -190,7 +194,8 @@ export function extractWorkbenchTasks(run: RunDetail | null | undefined): Workbe
   for (const item of stageItems) {
     if (byId.has(item.id)) continue;
     const stageId = item.stage_id || item.id.split('.')[0] || 'preparation';
-    const norm = normalizeState(item.state);
+    const raw = item.state;
+    const norm = normalizeState(raw);
     byId.set(item.id, {
       id: item.id,
       stageId,
@@ -198,6 +203,7 @@ export function extractWorkbenchTasks(run: RunDetail | null | undefined): Workbe
       label: item.label || item.id,
       objective: null,
       state: norm,
+      displayState: raw === 'waiting' || raw === 'launching' ? raw : undefined,
       detail: item.detail || '',
       errorCode: null,
       attempts: item.attempts ?? 0,
@@ -231,17 +237,12 @@ export function computePhaseStates(
     else if (members.some((t) => t.state === 'running')) result[phase] = 'running';
     else if (members.some((t) => t.state === 'queued')) result[phase] = 'queued';
     else if (members.every((t) => t.state === 'completed')) result[phase] = 'completed';
-    else if (members.some((t) => t.state === 'completed')) result[phase] = 'running';
   }
   const runStatus = run?.status || run?.state;
   if (runStatus === 'succeeded' || run?.delivery?.all_hard_gates_passed) {
     result.delivery = 'completed';
-  } else if (run?.delivery && (run.delivery.passed_gates ?? 0) > 0) {
-    if (run.delivery.gates?.some((g) => g.status === 'failed')) {
-      result.delivery = 'failed';
-    } else if (result.delivery === 'pending') {
-      result.delivery = 'running';
-    }
+  } else if (run?.delivery?.gates?.some((g) => g.status === 'failed')) {
+    result.delivery = 'failed';
   }
   return result;
 }

@@ -323,6 +323,8 @@ def run_process(
                 timed_out=status == "timeout",
             )
             diagnostic_line = f"\nprocess_diagnostic={diag.classification} attribution={diag.attribution}"
+            if process is not None:
+                diagnostic_line += f" returncode={process.returncode}"
         except (OSError, ValueError, TypeError):
             pass
         try:

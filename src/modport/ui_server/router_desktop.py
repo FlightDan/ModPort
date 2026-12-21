@@ -32,9 +32,14 @@ from .schemas import (
     CreateRunResponse,
     GitHubLoginResponse,
     GitHubStatusResponse,
+    GitInstallStartRequest,
+    GitInstallStartResponse,
+    GitInstallStatus,
     JavaInstallStartRequest,
     JavaInstallStartResponse,
     JavaInstallStatus,
+    LocalGitRequest,
+    LocalGitResponse,
     LocalInstancesRequest,
     LocalInstancesResponse,
     LocalJavaRequest,
@@ -237,6 +242,16 @@ def build_desktop_router() -> APIRouter:
         return await _dispatch_desktop(request, "POST", "/api/local-java")
 
     @router.post(
+        "/api/local-git",
+        openapi_extra=openapi_extra_for(
+            request_model=LocalGitRequest,
+            response_model=LocalGitResponse,
+        ),
+    )
+    async def register_local_git(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/local-git")
+
+    @router.post(
         "/api/local-instances",
         openapi_extra=openapi_extra_for(
             request_model=LocalInstancesRequest,
@@ -306,6 +321,37 @@ def build_desktop_router() -> APIRouter:
     )
     async def clear_custom_java(request: Request) -> Response:
         return await _dispatch_desktop(request, "POST", "/api/setup/java/clear-custom")
+
+    @router.get(
+        "/api/setup/git",
+        openapi_extra=openapi_extra_for(response_model=GitInstallStatus),
+    )
+    async def get_git_install_status(request: Request) -> Response:
+        return await _dispatch_desktop(request, "GET", "/api/setup/git")
+
+    @router.post(
+        "/api/setup/git/start",
+        openapi_extra=openapi_extra_for(
+            request_model=GitInstallStartRequest,
+            response_model=GitInstallStartResponse,
+        ),
+    )
+    async def start_git_install(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/setup/git/start")
+
+    @router.post(
+        "/api/setup/git/cancel",
+        openapi_extra=openapi_extra_for(response_model=GitInstallStatus),
+    )
+    async def cancel_git_install(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/setup/git/cancel")
+
+    @router.post(
+        "/api/setup/git/clear-custom",
+        openapi_extra=openapi_extra_for(response_model=SetupResponse),
+    )
+    async def clear_custom_git(request: Request) -> Response:
+        return await _dispatch_desktop(request, "POST", "/api/setup/git/clear-custom")
 
     @router.post(
         "/api/setup/instances/clear-custom",

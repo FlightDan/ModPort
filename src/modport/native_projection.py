@@ -225,6 +225,28 @@ def _reconstruct_native_snapshot(
                     continue
                 att_state = _map_ticket_state_to_attempt(t_state)
                 err_obj = json.loads(tr["error_json"]) if tr["error_json"] else None
+                if (
+                    t_state in {"failed", "faulted"}
+                    and isinstance(err_obj, dict)
+                    and "original_error" not in err_obj
+                ):
+                    try:
+                        sup_trace = conn.execute(
+                            "SELECT payload_json FROM wf_trace "
+                            "WHERE run_id = ? AND ticket_id = ? AND rev = ? AND event_type = 'supervision_started' "
+                            "ORDER BY seq DESC LIMIT 1",
+                            (run_id, tid, cur_rev),
+                        ).fetchone()
+                        if sup_trace and sup_trace[0]:
+                            orig_doc = _unpack_blob_or_json(blobs, sup_trace[0])
+                            if (
+                                isinstance(orig_doc, Mapping)
+                                and orig_doc.get("message")
+                                and orig_doc.get("message") != err_obj.get("message")
+                            ):
+                                err_obj = {"original_error": dict(orig_doc), **err_obj}
+                    except sqlite3.Error:
+                        pass
                 deadline_at = (header_doc or {}).get("deadline_epoch")
                 task_entry["attempts"].append({
                     "attempt": base_attempt_num, "state": att_state, "dispatched": att_state != "queued",

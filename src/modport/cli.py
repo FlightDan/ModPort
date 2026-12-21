@@ -754,8 +754,10 @@ def _task_summary(snapshot: Any) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .git_installer import ensure_git_on_path
     from .opencode_provider import load_provider_env_file
 
+    ensure_git_on_path()
     load_provider_env_file(override=False)
     command_line = list(sys.argv[1:] if argv is None else argv)
     manual_language = cli_i18n.language_from_arguments(command_line)

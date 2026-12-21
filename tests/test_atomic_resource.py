@@ -56,6 +56,34 @@ class AtomicResourcePrimitiveTests(unittest.TestCase):
             leftovers = [p.name for p in root.iterdir() if p.name.startswith(".tmp-")]
             self.assertEqual([], leftovers)
 
+            # Write-only / non-owner-readable modes (e.g. 0o200) still fsync and publish cleanly
+            wo_dest = root / "writeonly.bin"
+            atomic_publish_file(wo_dest, b"payload", mode=0o200)
+            if os.name != "nt":
+                self.assertEqual(0o200, wo_dest.lstat().st_mode & 0o777)
+            os.chmod(wo_dest, 0o600)
+            self.assertEqual(b"payload", wo_dest.read_bytes())
+
+            # win_rmtree(..., ignore_errors=False) raises on pass-2 failure even after 0o000 subdir retry walk
+            if os.name != "nt":
+                from modport.platform_files import win_rmtree
+
+                outer = root / "locked-parent"
+                unremovable = outer / "target"
+                (unremovable / "zero").mkdir(parents=True)
+                (unremovable / "zero" / "item.bin").write_bytes(b"x")
+                os.chmod(unremovable / "zero", 0o000)
+                os.chmod(outer, 0o500)
+                try:
+                    if os.geteuid() != 0 or not os.access(outer, os.W_OK):
+                        with self.assertRaises(PermissionError):
+                            win_rmtree(unremovable, ignore_errors=False)
+                        self.assertTrue(unremovable.exists())
+                finally:
+                    os.chmod(outer, 0o700)
+                    if (unremovable / "zero").exists():
+                        os.chmod(unremovable / "zero", 0o700)
+
     def test_atomic_publish_dir_idempotency_and_readonly_staging_cleanup(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -92,24 +120,42 @@ class AtomicResourcePrimitiveTests(unittest.TestCase):
             )
             self.assertEqual(1, len(builds))
 
-            # Failing build with read-only files in staging cleans up completely
+            # Failing build with read-only files and nested locked directories in staging cleans up completely
             bad_dest = root / "bad-entry"
+            ext_ro = root / "outside-readonly"
+            ext_ro.mkdir()
+            (ext_ro / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+            os.chmod(ext_ro, 0o500)
 
             def _build_fail(staging: Path) -> None:
                 ro = staging / "readonly.bin"
                 ro.write_bytes(b"partial")
                 os.chmod(ro, 0o400)
+                nested = staging / "locked_sub" / "deep"
+                nested.mkdir(parents=True)
+                deep_file = nested / "deep.bin"
+                deep_file.write_bytes(b"deep")
+                os.chmod(deep_file, 0o400)
+                os.chmod(nested, 0o500)
+                os.chmod(staging / "locked_sub", 0o000)
+                if os.name != "nt":
+                    (staging / "ext_link").symlink_to(ext_ro)
                 os.chmod(staging, 0o500)
 
-            with self.assertRaisesRegex(ValueError, "corrupt"):
-                atomic_publish_dir(
-                    bad_dest,
-                    _build_fail,
-                    validator=lambda _s: (_ for _ in ()).throw(ValueError("corrupt")),
-                )
-            self.assertFalse(bad_dest.exists())
-            stagings = [p.name for p in root.iterdir() if p.name.startswith(".staging-")]
-            self.assertEqual([], stagings)
+            try:
+                with self.assertRaisesRegex(ValueError, "corrupt"):
+                    atomic_publish_dir(
+                        bad_dest,
+                        _build_fail,
+                        validator=lambda _s: (_ for _ in ()).throw(ValueError("corrupt")),
+                    )
+                self.assertFalse(bad_dest.exists())
+                stagings = [p.name for p in root.iterdir() if p.name.startswith(".staging-")]
+                self.assertEqual([], stagings)
+                self.assertEqual(0o500, ext_ro.lstat().st_mode & 0o777)
+                self.assertTrue((ext_ro / "keep.txt").is_file())
+            finally:
+                os.chmod(ext_ro, 0o700)
 
     def test_sweep_stale_stagings_protects_locked_builders_and_reclaims_dead_ones(self) -> None:
         with TemporaryDirectory() as tmp:

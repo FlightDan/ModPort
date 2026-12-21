@@ -3,7 +3,7 @@
 桌面版使用当前工作区的完整工作流，目前为 workflow v1，应用版本为 2.0.0。工作流定义迁移方法；迁移实例是一次实际
 执行；源码目录保存框架程序。这三个对象分别管理。
 
-Linux 解压后运行 `ModPort`，Windows 解压后运行 `ModPort.exe`。启动的是
+Linux 解压后运行 `ModPort`，Windows 解压后运行 `ModPort.exe`，macOS 解压后首次在解压目录执行 `xattr -dr com.apple.quarantine .` 再打开 `ModPort.app`（或运行同目录终端版 `./modport-tui`）。启动的是
 独立桌面窗口（基于 Tauri v2 与系统原生 WebView），默认最大化。前端界面采用单一 React + TypeScript + Tailwind + React Flow 工作台，通过 Rust 零信任代理与本机 FastAPI/Uvicorn/SSE Python 服务通信。包内提供 Tauri 桌面外壳、Python 和 Dispatcher SDK（默认使用内嵌 `DurableAgentRuntime`，OpenCode 运行时为可选项），不需要先安装 Python、Node.js 或 OpenCode。程序文件和迁移
 数据分开保存；请把包解压到本地目录，
 不要从压缩包里直接运行。
@@ -134,9 +134,23 @@ watchdog 的活动、零进展崩溃计数与最近恢复诊断记录在 `deskto
 watchdog 后，测试、验证、返工失败和宿主失败终结仍需主管诊断；它不代替已暂停的
 独立驱动存活监测。旧段的主管控制状态在续跑时归档，不会阻塞新段。
 
-运行迁移仍需 Git、合适版本的原生 JDK及可用的
-模型凭据，可通过“配置模型”填写。界面中的环境检查给出缺项。模型配置与工作流版本分别保存，
-修改模型不改变工作流版本。程序不会自行安装系统软件或修改账号凭据。
+运行迁移需要 Git 和可用的模型凭据，可通过“配置模型”填写凭据。
+模型配置与工作流版本分别保存，修改模型不改变工作流版本。
+
+**Java 与环境准备**
+
+ModPort 从源项目声明和目标 MDK 分别读取 Java 版本，并根据 Gradle Wrapper
+选择启动 JVM。读取旧项目源码时不会运行旧项目。需要编译或运行工具时，程序
+优先复用对应版本的完整 JDK。缺少时会联网下载到 ModPort 数据目录下的
+`jdks`（Windows）或 `toolchains/jdks`（Linux 和 macOS）。多个版本可以共存，
+同一数据目录下的实例可复用。自动准备不会修改系统的 `JAVA_HOME` 或 `PATH`。
+离线使用前可在环境设置中选择已安装的 JDK，并准备好构建依赖。
+
+如果 MDK 构建失败，可在实例的 `artifacts/diagnostics/environment-*.json` 查看失败阶段、
+Java 版本、退出码和对应的 Gradle 日志路径。遇到可处理的错误，环境修复 Agent
+只能从当前故障允许的操作中选择，例如切换兼容 JVM、刷新依赖或调整 Gradle 并发。
+宿主会重新构建并验证 JDK。每轮最多尝试两项不同操作，并受返工预算限制。
+沙箱故障和无法安全修复的问题交给 Supervisor 诊断。
 
 Linux 执行项目代码使用 bubblewrap；Windows 使用原生 AppContainer
 文件权限隔离和 Job 进程树约束。沙箱不可用时执行失败，不降级为直接

@@ -17,6 +17,8 @@ import { getBridge } from '../../api/transport';
 import type {
   BootstrapResponse,
   Capabilities,
+  GitInstallStartRequest,
+  GitInstallStatus,
   JavaInstallStartRequest,
   JavaInstallStatus,
   PreferencesSettings,
@@ -28,6 +30,8 @@ import { formatBytes, formatInteger, formatShortElapsed, formatTransferRate } fr
 import { Button, Input, Select, Switch, cn } from '../ui/Primitives';
 
 type MirrorChoice = NonNullable<JavaInstallStartRequest['mirror']>;
+type GitMirrorChoice = NonNullable<GitInstallStartRequest['mirror']>;
+type GitMirrorId = 'npmmirror' | 'huaweicloud' | 'github';
 
 const JAVA_STEPS = [
   { id: 'resolve', labelKey: 'settings.javaSteps.resolve' },
@@ -66,6 +70,8 @@ export function EnvironmentTab({
   locale,
   javaInstall,
   onJavaInstallChange,
+  gitInstall,
+  onGitInstallChange,
   onChangePreferences,
   onChangeRemoteMonitor,
   onRefreshBootstrap,
@@ -81,6 +87,8 @@ export function EnvironmentTab({
   locale: 'zh-CN' | 'en';
   javaInstall?: JavaInstallStatus | null;
   onJavaInstallChange?: (next: JavaInstallStatus) => void;
+  gitInstall?: GitInstallStatus | null;
+  onGitInstallChange?: (next: GitInstallStatus) => void;
   onChangePreferences: (next: PreferencesSettings) => void;
   onChangeRemoteMonitor: (next: RemoteMonitorStatus) => void;
   onRefreshBootstrap: () => Promise<void>;
@@ -94,6 +102,10 @@ export function EnvironmentTab({
   const [mirrorPref, setMirrorPref] = useState<MirrorChoice>('auto');
   const [localJavaInstall, setLocalJavaInstall] = useState<JavaInstallStatus | null>(null);
   const [dismissedFinishedAt, setDismissedFinishedAt] = useState<number | null>(null);
+  const [gitRequestBusy, setGitRequestBusy] = useState(false);
+  const [gitMirrorPref, setGitMirrorPref] = useState<GitMirrorChoice>('auto');
+  const [localGitInstall, setLocalGitInstall] = useState<GitInstallStatus | null>(null);
+  const [dismissedGitFinishedAt, setDismissedGitFinishedAt] = useState<number | null>(null);
   const [pruning, setPruning] = useState(false);
   const [togglingRemote, setTogglingRemote] = useState(false);
 
@@ -105,7 +117,16 @@ export function EnvironmentTab({
         effectiveJavaInstall.state === 'running' ||
         effectiveJavaInstall.state === 'cancelling'),
   );
-  const checkingEnv = activeSetupAction !== null || javaRequestBusy;
+  const effectiveGitInstall =
+    gitInstall ?? localGitInstall ?? bootstrap?.environment?.git_install ?? null;
+  const isGitActive = Boolean(
+    effectiveGitInstall &&
+      (effectiveGitInstall.active ||
+        effectiveGitInstall.state === 'running' ||
+        effectiveGitInstall.state === 'cancelling'),
+  );
+  const checkingEnv = activeSetupAction !== null || javaRequestBusy || gitRequestBusy;
+  const isWindowsHost = bootstrap?.platform === 'Windows';
   const checks = bootstrap?.environment?.checks ?? [];
   const cacheSummary = bootstrap?.cache_summary;
 
@@ -134,6 +155,39 @@ export function EnvironmentTab({
   function publishJavaInstall(next: JavaInstallStatus) {
     setLocalJavaInstall(next);
     onJavaInstallChange?.(next);
+  }
+
+  // Fallback self-polling for Git install when rendered standalone without parent polling owner.
+  useEffect(() => {
+    if (onGitInstallChange || !isGitActive) return undefined;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      void api
+        .getGitInstallStatus()
+        .then((next) => {
+          if (!alive) return;
+          setLocalGitInstall(next);
+          if (!next.active) {
+            void onRefreshBootstrap();
+          }
+        })
+        .catch(() => {});
+    }, 750);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [isGitActive, onGitInstallChange, onRefreshBootstrap]);
+
+  function publishGitInstall(next: GitInstallStatus) {
+    setLocalGitInstall(next);
+    onGitInstallChange?.(next);
+  }
+
+  function gitMirrorDisplayName(mirrorId: GitMirrorId): string {
+    if (mirrorId === 'npmmirror') return t('settings.gitSourceNpmmirror');
+    if (mirrorId === 'huaweicloud') return t('settings.gitSourceHuaweicloud');
+    return t('settings.gitSourceGithub');
   }
 
   function mirrorDisplayName(mirrorId: 'tuna' | 'adoptium'): string {
@@ -236,6 +290,82 @@ export function EnvironmentTab({
       onNotify('error', err instanceof Error ? err.message : String(err));
     } finally {
       setJavaRequestBusy(false);
+    }
+  }
+
+  async function handleStartGitInstall(
+    scope: 'modport' | 'global',
+    mirror: GitMirrorChoice = gitMirrorPref,
+    replaceActive = false,
+  ) {
+    setGitRequestBusy(true);
+    setDismissedGitFinishedAt(null);
+    try {
+      const res = await api.startGitInstall({
+        scope,
+        mirror,
+        replace_active: replaceActive,
+      });
+      publishGitInstall(res.git_install);
+      if (res.git_install.state === 'succeeded') {
+        onNotify('success', res.git_install.message || res.message);
+      }
+      await onRefreshBootstrap();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitRequestBusy(false);
+    }
+  }
+
+  async function handleCancelGitInstall() {
+    setGitRequestBusy(true);
+    try {
+      const next = await api.cancelGitInstall();
+      publishGitInstall(next);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitRequestBusy(false);
+    }
+  }
+
+  async function handleSelectLocalGit() {
+    setGitRequestBusy(true);
+    try {
+      const selected = await getBridge().selectGitDirectory();
+      if (selected.cancelled) return;
+      setDismissedGitFinishedAt(null);
+      if (selected.environment?.git_install) {
+        publishGitInstall(selected.environment.git_install);
+      }
+      onNotify('success', selected.message);
+      await onRefreshBootstrap();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitRequestBusy(false);
+    }
+  }
+
+  async function handleClearCustomGit() {
+    setGitRequestBusy(true);
+    try {
+      const res = await api.clearCustomGit();
+      onNotify('info', res.message);
+      await onRefreshBootstrap();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitRequestBusy(false);
+    }
+  }
+
+  async function handleOpenGitManualDownload(mirror?: GitMirrorId) {
+    try {
+      await getBridge().openGitDownloadPage(mirror);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -371,10 +501,37 @@ export function EnvironmentTab({
       (effectiveJavaInstall.finished_at == null || dismissedFinishedAt !== effectiveJavaInstall.finished_at),
   );
 
+  const activeGitMirrorId: GitMirrorId =
+    effectiveGitInstall?.mirror_id ??
+    (gitMirrorPref === 'npmmirror' || gitMirrorPref === 'huaweicloud' || gitMirrorPref === 'github'
+      ? gitMirrorPref
+      : isWindowsHost && locale === 'zh-CN'
+        ? 'npmmirror'
+        : 'github');
+  const alternateGitMirrorId: GitMirrorId =
+    activeGitMirrorId === 'npmmirror'
+      ? 'huaweicloud'
+      : activeGitMirrorId === 'huaweicloud'
+        ? 'github'
+        : isWindowsHost
+          ? 'npmmirror'
+          : 'github';
+  const currentGitStepIdx = stepIndexForStage(effectiveGitInstall?.stage);
+  const showGitFailedCard = Boolean(
+    effectiveGitInstall &&
+      effectiveGitInstall.state === 'failed' &&
+      (effectiveGitInstall.finished_at == null || dismissedGitFinishedAt !== effectiveGitInstall.finished_at),
+  );
+  const showGitCancelledCard = Boolean(
+    effectiveGitInstall &&
+      effectiveGitInstall.state === 'cancelled' &&
+      (effectiveGitInstall.finished_at == null || dismissedGitFinishedAt !== effectiveGitInstall.finished_at),
+  );
+
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
       {/* LEFT COLUMN */}
-      <div className="flex flex-col gap-4">
+      <div className="flex min-w-0 flex-col gap-4">
         {/* Local Dependency Diagnostics */}
         <section className="rounded-[6px] border border-rule bg-bench p-5 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
@@ -394,15 +551,42 @@ export function EnvironmentTab({
           <div className="divide-y divide-rule/60">
             {checks.map((chk) => {
               const isJavaRow = chk.id === 'java';
+              const isGitRow = chk.id === 'git';
               const isWorkspaceRow = chk.id === 'workspace';
               const isJavaInstalling = isJavaRow && isJavaActive;
+              const isGitInstalling = isGitRow && isGitActive;
+              const isRowInstalling = isJavaInstalling || isGitInstalling;
               const isCustomJava = isJavaRow && chk.ready && chk.source === 'custom';
+              const isCustomGit = isGitRow && chk.ready && chk.source === 'custom';
               const isCustomWorkspace = isWorkspaceRow && chk.source === 'custom';
+              const hasWorkspacePicker = isWorkspaceRow && capabilities.local_folder_picker;
+              const hasPrepareWorkspace = !hasWorkspacePicker && chk.action === 'prepare_workspace';
+              const hasReadyJavaActions =
+                isJavaRow && chk.ready && capabilities.local_folder_picker && !isJavaInstalling;
+              const hasInstallJavaActions =
+                isJavaRow && !chk.ready && !isJavaInstalling && chk.action === 'install_java_modport';
+              const hasReadyGitActions =
+                isGitRow && chk.ready && capabilities.local_folder_picker && !isGitInstalling;
+              const hasInstallGitActions =
+                isGitRow && !chk.ready && !isGitInstalling && chk.action === 'install_git_modport';
+              const hasRowActions =
+                hasWorkspacePicker ||
+                hasPrepareWorkspace ||
+                hasReadyJavaActions ||
+                hasInstallJavaActions ||
+                hasReadyGitActions ||
+                hasInstallGitActions;
               const javaPct =
                 isJavaInstalling &&
                 typeof effectiveJavaInstall?.percent === 'number' &&
                 Number.isFinite(effectiveJavaInstall.percent)
                   ? Math.round(effectiveJavaInstall.percent)
+                  : null;
+              const gitPct =
+                isGitInstalling &&
+                typeof effectiveGitInstall?.percent === 'number' &&
+                Number.isFinite(effectiveGitInstall.percent)
+                  ? Math.round(effectiveGitInstall.percent)
                   : null;
               const javaStageKey = effectiveJavaInstall?.stage || 'checking';
               const javaStageDesc =
@@ -413,18 +597,84 @@ export function EnvironmentTab({
                   : t(`settings.javaStageText.${javaStageKey}`, {
                       defaultValue: t('settings.installingJavaHint'),
                     });
+              const gitStageKey = effectiveGitInstall?.stage || 'checking';
+              const gitStageDesc =
+                gitStageKey === 'resolving'
+                  ? t('settings.gitStageText.resolving', {
+                      source: gitMirrorDisplayName(activeGitMirrorId),
+                    })
+                  : t(`settings.gitStageText.${gitStageKey}`, {
+                      defaultValue: t('settings.installingGitHint'),
+                    });
+              const rowStalled = isJavaInstalling
+                ? Boolean(effectiveJavaInstall?.stalled)
+                : isGitInstalling
+                  ? Boolean(effectiveGitInstall?.stalled)
+                  : false;
+              const rowCancelling = isJavaInstalling
+                ? effectiveJavaInstall?.state === 'cancelling'
+                : isGitInstalling
+                  ? effectiveGitInstall?.state === 'cancelling'
+                  : false;
+              const rowPct = isJavaInstalling ? javaPct : isGitInstalling ? gitPct : null;
 
               return (
-                <div key={chk.id} className="flex flex-col gap-2.5 py-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13px] font-medium text-ink-primary">{chk.label}</div>
-                      <div className="font-mono text-[11px] text-ink-muted break-all">
-                        {isJavaInstalling ? javaStageDesc : chk.detail}
+                <div key={chk.id} className="flex flex-col gap-2.5 py-3 first:pt-1 last:pb-0.5">
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 text-[13px] font-medium leading-5 text-ink-primary">
+                        {chk.label}
                       </div>
+                      <span
+                        className={cn(
+                          'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] font-medium leading-5 tabular-nums',
+                          isRowInstalling
+                            ? rowStalled
+                              ? 'text-brass'
+                              : 'text-patina'
+                            : chk.ready
+                              ? 'text-patina'
+                              : chk.optional
+                                ? 'text-brass'
+                                : 'text-oxide-text',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full',
+                            isRowInstalling
+                              ? cn(
+                                  'status-dot-running',
+                                  rowStalled ? 'bg-brass' : 'bg-patina',
+                                )
+                              : chk.ready
+                                ? 'bg-patina'
+                                : chk.optional
+                                  ? 'bg-brass'
+                                  : 'bg-oxide',
+                          )}
+                        />
+                        {isRowInstalling
+                          ? rowCancelling
+                            ? t('settings.cancellingJavaBadge')
+                            : rowPct !== null
+                              ? t('settings.installingJavaBadgePct', { percent: rowPct })
+                              : t('settings.installingJavaBadge')
+                          : chk.ready
+                            ? t('settings.checkReady')
+                            : chk.optional
+                              ? t('settings.checkOptional')
+                              : t('settings.checkNeeded')}
+                      </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {isWorkspaceRow && capabilities.local_folder_picker ? (
+                    <div className="font-mono text-[11px] leading-relaxed text-ink-muted wrap-anywhere">
+                      {isJavaInstalling ? javaStageDesc : isGitInstalling ? gitStageDesc : chk.detail}
+                    </div>
+                  </div>
+
+                  {hasRowActions && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hasWorkspacePicker ? (
                         <>
                           <Button
                             size="sm"
@@ -447,7 +697,7 @@ export function EnvironmentTab({
                           )}
                         </>
                       ) : (
-                        chk.action === 'prepare_workspace' && (
+                        hasPrepareWorkspace && (
                           <Button
                             size="sm"
                             disabled={checkingEnv}
@@ -458,7 +708,7 @@ export function EnvironmentTab({
                         )
                       )}
 
-                      {isJavaRow && chk.ready && capabilities.local_folder_picker && !isJavaInstalling && (
+                      {hasReadyJavaActions && (
                         <>
                           <Button
                             size="sm"
@@ -482,7 +732,7 @@ export function EnvironmentTab({
                         </>
                       )}
 
-                      {isJavaRow && !chk.ready && !isJavaInstalling && chk.action === 'install_java_modport' && (
+                      {hasInstallJavaActions && (
                         <>
                           <Button
                             size="sm"
@@ -515,75 +765,90 @@ export function EnvironmentTab({
                         </>
                       )}
 
-                      <span
-                        className={cn(
-                          'inline-flex items-center gap-1.5 text-[11.5px] font-medium tabular-nums',
-                          isJavaInstalling
-                            ? effectiveJavaInstall?.stalled
-                              ? 'text-brass'
-                              : 'text-patina'
-                            : chk.ready
-                              ? 'text-patina'
-                              : chk.optional
-                                ? 'text-brass'
-                                : 'text-oxide-text',
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'h-1.5 w-1.5 rounded-full',
-                            isJavaInstalling
-                              ? cn(
-                                  'status-dot-running',
-                                  effectiveJavaInstall?.stalled ? 'bg-brass' : 'bg-patina',
-                                )
-                              : chk.ready
-                                ? 'bg-patina'
-                                : chk.optional
-                                  ? 'bg-brass'
-                                  : 'bg-oxide',
+                      {hasReadyGitActions && (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={checkingEnv}
+                            onClick={() => void handleSelectLocalGit()}
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            {t('settings.changeLocalGit')}
+                          </Button>
+                          {isCustomGit && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={checkingEnv}
+                              onClick={() => void handleClearCustomGit()}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              {t('settings.resetLocalGit')}
+                            </Button>
                           )}
-                        />
-                        {isJavaInstalling
-                          ? effectiveJavaInstall?.state === 'cancelling'
-                            ? t('settings.cancellingJavaBadge')
-                            : javaPct !== null
-                              ? t('settings.installingJavaBadgePct', { percent: javaPct })
-                              : t('settings.installingJavaBadge')
-                          : chk.ready
-                            ? t('settings.checkReady')
-                            : chk.optional
-                              ? t('settings.checkOptional')
-                              : t('settings.checkNeeded')}
-                      </span>
+                        </>
+                      )}
+
+                      {hasInstallGitActions && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={checkingEnv}
+                            onClick={() => void handleStartGitInstall('modport')}
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            {chk.action_label || t('settings.installGitModport')}
+                          </Button>
+                          {chk.secondary_action === 'install_git_global' && (
+                            <Button
+                              size="sm"
+                              disabled={checkingEnv}
+                              onClick={() => void handleStartGitInstall('global')}
+                            >
+                              {chk.secondary_action_label || t('settings.installGitGlobal')}
+                            </Button>
+                          )}
+                          {capabilities.local_folder_picker && (
+                            <Button
+                              size="sm"
+                              disabled={checkingEnv}
+                              onClick={() => void handleSelectLocalGit()}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                              {t('settings.selectLocalGit')}
+                            </Button>
+                          )}
+                        </>
+                      )}
                     </div>
-                  </div>
+                  )}
 
                   {/* Mirror selector & size hint when Java needs setup */}
                   {isJavaRow && !chk.ready && !isJavaInstalling && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-rule/80 bg-canvas/70 px-3 py-2">
-                      <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                    <div className="flex flex-col gap-1.5 rounded-[5px] border border-rule/80 bg-canvas/70 px-3 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
                         <label
                           htmlFor="java-mirror-select"
-                          className="text-[11px] font-medium text-ink-secondary shrink-0"
+                          className="text-[11.5px] font-medium text-ink-secondary"
                         >
                           {t('settings.javaMirrorLabel')}
                         </label>
-                        <Select
-                          id="java-mirror-select"
-                          aria-label={t('settings.javaMirrorLabel')}
-                          value={mirrorPref}
-                          onChange={(e) => setMirrorPref(e.target.value as MirrorChoice)}
-                          className="h-7 max-w-[360px] text-[11.5px]"
-                        >
-                          <option value="auto">{t('settings.javaMirrorAuto')}</option>
-                          <option value="tuna">{t('settings.javaMirrorTuna')}</option>
-                          <option value="adoptium">{t('settings.javaMirrorAdoptium')}</option>
-                        </Select>
+                        <span className="font-mono text-[11px] text-ink-muted">
+                          {t('settings.javaPackageSizeHint')}
+                        </span>
                       </div>
-                      <span className="font-mono text-[10.5px] text-ink-muted shrink-0">
-                        {t('settings.javaPackageSizeHint')}
-                      </span>
+                      <Select
+                        id="java-mirror-select"
+                        aria-label={t('settings.javaMirrorLabel')}
+                        value={mirrorPref}
+                        onChange={(e) => setMirrorPref(e.target.value as MirrorChoice)}
+                        className="h-8 text-[12px]"
+                      >
+                        <option value="auto">{t('settings.javaMirrorAuto')}</option>
+                        <option value="tuna">{t('settings.javaMirrorTuna')}</option>
+                        <option value="adoptium">{t('settings.javaMirrorAdoptium')}</option>
+                      </Select>
                     </div>
                   )}
 
@@ -799,7 +1064,7 @@ export function EnvironmentTab({
                               })}
                             </div>
                             {effectiveJavaInstall.error && (
-                              <div className="mt-0.5 font-mono text-[11px] text-ink-secondary break-all">
+                              <div className="mt-0.5 font-mono text-[11px] text-ink-secondary wrap-anywhere">
                                 {effectiveJavaInstall.error}
                               </div>
                             )}
@@ -875,6 +1140,335 @@ export function EnvironmentTab({
                         type="button"
                         aria-label={t('app.dismiss')}
                         onClick={() => setDismissedFinishedAt(effectiveJavaInstall.finished_at ?? -1)}
+                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-ink-muted hover:bg-ink-primary/10 hover:text-ink-primary"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Mirror selector & size hint when Git needs setup */}
+                  {isGitRow && !chk.ready && !isGitInstalling && (
+                    <div className="flex flex-col gap-1.5 rounded-[5px] border border-rule/80 bg-canvas/70 px-3 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="git-mirror-select"
+                          className="text-[11px] font-medium text-ink-secondary"
+                        >
+                          {t('settings.gitMirrorLabel')}
+                        </label>
+                        <span className="font-mono text-[10.5px] text-ink-muted">
+                          {t('settings.gitPackageSizeHint')}
+                        </span>
+                      </div>
+                      <Select
+                        id="git-mirror-select"
+                        aria-label={t('settings.gitMirrorLabel')}
+                        value={gitMirrorPref}
+                        onChange={(e) => setGitMirrorPref(e.target.value as GitMirrorChoice)}
+                        className="h-8 text-[12px]"
+                      >
+                        <option value="auto">
+                          {isWindowsHost ? t('settings.gitMirrorAuto') : t('settings.gitMirrorAutoPosix')}
+                        </option>
+                        {isWindowsHost && (
+                          <option value="npmmirror">{t('settings.gitMirrorNpmmirror')}</option>
+                        )}
+                        {isWindowsHost && (
+                          <option value="huaweicloud">{t('settings.gitMirrorHuaweicloud')}</option>
+                        )}
+                        <option value="github">{t('settings.gitMirrorGithub')}</option>
+                      </Select>
+                    </div>
+                  )}
+
+                  {/* Active Git installation progress card */}
+                  {isGitInstalling && effectiveGitInstall && (
+                    <div
+                      data-testid="git-install-progress"
+                      className={cn(
+                        'rounded-[6px] border p-3.5 flex flex-col gap-3',
+                        effectiveGitInstall.stalled
+                          ? 'border-brass-rule bg-brass-tint/40'
+                          : 'border-rule bg-canvas',
+                      )}
+                    >
+                      <ol className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px]">
+                        {JAVA_STEPS.map((step, idx) => {
+                          const done = currentGitStepIdx > idx;
+                          const active = currentGitStepIdx === idx;
+                          return (
+                            <li
+                              key={step.id}
+                              className={cn(
+                                'inline-flex items-center gap-1.5',
+                                done
+                                  ? 'text-patina'
+                                  : active
+                                    ? effectiveGitInstall.stalled
+                                      ? 'text-brass font-semibold'
+                                      : 'text-ink-primary font-semibold'
+                                    : 'text-ink-muted',
+                              )}
+                            >
+                              {done ? (
+                                <Check className="h-3 w-3 shrink-0" />
+                              ) : active ? (
+                                <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />
+                              ) : (
+                                <span className="h-1.5 w-1.5 rounded-full bg-ink-muted/60 shrink-0" />
+                              )}
+                              <span>{t(step.labelKey)}</span>
+                            </li>
+                          );
+                        })}
+                      </ol>
+
+                      <div
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={gitPct ?? undefined}
+                        className="relative h-2 w-full overflow-hidden rounded-full bg-elevated"
+                      >
+                        {gitPct !== null ? (
+                          <div
+                            className={cn(
+                              'h-full rounded-full transition-[width] duration-200 ease-out',
+                              effectiveGitInstall.stalled || effectiveGitInstall.state === 'cancelling'
+                                ? 'bg-brass'
+                                : 'bg-patina',
+                            )}
+                            style={{ width: `${Math.min(100, Math.max(2, gitPct))}%` }}
+                          />
+                        ) : (
+                          <div
+                            className={cn(
+                              'foundry-progress-indeterminate h-full rounded-full',
+                              effectiveGitInstall.stalled || effectiveGitInstall.state === 'cancelling'
+                                ? 'bg-brass'
+                                : 'bg-patina',
+                            )}
+                          />
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-ink-secondary">
+                        <span>
+                          {effectiveGitInstall.stage === 'downloading'
+                            ? effectiveGitInstall.total_bytes
+                              ? `${formatBytes(effectiveGitInstall.downloaded_bytes)} / ${formatBytes(effectiveGitInstall.total_bytes)}${gitPct !== null ? ` (${gitPct}%)` : ''}`
+                              : formatBytes(effectiveGitInstall.downloaded_bytes)
+                            : effectiveGitInstall.stage === 'extracting'
+                              ? effectiveGitInstall.total_entries
+                                ? t('settings.javaExtractProgress', {
+                                    done: formatInteger(effectiveGitInstall.extracted_entries),
+                                    total: formatInteger(effectiveGitInstall.total_entries),
+                                  })
+                                : t('settings.javaExtractCount', {
+                                    done: formatInteger(effectiveGitInstall.extracted_entries),
+                                  })
+                              : gitStageDesc}
+                        </span>
+                        <span className="flex flex-wrap items-center gap-2 text-ink-muted">
+                          {effectiveGitInstall.stage === 'downloading' &&
+                            effectiveGitInstall.speed_bps != null && (
+                              <span>{formatTransferRate(effectiveGitInstall.speed_bps)}</span>
+                            )}
+                          {effectiveGitInstall.stage === 'downloading' &&
+                            effectiveGitInstall.eta_seconds != null &&
+                            effectiveGitInstall.eta_seconds > 0 &&
+                            effectiveGitInstall.eta_seconds < 86400 && (
+                              <span>
+                                ·{' '}
+                                {t('settings.javaEta', {
+                                  eta: formatShortElapsed(effectiveGitInstall.eta_seconds),
+                                })}
+                              </span>
+                            )}
+                          <span>
+                            {effectiveGitInstall.stage === 'downloading' &&
+                            effectiveGitInstall.speed_bps != null
+                              ? '· '
+                              : ''}
+                            {t('settings.javaElapsed', {
+                              elapsed: formatShortElapsed(effectiveGitInstall.elapsed_seconds),
+                            })}
+                          </span>
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule/70 pt-2.5">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-muted min-w-0">
+                          <span className="truncate">
+                            {t('settings.javaSourceCurrent', {
+                              source: effectiveGitInstall.source_host
+                                ? `${gitMirrorDisplayName(activeGitMirrorId)} (${effectiveGitInstall.source_host})`
+                                : gitMirrorDisplayName(activeGitMirrorId),
+                            })}
+                          </span>
+                          {effectiveGitInstall.fallback_used && (
+                            <span className="rounded-[3px] border border-brass-rule bg-brass-tint px-1.5 py-0.5 text-[10px] font-medium text-brass">
+                              {t('settings.javaFallbackBadge')}
+                            </span>
+                          )}
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={gitRequestBusy || effectiveGitInstall.state === 'cancelling'}
+                          onClick={() => void handleCancelGitInstall()}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          {effectiveGitInstall.state === 'cancelling'
+                            ? t('settings.cancellingJavaInstall')
+                            : t('settings.cancelJavaInstall')}
+                        </Button>
+                      </div>
+
+                      {effectiveGitInstall.stalled && (
+                        <div className="rounded-[5px] border border-brass-rule bg-brass-tint p-2.5 flex flex-col gap-2 text-[11.5px] text-brass">
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                            <span>{t('settings.gitStalledBanner')}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isWindowsHost && alternateGitMirrorId !== activeGitMirrorId && (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                disabled={gitRequestBusy}
+                                onClick={() => {
+                                  setGitMirrorPref(alternateGitMirrorId);
+                                  void handleStartGitInstall(
+                                    effectiveGitInstall.scope ?? 'modport',
+                                    alternateGitMirrorId,
+                                    true,
+                                  );
+                                }}
+                              >
+                                {t('settings.javaSwitchMirror', {
+                                  source: gitMirrorDisplayName(alternateGitMirrorId),
+                                })}
+                              </Button>
+                            )}
+                            <Button
+                              size="sm"
+                              onClick={() => void handleOpenGitManualDownload(alternateGitMirrorId)}
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              {t('settings.javaManualDownload')}
+                            </Button>
+                            {capabilities.local_folder_picker && (
+                              <Button
+                                size="sm"
+                                disabled={gitRequestBusy}
+                                onClick={() => void handleSelectLocalGit()}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                                {t('settings.selectLocalGit')}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Persistent inline Git failure diagnostic card */}
+                  {isGitRow && !chk.ready && !isGitInstalling && showGitFailedCard && effectiveGitInstall && (
+                    <div
+                      data-testid="git-install-error"
+                      className="rounded-[6px] border border-oxide-rule bg-oxide-tint p-3 flex flex-col gap-2.5 text-[11.5px]"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertCircle className="h-4 w-4 shrink-0 text-oxide-text mt-0.5" />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-oxide-text">
+                              {t('settings.gitFailedTitle', {
+                                stage: stageDisplayName(effectiveGitInstall.error_stage),
+                              })}
+                            </div>
+                            {effectiveGitInstall.error && (
+                              <div className="mt-0.5 font-mono text-[11px] text-ink-secondary wrap-anywhere">
+                                {effectiveGitInstall.error}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={t('app.close')}
+                          onClick={() => setDismissedGitFinishedAt(effectiveGitInstall.finished_at ?? -1)}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-ink-muted hover:bg-ink-primary/10 hover:text-ink-primary"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isWindowsHost && alternateGitMirrorId !== activeGitMirrorId && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={checkingEnv}
+                            onClick={() => {
+                              setGitMirrorPref(alternateGitMirrorId);
+                              void handleStartGitInstall(
+                                effectiveGitInstall.scope ?? 'modport',
+                                alternateGitMirrorId,
+                                false,
+                              );
+                            }}
+                          >
+                            {t('settings.javaSwitchMirror', {
+                              source: gitMirrorDisplayName(alternateGitMirrorId),
+                            })}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          disabled={checkingEnv}
+                          onClick={() =>
+                            void handleStartGitInstall(
+                              effectiveGitInstall.scope ?? 'modport',
+                              gitMirrorPref,
+                              false,
+                            )
+                          }
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          {t('settings.javaRetry')}
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => void handleOpenGitManualDownload(activeGitMirrorId)}
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          {t('settings.javaManualDownload')}
+                        </Button>
+                        {capabilities.local_folder_picker && (
+                          <Button
+                            size="sm"
+                            disabled={checkingEnv}
+                            onClick={() => void handleSelectLocalGit()}
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            {t('settings.selectLocalGit')}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Cancelled Git notice */}
+                  {isGitRow && !chk.ready && !isGitInstalling && showGitCancelledCard && effectiveGitInstall && (
+                    <div className="flex items-center justify-between gap-2 rounded-[5px] border border-rule bg-canvas px-3 py-2 text-[11.5px] text-ink-secondary">
+                      <span>{effectiveGitInstall.message || t('settings.gitCancelledNotice')}</span>
+                      <button
+                        type="button"
+                        aria-label={t('app.dismiss')}
+                        onClick={() => setDismissedGitFinishedAt(effectiveGitInstall.finished_at ?? -1)}
                         className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-ink-muted hover:bg-ink-primary/10 hover:text-ink-primary"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -963,7 +1557,7 @@ export function EnvironmentTab({
       </div>
 
       {/* RIGHT COLUMN */}
-      <div className="flex flex-col gap-4">
+      <div className="flex min-w-0 flex-col gap-4">
         {/* Remote Monitor */}
         <section className="rounded-[6px] border border-rule bg-bench p-5 flex flex-col gap-3.5">
           <div className="flex items-start justify-between gap-3">

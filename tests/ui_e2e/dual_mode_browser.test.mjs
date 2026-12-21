@@ -693,11 +693,11 @@ test('Desktop mode E2E: all 9 Precision Foundry views, SSE live push, drafts acr
 
     // Toggle language to English and verify draft survived
     await cdp.evalJs("document.querySelector('button[aria-label=\"切换界面语言\"]').click()");
-    await cdp.waitFor("document.documentElement.lang === 'en' && document.body.innerText.includes('Supervisor Chat')");
+    await cdp.waitFor("document.documentElement.lang === 'en' && document.body.innerText.includes('Supervisor Chat') && document.querySelector('textarea') !== null");
     assert.equal(await cdp.evalJs("document.querySelector('textarea').value"), 'Draft note survives i18n switch');
     // Toggle back to zh-CN
     await cdp.evalJs("document.querySelector('button[aria-label=\"Switch interface language\"]').click()");
-    await cdp.waitFor("document.documentElement.lang === 'zh-CN'");
+    await cdp.waitFor("document.documentElement.lang === 'zh-CN' && document.body.innerText.includes('新建迁移项目')");
 
     // Open 03 Launchpad: local workspace strategy visible by default & probe-verified targets (no '官方支持')
     await cdp.evalJs("Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('新建迁移项目')).click()");
@@ -751,8 +751,8 @@ test('Desktop mode E2E: all 9 Precision Foundry views, SSE live push, drafts acr
     const chromeRoles = await measureSettingsChrome();
     // Verify renamed '默认 fallback 模型' and shortcut button alignment across subagent, default, contract_review, and supervisor
     await cdp.waitFor("document.body.innerText.includes('默认 fallback 模型')");
-    await cdp.evalJs("Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '单独指定模型').click()");
-    await cdp.waitFor("document.querySelector('[data-role=\"subagent\"] button')?.textContent.trim() === '同主编码'");
+    await cdp.evalJs("Array.from(document.querySelectorAll('button')).filter(b => b.textContent.trim() === '单独指定模型').forEach(b => b.click())");
+    await cdp.waitFor("document.querySelector('[data-role=\"subagent\"] button')?.textContent.trim() === '同主编码' && document.querySelector('[data-role=\"default\"] button')?.textContent.trim() === '同主编码'");
     const rolesAlign = await cdp.evalJs(`(() => {
       const coderSelect = document.querySelector('[data-role="coder"] select');
       const cRect = coderSelect?.getBoundingClientRect();
@@ -981,7 +981,7 @@ test('Web mode E2E: LoginPage, rate limit, read-only capability isolation, DAG, 
 
     // Verify Supervisor view is strictly read-only (no textarea composer!)
     await cdp.evalJs("Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Supervisor 对话')).click()");
-    await cdp.waitFor("document.body.innerText.includes('只读历史记录') && document.body.innerText.includes('不消耗模型预算')");
+    await cdp.waitFor("document.body.innerText.includes('只读历史记录') && document.body.innerText.includes('远程监控模式仅支持查看历史记录')");
     assert.equal(await cdp.evalJs("document.querySelector('textarea')"), null);
     await cdp.shot('web-supervisor-readonly');
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .platform_matrix import normalize_java_major
+from .platform_matrix import infer_java_for_minecraft, normalize_java_major
 
 
 def _unwrap_map(val: Any) -> dict[str, Any]:
@@ -69,13 +69,16 @@ _JAVA_PATS = (
 
 
 def _scan_version_evidence(ws: Path, request: Mapping[str, Any]) -> tuple[str, str, list[dict[str, Any]], bool]:
+    from .platform_files import win_long_path
+
+    ws_lp = win_long_path(ws)
     names = {"gradle.properties", "build.gradle", "build.gradle.kts", "libs.versions.toml", "mods.toml", "neoforge.mods.toml", "fabric.mod.json", "quilt.mod.json"}
-    candidates = [p for p in sorted(ws.rglob("*")) if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws).parts and p.name in names]
+    candidates = [p for p in sorted(ws_lp.rglob("*")) if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws_lp).parts and p.name in names]
     req_loader = str(request.get("source_loader_version") or "").strip() or None
     req_java = normalize_java_major(request.get("source_java")) if request.get("source_java") not in (None, "") else None
     loader_val, java_val, evidence = req_loader, req_java, []
     for fpath in candidates:
-        rel = fpath.relative_to(ws).as_posix()
+        rel = fpath.relative_to(ws_lp).as_posix()
         for lineno, line in enumerate(fpath.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if req_loader and re.search(r"(?<![A-Za-z0-9])" + re.escape(req_loader) + r"(?![A-Za-z0-9])", line):
                 evidence.append({"field": "source_loader_version", "value": req_loader, "path": rel, "line": lineno})
@@ -98,7 +101,9 @@ def _scan_version_evidence(ws: Path, request: Mapping[str, Any]) -> tuple[str, s
     has_both = any(e["field"] == "source_loader_version" for e in evidence) and any(e["field"] == "source_java" for e in evidence)
     src_loader = str(request.get("source_loader") or "").strip().lower()
     default_loader = "0.15.11" if src_loader in {"fabric", "quilt"} else "47.3.0"
-    return loader_val or default_loader, java_val or "17", evidence, has_both
+    source_mc = request.get("source_minecraft")
+    fallback = infer_java_for_minecraft(source_mc) if source_mc else "17"
+    return loader_val or default_loader, java_val or fallback, evidence, has_both
 
 
 def detect_source_preparation(ws: Path, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -112,21 +117,26 @@ def detect_source_preparation(ws: Path, request: Mapping[str, Any]) -> dict[str,
         "evidence_count": max(1, len(evidence)),
     }
     if has_both:
-        validate_preparation(doc, ws, request)
+        from .platform_files import win_long_path
+
+        validate_preparation(doc, win_long_path(ws), request)
     return doc
 
 
 def discover_project_topology(ws: Path, *, source: Any, env: Any) -> dict[str, Any]:
     """Write ``.modport/out/project-init.md`` summarizing Gradle subprojects and build configuration."""
+    from .platform_files import win_long_path
+
+    ws_lp = win_long_path(ws)
     src_map, env_map = _unwrap_map(source), _unwrap_map(env)
     names = {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties"}
     build_files = sorted(
-        p.relative_to(ws).as_posix()
-        for p in ws.rglob("*")
-        if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws).parts and p.name in names
+        p.relative_to(ws_lp).as_posix()
+        for p in ws_lp.rglob("*")
+        if p.is_file() and not p.is_symlink() and ".modport" not in p.relative_to(ws_lp).parts and p.name in names
     )
     subprojects = sorted({Path(bf).parent.as_posix() for bf in build_files if "/" in bf and Path(bf).name in {"build.gradle", "build.gradle.kts"}})
-    has_wrapper = (ws / "gradlew").is_file() or (ws / "gradlew.bat").is_file()
+    has_wrapper = (ws_lp / "gradlew").is_file() or (ws_lp / "gradlew.bat").is_file()
     target_loader = str(env_map.get("target_loader") or src_map.get("target_loader") or "neoforge")
     loader_ver = str(env_map.get("loader_version") or env_map.get("neoforge_version") or "")
     lines = [

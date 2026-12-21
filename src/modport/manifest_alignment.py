@@ -1160,10 +1160,12 @@ def extract_tree_manifest(
     fallback_mod_id: str | None = None,
 ) -> dict[str, Any]:
     """Extract static registrations, mod descriptors, and resource inventories from a source/worktree directory."""
-    root = Path(tree_root)
+    from .platform_files import win_long_path
+
+    root = win_long_path(tree_root)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"manifest extraction requires a regular directory: {tree_root}")
-    resolved_root = root.resolve()
+    resolved_root = win_long_path(root.resolve())
     props = _load_gradle_properties(resolved_root)
 
     declared_mod_ids: list[str] = []

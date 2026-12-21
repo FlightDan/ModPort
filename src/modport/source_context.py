@@ -80,6 +80,12 @@ def _jdk_major(home):
     return int(match[1]) if match else 0
 
 
+class _MissingSourceJdk(RuntimeError):
+    def __init__(self, major):
+        super().__init__(f'original source preparation requires Java {major}')
+        self.major = major
+
+
 def _tools(java_version, *, source_storage_root=None):
     """Use already installed official toolchain artifacts; never project tools."""
     if not isinstance(java_version, str) or not re.fullmatch(r'[1-9][0-9]*', java_version):
@@ -128,7 +134,9 @@ def _tools(java_version, *, source_storage_root=None):
                 if major >= required_major:
                     java_homes.append((major, home))
     runtimes = [p for p in runtimes if p.is_file() and _safe_path(p) == p]
-    if not runtimes or not java_homes:
+    if runtimes and not java_homes:
+        raise _MissingSourceJdk(required_major)
+    if not runtimes:
         raise RuntimeError('original source preparation requires installed official '
                            f'NeoFormRuntime {NFRT_VERSION} and Java {required_major} toolchain artifacts')
     return runtimes[0], min(java_homes)[1]
@@ -186,7 +194,24 @@ def prepare_original_sources(session):
     with FileLock(directory / 'preparation.lock', blocking=False):
         if target.is_file():
             return {**result, 'status': 'available', 'archive_bytes': target.stat().st_size}
-        runtime, java_home = _tools(context.get('java'), source_storage_root=storage)
+        try:
+            runtime, java_home = _tools(context.get('java'), source_storage_root=storage)
+        except _MissingSourceJdk as missing:
+            from .java_installer import install_java_runtime
+
+            class AssignmentCancellation:
+                def is_set(self):
+                    return time.time() >= deadline
+
+            _assert_active_owner(session)
+            install_java_runtime(storage, scope='modport', feature_version=missing.major,
+                                 managed_only=True, update_os_user_env=False,
+                                 cancel_event=AssignmentCancellation())
+            _assert_active_owner(session)
+            runtime, java_home = _tools(context.get('java'), source_storage_root=storage)
+            timeout = min(timeout, deadline - time.time())
+            if timeout <= 0:
+                raise TimeoutError('assignment deadline exhausted during source JDK installation')
         workspace = root / 'workspaces/source-context' / uuid4().hex
         workspace.mkdir(parents=True)
         shutil.copyfile(runtime, workspace / 'neoform-runtime.jar')

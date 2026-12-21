@@ -589,7 +589,8 @@ def prepare_external_build(root, worktree, args, **sandbox_kwargs):
         options['timeout_seconds'] -= time.monotonic() - started
         if options['timeout_seconds'] <= 0:
             raise TimeoutError('build deadline exhausted while preparing isolated workspace')
-    native = _build_staged_command(root, stage, values, options, windows=windows, macos=macos)
+    stage_extra = {'macos': True} if macos else {}
+    native = _build_staged_command(root, stage, values, options, windows=windows, **stage_extra)
     if not native_host_paths and git_directory is not None:
         boundary = native.index('--chdir') if '--chdir' in native else native.index('--')
         native[boundary:boundary] = ['--ro-bind', str(git_directory), '/project-git',

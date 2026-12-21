@@ -1405,6 +1405,11 @@
       },
       "DriverHealthSummary": {
         "properties": {
+          "driver_identity": {
+            "default": "unknown",
+            "title": "Driver Identity",
+            "type": "string"
+          },
           "heartbeat_age_seconds": {
             "anyOf": [
               {
@@ -1422,6 +1427,11 @@
             "title": "Lease Held",
             "type": "boolean"
           },
+          "stalled_without_worker": {
+            "default": false,
+            "title": "Stalled Without Worker",
+            "type": "boolean"
+          },
           "status": {
             "default": "unknown",
             "title": "Status",
@@ -1431,6 +1441,11 @@
             "default": "unknown",
             "title": "Watchdog State",
             "type": "string"
+          },
+          "worker_active": {
+            "default": false,
+            "title": "Worker Active",
+            "type": "boolean"
           }
         },
         "title": "DriverHealthSummary",
@@ -1544,6 +1559,17 @@
             },
             "title": "Checks",
             "type": "array"
+          },
+          "git_install": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitInstallStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "java_install": {
             "anyOf": [
@@ -1694,6 +1720,317 @@
         "title": "GitHubStatusResponse",
         "type": "object"
       },
+      "GitInstallStartRequest": {
+        "properties": {
+          "mirror": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "npmmirror",
+              "huaweicloud",
+              "github"
+            ],
+            "title": "Mirror",
+            "type": "string"
+          },
+          "replace_active": {
+            "default": false,
+            "title": "Replace Active",
+            "type": "boolean"
+          },
+          "scope": {
+            "enum": [
+              "modport",
+              "global"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "GitInstallStartRequest",
+        "type": "object"
+      },
+      "GitInstallStartResponse": {
+        "properties": {
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentStatus"
+          },
+          "git_install": {
+            "$ref": "#/components/schemas/GitInstallStatus"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "started": {
+            "title": "Started",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "started",
+          "message",
+          "git_install",
+          "environment"
+        ],
+        "title": "GitInstallStartResponse",
+        "type": "object"
+      },
+      "GitInstallStatus": {
+        "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "attempt": {
+            "default": 0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "downloaded_bytes": {
+            "default": 0,
+            "title": "Downloaded Bytes",
+            "type": "integer"
+          },
+          "elapsed_seconds": {
+            "default": 0.0,
+            "title": "Elapsed Seconds",
+            "type": "number"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "error_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Stage"
+          },
+          "eta_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Eta Seconds"
+          },
+          "extracted_entries": {
+            "default": 0,
+            "title": "Extracted Entries",
+            "type": "integer"
+          },
+          "fallback_used": {
+            "default": false,
+            "title": "Fallback Used",
+            "type": "boolean"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Finished At"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message"
+          },
+          "mirror_id": {
+            "anyOf": [
+              {
+                "enum": [
+                  "npmmirror",
+                  "huaweicloud",
+                  "github"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mirror Id"
+          },
+          "mirror_preference": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "npmmirror",
+              "huaweicloud",
+              "github"
+            ],
+            "title": "Mirror Preference",
+            "type": "string"
+          },
+          "percent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Percent"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "enum": [
+                  "modport",
+                  "global"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Scope"
+          },
+          "source_host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Host"
+          },
+          "speed_bps": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Speed Bps"
+          },
+          "stage": {
+            "default": "idle",
+            "title": "Stage",
+            "type": "string"
+          },
+          "stalled": {
+            "default": false,
+            "title": "Stalled",
+            "type": "boolean"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Started At"
+          },
+          "state": {
+            "default": "idle",
+            "enum": [
+              "idle",
+              "running",
+              "cancelling",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "total_attempts": {
+            "default": 0,
+            "title": "Total Attempts",
+            "type": "integer"
+          },
+          "total_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Bytes"
+          },
+          "total_entries": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total Entries"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "title": "GitInstallStatus",
+        "type": "object"
+      },
       "GraphArtifactRef": {
         "properties": {
           "name": {
@@ -1818,6 +2155,255 @@
           }
         },
         "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "InvocationDecision": {
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "target_ticket_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ticket Id"
+          },
+          "target_ticket_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Ticket Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "action",
+          "target_ticket_id",
+          "target_ticket_ids",
+          "reason"
+        ],
+        "title": "InvocationDecision",
+        "type": "object"
+      },
+      "InvocationDetailResponse": {
+        "properties": {
+          "agent": {
+            "default": "",
+            "title": "Agent",
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InvocationDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Decision Action"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Duration Seconds"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "input_preview": {
+            "title": "Input Preview",
+            "type": "string"
+          },
+          "invocation_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InvocationError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "output_preview": {
+            "title": "Output Preview",
+            "type": "string"
+          },
+          "request_id": {
+            "default": "",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "state": {
+            "default": "unknown",
+            "title": "State",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "target_stage_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Stage Id"
+          },
+          "target_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Task Id"
+          },
+          "trigger_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InvocationTriggerError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trigger_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Kind"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "id",
+          "trigger_kind",
+          "decision",
+          "trigger_error",
+          "invocation_error",
+          "input_preview",
+          "output_preview"
+        ],
+        "title": "InvocationDetailResponse",
+        "type": "object"
+      },
+      "InvocationError": {
+        "properties": {
+          "details": {
+            "title": "Details",
+            "type": "string"
+          },
+          "error_type": {
+            "title": "Error Type",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error_type",
+          "message",
+          "details"
+        ],
+        "title": "InvocationError",
+        "type": "object"
+      },
+      "InvocationTriggerError": {
+        "properties": {
+          "error_code": {
+            "title": "Error Code",
+            "type": "string"
+          },
+          "error_type": {
+            "title": "Error Type",
+            "type": "string"
+          },
+          "log_excerpt": {
+            "title": "Log Excerpt",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error_type",
+          "error_code",
+          "message",
+          "log_excerpt"
+        ],
+        "title": "InvocationTriggerError",
         "type": "object"
       },
       "JavaInstallStartRequest": {
@@ -2159,6 +2745,30 @@
             "default": null,
             "title": "Created At"
           },
+          "decision_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Decision Action"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Duration Seconds"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -2172,12 +2782,115 @@
             "default": "unknown",
             "title": "State",
             "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "target_stage_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Stage Id"
+          },
+          "target_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Task Id"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
           }
         },
         "required": [
           "id"
         ],
         "title": "LiveEvent",
+        "type": "object"
+      },
+      "LocalGitRequest": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "LocalGitRequest",
+        "type": "object"
+      },
+      "LocalGitResponse": {
+        "properties": {
+          "cancelled": {
+            "default": false,
+            "title": "Cancelled",
+            "type": "boolean"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/EnvironmentStatus"
+          },
+          "git_executable": {
+            "title": "Git Executable",
+            "type": "string"
+          },
+          "git_home": {
+            "title": "Git Home",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version"
+          }
+        },
+        "required": [
+          "git_home",
+          "git_executable",
+          "detail",
+          "message",
+          "environment"
+        ],
+        "title": "LocalGitResponse",
         "type": "object"
       },
       "LocalInstancesRequest": {
@@ -3252,6 +3965,48 @@
       },
       "ReworkRequest": {
         "properties": {
+          "additional_agent_assignments": {
+            "anyOf": [
+              {
+                "maximum": 1000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Additional Agent Assignments"
+          },
+          "additional_seconds": {
+            "anyOf": [
+              {
+                "maximum": 31536000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Additional Seconds"
+          },
+          "additional_tokens": {
+            "anyOf": [
+              {
+                "maximum": 100000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Additional Tokens"
+          },
           "instructions": {
             "anyOf": [
               {
@@ -3295,6 +4050,18 @@
             ],
             "default": null,
             "title": "Target Ticket Ids"
+          },
+          "unlimited_budget": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unlimited Budget"
           }
         },
         "title": "ReworkRequest",
@@ -3613,6 +4380,18 @@
       "RunBudget": {
         "additionalProperties": true,
         "properties": {
+          "deadline_paused": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Deadline Paused"
+          },
           "exhausted": {
             "anyOf": [
               {
@@ -3649,6 +4428,30 @@
             "default": null,
             "title": "Max Tokens"
           },
+          "remaining_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Remaining Seconds"
+          },
+          "time_exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Time Exhausted"
+          },
           "token_breakdown": {
             "anyOf": [
               {
@@ -3659,6 +4462,18 @@
               }
             ],
             "default": null
+          },
+          "token_exhausted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Exhausted"
           },
           "token_usage_complete": {
             "anyOf": [
@@ -3671,6 +4486,18 @@
             ],
             "default": null,
             "title": "Token Usage Complete"
+          },
+          "unlimited_budget": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unlimited Budget"
           },
           "used_tokens": {
             "anyOf": [
@@ -4365,7 +5192,9 @@
               "prepare_workspace",
               "check_environment",
               "install_java_modport",
-              "install_java_global"
+              "install_java_global",
+              "install_git_modport",
+              "install_git_global"
             ],
             "title": "Action",
             "type": "string"
@@ -4376,7 +5205,10 @@
                 "enum": [
                   "auto",
                   "tuna",
-                  "adoptium"
+                  "adoptium",
+                  "npmmirror",
+                  "huaweicloud",
+                  "github"
                 ],
                 "type": "string"
               },
@@ -4765,6 +5597,11 @@
             "default": null,
             "title": "Block Reason"
           },
+          "can_extend_budget": {
+            "default": false,
+            "title": "Can Extend Budget",
+            "type": "boolean"
+          },
           "can_unblock": {
             "default": false,
             "title": "Can Unblock",
@@ -4814,6 +5651,16 @@
             },
             "title": "Recommended Targets",
             "type": "array"
+          },
+          "time_exhausted": {
+            "default": false,
+            "title": "Time Exhausted",
+            "type": "boolean"
+          },
+          "token_exhausted": {
+            "default": false,
+            "title": "Token Exhausted",
+            "type": "boolean"
           }
         },
         "title": "UnblockAction",
@@ -6020,6 +6867,37 @@
         ]
       }
     },
+    "/api/local-git": {
+      "post": {
+        "operationId": "register_local_git_api_local_git_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalGitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalGitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Register Local Git",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
     "/api/local-instances": {
       "post": {
         "operationId": "register_local_instances_api_local_instances_post",
@@ -6734,6 +7612,57 @@
         ]
       }
     },
+    "/api/runs/{run_id}/invocations/{invocation_id}": {
+      "get": {
+        "operationId": "get_invocation_api_runs__run_id__invocations__invocation_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invocation_id",
+            "required": true,
+            "schema": {
+              "title": "Invocation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvocationDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Invocation",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/api/runs/{run_id}/live": {
       "get": {
         "operationId": "web_run_live_api_runs__run_id__live_get",
@@ -6971,6 +7900,100 @@
           }
         },
         "summary": "Run Setup",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/git": {
+      "get": {
+        "operationId": "get_git_install_status_api_setup_git_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitInstallStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Git Install Status",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/git/cancel": {
+      "post": {
+        "operationId": "cancel_git_install_api_setup_git_cancel_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitInstallStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Cancel Git Install",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/git/clear-custom": {
+      "post": {
+        "operationId": "clear_custom_git_api_setup_git_clear_custom_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Clear Custom Git",
+        "tags": [
+          "desktop"
+        ]
+      }
+    },
+    "/api/setup/git/start": {
+      "post": {
+        "operationId": "start_git_install_api_setup_git_start_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitInstallStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitInstallStartResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Git Install",
         "tags": [
           "desktop"
         ]

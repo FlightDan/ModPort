@@ -342,6 +342,57 @@ class TuiCoreAndBackendTests(unittest.TestCase):
                 self.assertIn("ModPort TUI installed", res.stdout)
                 self.assertTrue((prefix / "bin" / "modport").is_file())
                 self.assertTrue((prefix / "bin" / "modport-tui").is_file())
+                launch_ok = subprocess.run([str(prefix / "bin" / "modport")], capture_output=True, text=True, check=False)
+                self.assertEqual(0, launch_ok.returncode)
+
+                corrupted = root / "truncated.tar.gz"
+                corrupted.write_bytes(archive.read_bytes()[:16])
+                bad_upgrade = subprocess.run(
+                    ["bash", str(installer), "--archive", str(corrupted), "--prefix", str(prefix)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(0, bad_upgrade.returncode)
+                still_ok = subprocess.run([str(prefix / "bin" / "modport")], capture_output=True, text=True, check=False)
+                self.assertEqual(0, still_ok.returncode)
+                self.assertEqual([], list((prefix / "share").glob(".modport-tui-*")))
+
+                empty_bundle = root / "EmptyBundle"
+                empty_bundle.mkdir()
+                (empty_bundle / "README.txt").write_text("not a bundle\n", encoding="utf-8")
+                invalid_archive = root / "invalid.tar.gz"
+                with tarfile.open(invalid_archive, "w:gz") as tf:
+                    tf.add(empty_bundle, arcname="ModPort-linux-x64")
+                invalid_upgrade = subprocess.run(
+                    ["bash", str(installer), "--archive", str(invalid_archive), "--prefix", str(prefix)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(0, invalid_upgrade.returncode)
+                still_ok2 = subprocess.run([str(prefix / "bin" / "modport")], capture_output=True, text=True, check=False)
+                self.assertEqual(0, still_ok2.returncode)
+                self.assertEqual([], list((prefix / "share").glob(".modport-tui-*")))
+
+                # Read-only subdirectories inside installed bundle are cleaned up on valid upgrade and uninstall
+                ro_installed = prefix / "share" / "modport-tui" / "frozen_meta"
+                ro_installed.mkdir(parents=True, exist_ok=True)
+                (ro_installed / "manifest.json").write_text("{}", encoding="utf-8")
+                (ro_installed / "manifest.json").chmod(0o444)
+                ro_installed.chmod(0o555)
+                subprocess.run(
+                    ["bash", str(installer), "--archive", str(archive), "--prefix", str(prefix)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual([], list((prefix / "share").glob(".modport-tui-*")))
+                ro_installed2 = prefix / "share" / "modport-tui" / "frozen_meta"
+                ro_installed2.mkdir(parents=True, exist_ok=True)
+                (ro_installed2 / "manifest.json").write_text("{}", encoding="utf-8")
+                (ro_installed2 / "manifest.json").chmod(0o444)
+                ro_installed2.chmod(0o555)
 
                 subprocess.run(
                     ["bash", str(installer), "--uninstall", "--prefix", str(prefix)],
@@ -350,6 +401,7 @@ class TuiCoreAndBackendTests(unittest.TestCase):
                     check=True,
                 )
                 self.assertFalse((prefix / "bin" / "modport-tui").exists())
+                self.assertFalse((prefix / "share" / "modport-tui").exists())
 
 
 class TuiPilotInteractionTests(unittest.IsolatedAsyncioTestCase):

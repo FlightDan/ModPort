@@ -496,8 +496,25 @@ class ProbeLifecycleValidationTests(unittest.TestCase):
                 source_commit=sha,
             )
 
+            def _git_subcmd(argv):
+                seq = list(argv)
+                if not seq or seq[0] != "git":
+                    return None
+                idx = 1
+                while idx < len(seq):
+                    tok = str(seq[idx])
+                    if tok in {"-c", "-C", "--git-dir", "--work-tree"}:
+                        idx += 2
+                        continue
+                    if tok.startswith("-"):
+                        idx += 1
+                        continue
+                    return tok
+                return None
+
             def fake_exec(args, **kwargs):
-                if args[:2] == ["git", "clone"]:
+                subcmd = _git_subcmd(args)
+                if subcmd == "clone":
                     dest = Path(args[-1])
                     dest.mkdir(parents=True, exist_ok=True)
                     (dest / "gradlew").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -506,7 +523,7 @@ class ProbeLifecycleValidationTests(unittest.TestCase):
                         encoding="utf-8",
                     )
                     return subprocess.CompletedProcess(args, 0, "", "")
-                if args[:2] == ["git", "rev-parse"]:
+                if subcmd == "rev-parse":
                     return subprocess.CompletedProcess(args, 0, "3d7024a281f636d65be86d307fc644cd0e79efe3\n", "")
                 return subprocess.CompletedProcess(args, 0, "", "")
 

@@ -106,7 +106,10 @@ def validate_examples(root):
     try:
         from ..telemetry import probe_process
     except ImportError:  # Preserve the standalone bundle CLI.
-        probe_process = subprocess.run
+        def probe_process(argv, **kwargs):
+            if os.name == 'nt':
+                kwargs.setdefault('creationflags', getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            return subprocess.run(argv, **kwargs)
     process = probe_process(
         [sys.executable, '-I', str(Path(__file__).with_name('scan.py')),
          '--_validate-bundle', str(root)], stdout=subprocess.PIPE,

@@ -6,6 +6,7 @@ import type {
   BillingSettings,
   BootstrapResponse,
   Capabilities,
+  GitInstallStatus,
   JavaInstallStatus,
   ModelConfig,
   PreferencesSettings,
@@ -36,6 +37,8 @@ export function SettingsView({
   updateStatus,
   javaInstall,
   onJavaInstallChange,
+  gitInstall,
+  onGitInstallChange,
   activeTab,
   onChangeTab,
   onSetLocale,
@@ -49,6 +52,8 @@ export function SettingsView({
   updateStatus: UpdateStatus;
   javaInstall?: JavaInstallStatus | null;
   onJavaInstallChange?: (next: JavaInstallStatus) => void;
+  gitInstall?: GitInstallStatus | null;
+  onGitInstallChange?: (next: GitInstallStatus) => void;
   activeTab?: SettingsTabId;
   onChangeTab?: (tab: SettingsTabId) => void;
   onSetLocale: (lang: 'zh-CN' | 'en') => void;
@@ -438,6 +443,8 @@ export function SettingsView({
                 locale={locale}
                 javaInstall={javaInstall}
                 onJavaInstallChange={onJavaInstallChange}
+                gitInstall={gitInstall}
+                onGitInstallChange={onGitInstallChange}
                 onChangePreferences={setPreferences}
                 onChangeRemoteMonitor={setRemoteMonitor}
                 onRefreshBootstrap={onRefreshBootstrap}

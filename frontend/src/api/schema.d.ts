@@ -142,6 +142,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/local-git": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Register Local Git */
+        post: operations["register_local_git_api_local_git_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/local-instances": {
         parameters: {
             query?: never;
@@ -451,6 +468,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/invocations/{invocation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Invocation */
+        get: operations["get_invocation_api_runs__run_id__invocations__invocation_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/live": {
         parameters: {
             query?: never;
@@ -547,6 +581,74 @@ export interface paths {
         put?: never;
         /** Run Setup */
         post: operations["run_setup_api_setup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/setup/git": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Git Install Status */
+        get: operations["get_git_install_status_api_setup_git_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/setup/git/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Git Install */
+        post: operations["cancel_git_install_api_setup_git_cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/setup/git/clear-custom": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear Custom Git */
+        post: operations["clear_custom_git_api_setup_git_clear_custom_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/setup/git/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start Git Install */
+        post: operations["start_git_install_api_setup_git_start_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1512,6 +1614,11 @@ export interface components {
         /** DriverHealthSummary */
         DriverHealthSummary: {
             /**
+             * Driver Identity
+             * @default unknown
+             */
+            driver_identity?: string;
+            /**
              * Heartbeat Age Seconds
              * @default null
              */
@@ -1522,6 +1629,11 @@ export interface components {
              */
             lease_held?: boolean;
             /**
+             * Stalled Without Worker
+             * @default false
+             */
+            stalled_without_worker?: boolean;
+            /**
              * Status
              * @default unknown
              */
@@ -1531,6 +1643,11 @@ export interface components {
              * @default unknown
              */
             watchdog_state?: string;
+            /**
+             * Worker Active
+             * @default false
+             */
+            worker_active?: boolean;
         };
         /** EnvironmentCheck */
         EnvironmentCheck: {
@@ -1577,6 +1694,8 @@ export interface components {
         EnvironmentStatus: {
             /** Checks */
             checks?: components["schemas"]["EnvironmentCheck"][];
+            /** @default null */
+            git_install?: components["schemas"]["GitInstallStatus"] | null;
             /** @default null */
             java_install?: components["schemas"]["JavaInstallStatus"] | null;
             /** Ready */
@@ -1634,6 +1753,164 @@ export interface components {
              */
             repository?: string | null;
         };
+        /** GitInstallStartRequest */
+        GitInstallStartRequest: {
+            /**
+             * Mirror
+             * @default auto
+             * @enum {string}
+             */
+            mirror?: "auto" | "npmmirror" | "huaweicloud" | "github";
+            /**
+             * Replace Active
+             * @default false
+             */
+            replace_active?: boolean;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "modport" | "global";
+        };
+        /** GitInstallStartResponse */
+        GitInstallStartResponse: {
+            environment: components["schemas"]["EnvironmentStatus"];
+            git_install: components["schemas"]["GitInstallStatus"];
+            /** Message */
+            message: string;
+            /** Started */
+            started: boolean;
+        };
+        /** GitInstallStatus */
+        GitInstallStatus: {
+            /**
+             * Active
+             * @default false
+             */
+            active?: boolean;
+            /**
+             * Attempt
+             * @default 0
+             */
+            attempt?: number;
+            /**
+             * Downloaded Bytes
+             * @default 0
+             */
+            downloaded_bytes?: number;
+            /**
+             * Elapsed Seconds
+             * @default 0
+             */
+            elapsed_seconds?: number;
+            /**
+             * Error
+             * @default null
+             */
+            error?: string | null;
+            /**
+             * Error Stage
+             * @default null
+             */
+            error_stage?: string | null;
+            /**
+             * Eta Seconds
+             * @default null
+             */
+            eta_seconds?: number | null;
+            /**
+             * Extracted Entries
+             * @default 0
+             */
+            extracted_entries?: number;
+            /**
+             * Fallback Used
+             * @default false
+             */
+            fallback_used?: boolean;
+            /**
+             * Finished At
+             * @default null
+             */
+            finished_at?: number | null;
+            /**
+             * Message
+             * @default null
+             */
+            message?: string | null;
+            /**
+             * Mirror Id
+             * @default null
+             */
+            mirror_id?: ("npmmirror" | "huaweicloud" | "github") | null;
+            /**
+             * Mirror Preference
+             * @default auto
+             * @enum {string}
+             */
+            mirror_preference?: "auto" | "npmmirror" | "huaweicloud" | "github";
+            /**
+             * Percent
+             * @default null
+             */
+            percent?: number | null;
+            /**
+             * Scope
+             * @default null
+             */
+            scope?: ("modport" | "global") | null;
+            /**
+             * Source Host
+             * @default null
+             */
+            source_host?: string | null;
+            /**
+             * Speed Bps
+             * @default null
+             */
+            speed_bps?: number | null;
+            /**
+             * Stage
+             * @default idle
+             */
+            stage?: string;
+            /**
+             * Stalled
+             * @default false
+             */
+            stalled?: boolean;
+            /**
+             * Started At
+             * @default null
+             */
+            started_at?: number | null;
+            /**
+             * State
+             * @default idle
+             * @enum {string}
+             */
+            state?: "idle" | "running" | "cancelling" | "succeeded" | "failed" | "cancelled";
+            /**
+             * Total Attempts
+             * @default 0
+             */
+            total_attempts?: number;
+            /**
+             * Total Bytes
+             * @default null
+             */
+            total_bytes?: number | null;
+            /**
+             * Total Entries
+             * @default null
+             */
+            total_entries?: number | null;
+            /**
+             * Updated At
+             * @default null
+             */
+            updated_at?: number | null;
+        };
         /** GraphArtifactRef */
         GraphArtifactRef: {
             /** Name */
@@ -1687,6 +1964,101 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** InvocationDecision */
+        InvocationDecision: {
+            /** Action */
+            action: string;
+            /** Reason */
+            reason: string;
+            /** Target Ticket Id */
+            target_ticket_id: string | null;
+            /** Target Ticket Ids */
+            target_ticket_ids: string[];
+        };
+        /** InvocationDetailResponse */
+        InvocationDetailResponse: {
+            /**
+             * Agent
+             * @default
+             */
+            agent?: string;
+            /**
+             * Created At
+             * @default null
+             */
+            created_at?: number | null;
+            decision: components["schemas"]["InvocationDecision"] | null;
+            /**
+             * Decision Action
+             * @default null
+             */
+            decision_action?: string | null;
+            /**
+             * Duration Seconds
+             * @default null
+             */
+            duration_seconds?: number | null;
+            /** Id */
+            id: string;
+            /** Input Preview */
+            input_preview: string;
+            invocation_error: components["schemas"]["InvocationError"] | null;
+            /** Output Preview */
+            output_preview: string;
+            /**
+             * Request Id
+             * @default
+             */
+            request_id?: string;
+            /**
+             * State
+             * @default unknown
+             */
+            state?: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary?: string;
+            /**
+             * Target Stage Id
+             * @default null
+             */
+            target_stage_id?: string | null;
+            /**
+             * Target Task Id
+             * @default null
+             */
+            target_task_id?: string | null;
+            trigger_error: components["schemas"]["InvocationTriggerError"] | null;
+            /** Trigger Kind */
+            trigger_kind: string | null;
+            /**
+             * Updated At
+             * @default null
+             */
+            updated_at?: number | null;
+        };
+        /** InvocationError */
+        InvocationError: {
+            /** Details */
+            details: string;
+            /** Error Type */
+            error_type: string;
+            /** Message */
+            message: string;
+        };
+        /** InvocationTriggerError */
+        InvocationTriggerError: {
+            /** Error Code */
+            error_code: string;
+            /** Error Type */
+            error_type: string;
+            /** Log Excerpt */
+            log_excerpt: string;
+            /** Message */
+            message: string;
         };
         /** JavaInstallStartRequest */
         JavaInstallStartRequest: {
@@ -1859,6 +2231,16 @@ export interface components {
              * @default null
              */
             created_at?: number | null;
+            /**
+             * Decision Action
+             * @default null
+             */
+            decision_action?: string | null;
+            /**
+             * Duration Seconds
+             * @default null
+             */
+            duration_seconds?: number | null;
             /** Id */
             id: string;
             /**
@@ -1871,6 +2253,53 @@ export interface components {
              * @default unknown
              */
             state?: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary?: string;
+            /**
+             * Target Stage Id
+             * @default null
+             */
+            target_stage_id?: string | null;
+            /**
+             * Target Task Id
+             * @default null
+             */
+            target_task_id?: string | null;
+            /**
+             * Updated At
+             * @default null
+             */
+            updated_at?: number | null;
+        };
+        /** LocalGitRequest */
+        LocalGitRequest: {
+            /** Path */
+            path: string;
+        };
+        /** LocalGitResponse */
+        LocalGitResponse: {
+            /**
+             * Cancelled
+             * @default false
+             */
+            cancelled?: boolean;
+            /** Detail */
+            detail: string;
+            environment: components["schemas"]["EnvironmentStatus"];
+            /** Git Executable */
+            git_executable: string;
+            /** Git Home */
+            git_home: string;
+            /** Message */
+            message: string;
+            /**
+             * Version
+             * @default null
+             */
+            version?: string | null;
         };
         /** LocalInstancesRequest */
         LocalInstancesRequest: {
@@ -2393,6 +2822,21 @@ export interface components {
         /** ReworkRequest */
         ReworkRequest: {
             /**
+             * Additional Agent Assignments
+             * @default null
+             */
+            additional_agent_assignments?: number | null;
+            /**
+             * Additional Seconds
+             * @default null
+             */
+            additional_seconds?: number | null;
+            /**
+             * Additional Tokens
+             * @default null
+             */
+            additional_tokens?: number | null;
+            /**
              * Instructions
              * @default null
              */
@@ -2412,6 +2856,11 @@ export interface components {
              * @default null
              */
             target_ticket_ids?: string[] | null;
+            /**
+             * Unlimited Budget
+             * @default null
+             */
+            unlimited_budget?: boolean | null;
         };
         /** ReworkResponse */
         ReworkResponse: {
@@ -2556,6 +3005,11 @@ export interface components {
         /** RunBudget */
         RunBudget: {
             /**
+             * Deadline Paused
+             * @default null
+             */
+            deadline_paused?: boolean | null;
+            /**
              * Exhausted
              * @default null
              */
@@ -2570,13 +3024,33 @@ export interface components {
              * @default null
              */
             max_tokens?: number | null;
+            /**
+             * Remaining Seconds
+             * @default null
+             */
+            remaining_seconds?: number | null;
+            /**
+             * Time Exhausted
+             * @default null
+             */
+            time_exhausted?: boolean | null;
             /** @default null */
             token_breakdown?: components["schemas"]["TokenBreakdown"] | null;
+            /**
+             * Token Exhausted
+             * @default null
+             */
+            token_exhausted?: boolean | null;
             /**
              * Token Usage Complete
              * @default null
              */
             token_usage_complete?: boolean | null;
+            /**
+             * Unlimited Budget
+             * @default null
+             */
+            unlimited_budget?: boolean | null;
             /**
              * Used Tokens
              * @default null
@@ -2857,12 +3331,12 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "prepare_workspace" | "check_environment" | "install_java_modport" | "install_java_global";
+            action: "prepare_workspace" | "check_environment" | "install_java_modport" | "install_java_global" | "install_git_modport" | "install_git_global";
             /**
              * Mirror
              * @default null
              */
-            mirror?: ("auto" | "tuna" | "adoptium") | null;
+            mirror?: ("auto" | "tuna" | "adoptium" | "npmmirror" | "huaweicloud" | "github") | null;
         };
         /** SetupResponse */
         SetupResponse: {
@@ -3028,6 +3502,11 @@ export interface components {
              */
             block_reason?: string | null;
             /**
+             * Can Extend Budget
+             * @default false
+             */
+            can_extend_budget?: boolean;
+            /**
              * Can Unblock
              * @default false
              */
@@ -3048,6 +3527,16 @@ export interface components {
             recommended_labels?: string[];
             /** Recommended Targets */
             recommended_targets?: string[];
+            /**
+             * Time Exhausted
+             * @default false
+             */
+            time_exhausted?: boolean;
+            /**
+             * Token Exhausted
+             * @default false
+             */
+            token_exhausted?: boolean;
         };
         /** UnblockTarget */
         UnblockTarget: {
@@ -3752,6 +4241,30 @@ export interface operations {
             };
         };
     };
+    register_local_git_api_local_git_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LocalGitRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LocalGitResponse"];
+                };
+            };
+        };
+    };
     register_local_instances_api_local_instances_post: {
         parameters: {
             query?: never;
@@ -4299,6 +4812,38 @@ export interface operations {
             };
         };
     };
+    get_invocation_api_runs__run_id__invocations__invocation_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+                invocation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvocationDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     web_run_live_api_runs__run_id__live_get: {
         parameters: {
             query?: never;
@@ -4469,6 +5014,90 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SetupResponse"];
+                };
+            };
+        };
+    };
+    get_git_install_status_api_setup_git_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitInstallStatus"];
+                };
+            };
+        };
+    };
+    cancel_git_install_api_setup_git_cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitInstallStatus"];
+                };
+            };
+        };
+    };
+    clear_custom_git_api_setup_git_clear_custom_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SetupResponse"];
+                };
+            };
+        };
+    };
+    start_git_install_api_setup_git_start_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitInstallStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitInstallStartResponse"];
                 };
             };
         };

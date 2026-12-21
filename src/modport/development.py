@@ -574,28 +574,33 @@ def workspace_changed_project_paths(ws: Path, ephem_meta: Mapping[str, Any] | No
 
 
 def _sync_commit_into_workspace(ctx: StepContext, commit_sha: str) -> None:
+    from .platform_files import win_long_path, win_rmtree
+
     ws = ctx.workspace
-    stage = ws.parent / f".integrate-checkout-{ctx.ticket_id.replace(':', '_')}"
+    safe_tid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(ctx.ticket_id))[:48]
+    stage = ws.parent / f".integrate-checkout-{safe_tid}"
     try:
         ctx.git.checkout_workspace(stage, commit_sha)
         preserve = {".modport", ".sdk-workspace-id", ".AgentAppinfo", ".sdk-context"}
-        for child in list(ws.iterdir()):
+        ws_lp = win_long_path(ws)
+        stage_lp = win_long_path(stage)
+        for child in list(ws_lp.iterdir()):
             if child.name in preserve:
                 continue
             if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
+                win_rmtree(child)
             else:
                 child.unlink(missing_ok=True)
-        for src in stage.iterdir():
+        for src in stage_lp.iterdir():
             if src.name in preserve:
                 continue
-            dst = ws / src.name
+            dst = ws_lp / src.name
             if src.is_dir():
                 shutil.copytree(src, dst)
             else:
                 shutil.copy2(src, dst)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        win_rmtree(stage, ignore_errors=True)
 
 
 def integrate_coder_units(

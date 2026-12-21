@@ -10,6 +10,12 @@ edition = "2021"
 name = "modport_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Embed `../src/modport/ui_static` by default so direct `cargo build --release`
+# cross-compilations never ship a `devUrl` shell; `tauri dev` passes `--no-default-features`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

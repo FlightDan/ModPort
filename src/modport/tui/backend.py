@@ -52,6 +52,7 @@ class TuiBackend:
     def close(self) -> None:
         for attr, method in (
             ("java_installer", "shutdown"),
+            ("git_installer", "shutdown"),
             ("remote_monitor", "stop"),
             ("github", "close"),
         ):
@@ -168,6 +169,26 @@ class TuiBackend:
     def cancel_java_install(self) -> dict[str, Any]:
         return dict(self.request("POST", "/api/setup/java/cancel", {}))
 
+    def start_git_install(
+        self,
+        *,
+        scope: str = "modport",
+        mirror: str = "auto",
+    ) -> dict[str, Any]:
+        return dict(
+            self.request(
+                "POST",
+                "/api/setup/git/start",
+                {"scope": scope, "mirror": mirror, "replace_active": False},
+            )
+        )
+
+    def get_git_install_status(self) -> dict[str, Any]:
+        return dict(self.request("GET", "/api/setup/git"))
+
+    def cancel_git_install(self) -> dict[str, Any]:
+        return dict(self.request("POST", "/api/setup/git/cancel", {}))
+
     def inspect_repository(self, repository: str, revision: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"repository": repository.strip()}
         if revision and revision.strip():
@@ -243,6 +264,10 @@ class TuiBackend:
         target_ticket_ids: Sequence[str] | None = None,
         instructions: str | None = None,
         resume_only: bool = False,
+        additional_seconds: int | None = None,
+        additional_tokens: int | None = None,
+        additional_agent_assignments: int | None = None,
+        unlimited_budget: bool | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "resume_only": bool(resume_only),
@@ -252,6 +277,14 @@ class TuiBackend:
             body["target_ticket_ids"] = list(target_ticket_ids)
         if instructions and instructions.strip():
             body["instructions"] = instructions.strip()
+        if additional_seconds is not None:
+            body["additional_seconds"] = int(additional_seconds)
+        if additional_tokens is not None:
+            body["additional_tokens"] = int(additional_tokens)
+        if additional_agent_assignments is not None:
+            body["additional_agent_assignments"] = int(additional_agent_assignments)
+        if unlimited_budget is not None:
+            body["unlimited_budget"] = bool(unlimited_budget)
         return dict(self.request("POST", f"/api/runs/{quote(run_id, safe='')}/rework", body))
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:

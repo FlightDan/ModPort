@@ -126,19 +126,16 @@ def gradle_supports_bootstrap_java(gradle_version: str | None, java_major: int) 
     nums = parse_mc_version_tuple(gradle_version)
     if not nums:
         return 17 <= java_major <= 25
-    major = nums[0]
-    minor = nums[1] if len(nums) >= 2 else 0
-    if major >= 9:
-        return 17 <= java_major <= 25
-    if major == 8:
-        if minor >= 10:
-            return 8 <= java_major <= 23
-        if minor >= 5:
-            return 8 <= java_major <= 21
-        return 8 <= java_major <= 20
-    if major == 7:
-        return 8 <= java_major <= 19
-    return 8 <= java_major <= 17
+    # Gradle compatibility matrix, "Support for running Gradle" column.
+    minimum = {
+        8: (2, 0), 9: (4, 3), 10: (4, 7), 11: (5, 0), 12: (5, 4),
+        13: (6, 0), 14: (6, 3), 15: (6, 7), 16: (7, 0), 17: (7, 3),
+        18: (7, 5), 19: (7, 6), 20: (8, 3), 21: (8, 5), 22: (8, 8),
+        23: (8, 10), 24: (8, 14), 25: (9, 1), 26: (9, 4), 27: (9, 8),
+    }
+    version = (nums[0], nums[1] if len(nums) > 1 else 0)
+    return (java_major in minimum and version >= minimum[java_major]
+            and (version < (9, 0) or java_major >= 17))
 
 
 def load_project_properties(project_root: Path) -> dict[str, str]:

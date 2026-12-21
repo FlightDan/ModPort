@@ -144,6 +144,23 @@ class _InertSupervisor:
 
 
 class JavaDiscoveryAndInstallerTests(unittest.TestCase):
+    def test_requested_major_skips_wrong_jdk_and_same_major_jre(self):
+        prior = _write_fake_jdk(self.data_root / "toolchains/jdks/temurin-21", 21)
+        jre = _write_fake_jdk(self.home_dir / ".jdks/jre-17", 17, include_javac=False)
+        opener, calls = _make_fake_adoptium_opener(_build_fake_jdk_tar_gz(17), filename="OpenJDK17U-jdk.tar.gz")
+        env = {"PATH": "", "JAVA_HOME": str(jre)}
+        options = dict(feature_version=17, home_dir=self.home_dir, which_fn=lambda _: None,
+                       include_system_dirs=False, environ=env, opener=opener,
+                       update_os_user_env=False, verify_runner=lambda *args: None)
+        result = install_java_runtime(self.data_root, **options)
+        self.assertFalse(result.reused_existing)
+        self.assertTrue(result.runtime.has_javac)
+        self.assertEqual(17, result.runtime.major)
+        self.assertEqual({"PATH": "", "JAVA_HOME": str(jre)}, env)
+        self.assertTrue((prior / "release").is_file())
+        self.assertTrue(install_java_runtime(self.data_root, **options).reused_existing)
+        self.assertEqual(2, len(calls))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -332,6 +349,9 @@ class JavaDiscoveryAndInstallerTests(unittest.TestCase):
             java_zh = next(c for c in env_zh["checks"] if c["id"] == "java")
             java_en = next(c for c in env_en["checks"] if c["id"] == "java")
             self.assertFalse(java_zh["ready"])
+            self.assertTrue(java_zh["optional"])
+            self.assertEqual(env_zh["ready"], all(c["ready"] for c in env_zh["checks"]
+                                                  if c["id"] != "java" and not c.get("optional")))
             self.assertEqual(java_zh["action"], "install_java_modport")
             self.assertEqual(java_zh["action_label"], "安装到 ModPort 目录（推荐）")
             self.assertEqual(java_zh["secondary_action"], "install_java_global")

@@ -56,14 +56,16 @@ pnpm build
 ./frontend/node_modules/.bin/tauri build
 ```
 
-如需组装包含嵌入式 Python 运行时、Dispatcher SDK 与对应源码的便携分发包，组装脚本使用 Python 3.12+。将已编译的 Tauri 二进制文件置于 `src-tauri/target/release/`（或传入 `--tauri-binary PATH` / 准备 `tauri-<platform>.zip`），并准备官方 Python 运行时到 `build/desktop/downloads/`：
+若直接调用 Cargo 交叉编译（如 `--target aarch64-apple-darwin`），须保持 `src-tauri/Cargo.toml` 默认启用的 `custom-protocol` 特性（或显式传入 `--features tauri/custom-protocol`），以确保 `src/modport/ui_static/` 静态资源嵌入二进制而非回退到 `devUrl`。`scripts/build_desktop.py` 在组装前会校验外壳二进制已内嵌当前前端构建产物。
+
+如需组装包含嵌入式 Python 运行时、Dispatcher SDK 与对应源码的便携分发包，组装脚本使用 Python 3.12+。将已编译的 Tauri 二进制文件置于 `src-tauri/target/<rust-target>/release/` 或 `src-tauri/target/release/`（或传入 `--tauri-binary PATH` / 准备 `tauri-<platform>.zip`），并准备官方 Python 运行时到 `build/desktop/downloads/`：
 
 | 文件 | 来源 |
 | --- | --- |
-| `tauri-linux.zip`、`tauri-windows.zip`（或 `--tauri-binary PATH`） | 从本仓库 `src-tauri/` 使用 Tauri v2 构建的 `modport-desktop` / `modport-desktop.exe` |
-| `opencode-linux.tar.gz`、`opencode-windows.zip`、`opencode-LICENSE.txt`（可选） | [OpenCode 1.19.6](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)，相应平台 x64 及许可证（仅使用 OpenCode 适配器时需要） |
+| `tauri-linux.zip`、`tauri-windows.zip`、`tauri-macos-arm64.zip`（或 `--tauri-binary PATH`） | 从本仓库 `src-tauri/` 使用 Tauri v2 构建的 `modport-desktop` / `modport-desktop.exe` |
+| `opencode-linux.tar.gz`、`opencode-windows.zip`、`opencode-macos-arm64.tar.gz`、`opencode-LICENSE.txt`（可选） | [OpenCode 1.19.6](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)，相应平台及许可证（仅使用 OpenCode 适配器时需要） |
 | `python-windows.zip` | [Python 3.13.12 embeddable x64](https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip) |
-| `python-linux.tar.gz` | [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases)，Python 3.13 x64，解压内容包含 `python/` |
+| `python-linux.tar.gz`、`python-macos-arm64.tar.gz`、`python-macos-x64.tar.gz` | [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases)，Python 3.13 对应平台，解压内容包含 `python/` |
 
 组装脚本为目标 CPython 3.13 x64 联合解析并打包 SDK 与 ModPort 的运行时依赖（含 `fastapi`、`uvicorn`、`dbos`、`SQLAlchemy`、`psycopg[binary]`、`pydantic-core`、`psutil`、`tree-sitter` 及其 Java/Kotlin 语法包、`httpx`、`click`、`packaging` 等平台标记与二进制 wheel）。跨平台或跨 Python 版本组装需要构建工具 `uv`（安装在构建环境中或置于 `PATH` 上）。离线时传入 `--wheelhouse PATH`，目录须包含该目标的全部传递依赖 wheel。同平台构建会使用隔离模式的干净 Python 解释器（`python -I`）对 `modport.ui_server`、`modport.desktop_service`、`modport.desktop_driver` 等后端入口、已编译原生扩展（含 Tree-sitter JVM AST 解析）以及 `.pth`/`._pth` 隔离派生进程发现执行启动校验。
 

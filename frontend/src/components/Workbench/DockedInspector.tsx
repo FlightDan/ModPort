@@ -1,6 +1,8 @@
-import { ArrowRight } from 'lucide-react';
+import { InvocationHistory } from './InvocationHistory';
+import { StatusMark, toneFor, taskSurface, statusColor } from './StatusMark';
+import { Pause, Play, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { Capabilities, LiveEvent, RunDetail } from '../../api/types';
+import type { Capabilities, RunDetail } from '../../api/types';
 import { formatClock } from '../../lib/format';
 import {
   BOOTSTRAP_NODE0_ID,
@@ -27,21 +29,39 @@ function artifactFilename(rawPath: string): string | null {
 export function DockedInspector({
   run,
   task,
+  tasks,
+  onSelectTask,
   capabilities,
   sseStatus,
   lastSyncedAt,
   onOpenArtifact,
   onAskInSession,
   onOpenRework,
+  onResumeRun,
+  onPauseRun,
+  resumingRun = false,
+  showResumeRun,
+  canResumeRun = false,
+  resumeDisabledReason,
+  canPauseRun = false,
 }: {
   run: RunDetail;
   task: WorkbenchTask | null;
+  tasks?: WorkbenchTask[];
+  onSelectTask?: (task: WorkbenchTask) => void;
   capabilities: Capabilities;
   sseStatus: 'connecting' | 'connected' | 'reconnecting';
   lastSyncedAt: number | null;
   onOpenArtifact: (filename: string) => void;
   onAskInSession: (task: WorkbenchTask | null) => void;
   onOpenRework: (task: WorkbenchTask | null) => void;
+  onResumeRun?: () => void;
+  onPauseRun?: () => void;
+  resumingRun?: boolean;
+  showResumeRun?: boolean;
+  canResumeRun?: boolean;
+  resumeDisabledReason?: string;
+  canPauseRun?: boolean;
 }) {
   const { t } = useTranslation();
 
@@ -53,6 +73,50 @@ export function DockedInspector({
         ? t('workbench.sseReconnecting')
         : t('workbench.sseConnecting');
 
+  const isBootstrapTask = task?.id === BOOTSTRAP_NODE0_ID;
+  const showResumeWatermark = Boolean(
+    (showResumeRun ?? Boolean(canResumeRun && onResumeRun)) && !isBootstrapTask,
+  );
+  const showPauseWatermark = Boolean(!showResumeWatermark && canPauseRun && onPauseRun);
+  const showReworkWatermark = Boolean(capabilities.rework_run && !isBootstrapTask);
+
+  const watermarkActions = (
+    <>
+      {showResumeWatermark && (
+        <button
+          type="button"
+          disabled={resumingRun || !canResumeRun || !onResumeRun}
+          title={!canResumeRun ? resumeDisabledReason : undefined}
+          onClick={canResumeRun ? onResumeRun : undefined}
+          className="foundry-btn inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-patina/30 bg-patina/8 px-2.5 text-[11.5px] font-medium text-patina/85 transition-colors hover:border-patina/55 hover:bg-patina/16 hover:text-patina disabled:opacity-45 disabled:cursor-not-allowed"
+        >
+          <Play className="h-3 w-3 opacity-80" />
+          <span>{resumingRun ? t('workbench.resumingInPlace') : t('workbench.resumeInPlace')}</span>
+        </button>
+      )}
+      {showPauseWatermark && (
+        <button
+          type="button"
+          onClick={onPauseRun}
+          className="foundry-btn inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-rule/60 bg-elevated/30 px-2.5 text-[11.5px] font-medium text-ink-secondary/80 transition-colors hover:border-oxide-rule/65 hover:bg-oxide-tint/40 hover:text-oxide-text"
+        >
+          <Pause className="h-3 w-3 opacity-75" />
+          <span>{t('workbench.pauseRun')}</span>
+        </button>
+      )}
+      {showReworkWatermark && (
+        <button
+          type="button"
+          onClick={() => onOpenRework(task)}
+          className="foundry-btn inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-rule/60 bg-elevated/30 px-2.5 text-[11.5px] font-medium text-ink-secondary/80 transition-colors hover:border-patina/45 hover:bg-patina/10 hover:text-ink-primary"
+        >
+          <RotateCcw className="h-3 w-3 opacity-75" />
+          <span>{t('inspector.submitTargetedRework')}</span>
+        </button>
+      )}
+    </>
+  );
+
   if (!task) {
     return (
       <aside
@@ -62,32 +126,24 @@ export function DockedInspector({
         <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-ink-muted">
           {t('inspector.emptyHint')}
         </div>
-        <div className="flex items-center justify-between gap-2 border-t border-rule px-4 py-2.5 text-[11px] text-ink-muted shrink-0">
-          <span className="tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule bg-rail/70 px-4 py-2.5 shrink-0">
+          <span className="font-mono text-[11px] text-ink-muted tabular-nums">
             {syncLabel}
             {lastSyncedAt ? ` · ${t('workbench.updatedAt', { time: formatClock(lastSyncedAt) })}` : ''}
           </span>
+          <div className="flex items-center gap-1.5">{watermarkActions}</div>
         </div>
       </aside>
     );
   }
 
   const fault = isFaultState(task.state);
+  const isPausedCancelled = task.state === 'cancelled';
   const mixinDiff = fault ? extractMixinDiff(task, run) : null;
-  const pillTone = fault ? 'oxide' : task.state === 'running' ? 'patina' : 'neutral';
-  const statusText = t(`status.${task.state}`, { defaultValue: task.state });
+  const pillTone = toneFor(task.state);
+  const statusText = t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
 
-  const isBootstrapTask = task.id === BOOTSTRAP_NODE0_ID;
   const bootstrapLogs = isBootstrapTask ? (run.bootstrap?.logs ?? []) : [];
-  const allEvents: LiveEvent[] = run.live_events ?? [];
-  const relatedEvents = allEvents.filter(
-    (ev) =>
-      (ev.request_id ?? '').includes(task.id) ||
-      ev.agent === task.stageId ||
-      (task.stageId === 'coder' && (ev.agent ?? '').startsWith('coder')),
-  );
-  const shownEvents = (relatedEvents.length > 0 ? relatedEvents : allEvents).slice(0, 6);
-
   // Build diagnostic reports & output files list cleanly without duplicates
   const reportEntries: Array<{ key: string; displayPath: string; artifactName: string | null }> = [];
   const seenPaths = new Set<string>();
@@ -142,13 +198,14 @@ export function DockedInspector({
           <h3 className="text-[14.5px] font-semibold text-ink-primary leading-snug break-words min-w-0">
             {task.label}
           </h3>
-          <StatusPill tone={pillTone} dot pulse={task.state === 'running'}>
+          <StatusPill tone={pillTone}>
+            <StatusMark state={task.state} />
             {statusText}
           </StatusPill>
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-ink-muted">
           <span>ID: {task.id}</span>
-          <span>Stage: {task.stageId}</span>
+          <span>{t('invocations.stage')} · {task.stageId}</span>
           {task.attempts > 0 && <span>{t('inspector.attempts', { count: task.attempts })}</span>}
           {typeof heartbeatSec === 'number' && (
             <span className="tabular-nums">{t('inspector.heartbeat', { sec: heartbeatSec.toFixed(1) })}</span>
@@ -159,13 +216,17 @@ export function DockedInspector({
       <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-5 min-h-0">
         {fault ? (
           <>
-            <div className="rounded-[6px] border border-oxide-rule bg-oxide-tint p-3.5 flex flex-col gap-2.5">
-              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-oxide-text">
-                <span className="inline-block h-1.5 w-1.5 rounded-full bg-oxide shrink-0" />
+            <div className={cn('rounded-[6px] border p-3.5 flex flex-col gap-2.5', taskSurface(task.state))}>
+              <div className={cn('flex items-center gap-2 text-[12.5px] font-semibold', statusColor(task.state))}>
+                <StatusMark state={task.state} />
                 <span>
                   {task.errorCode
                     ? t('inspector.faultTitle', { code: task.errorCode })
-                    : t('inspector.faultGeneric')}
+                    : task.state === 'failed'
+                      ? t('status.failed')
+                      : task.displayState === 'waiting'
+                        ? t('status.waiting')
+                        : t('inspector.faultGeneric')}
                 </span>
               </div>
               <p className="text-[12.5px] text-ink-primary leading-relaxed whitespace-pre-wrap break-words">
@@ -189,7 +250,29 @@ export function DockedInspector({
                 </p>
               </div>
             )}
+            {run.unblock_action?.block_kind === 'budget_exhausted' ||
+            run.unblock_action?.disabled_reason === 'budget_or_quota_exhausted' ? (
+              <div className="rounded-[5px] border border-brass/40 bg-brass/10 px-3 py-2 text-[12px] text-ink-primary leading-relaxed">
+                {t('workbench.resumeBudgetPrompt')}
+              </div>
+            ) : !canResumeRun &&
+              resumeDisabledReason &&
+              run.unblock_action?.block_kind === 'research_import_required' ? (
+              <div className="rounded-[5px] border border-rule bg-bench px-3 py-2 text-[12px] text-ink-secondary leading-relaxed">
+                {resumeDisabledReason}
+              </div>
+            ) : null}
           </>
+        ) : isPausedCancelled ? (
+          <div className="rounded-[6px] border border-brass-rule bg-brass-tint p-3.5 flex flex-col gap-2">
+            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink-primary">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-brass shrink-0" />
+              <span>{t('inspector.pausedTitle')}</span>
+            </div>
+            <p className="text-[12px] text-ink-secondary leading-relaxed">
+              {t('inspector.pausedDesc')}
+            </p>
+          </div>
         ) : (
           <>
             <div className="flex flex-col gap-1.5">
@@ -200,95 +283,53 @@ export function DockedInspector({
                 {task.objective || task.detail || t('inspector.objectiveFallback', { stage: task.stageId })}
               </p>
             </div>
-
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between text-[11.5px] text-ink-muted">
-                <span>
-                  {isBootstrapTask
-                    ? t('bootstrapStage.consoleHeading')
-                    : t('inspector.recentInvocations')}
-                </span>
-                <span className="font-mono">
-                  {t('inspector.eventCount', {
-                    count: isBootstrapTask ? bootstrapLogs.length : shownEvents.length,
-                  })}
-                </span>
-              </div>
-              {isBootstrapTask ? (
-                bootstrapLogs.length === 0 ? (
-                  <div className="rounded-[4px] border border-rule bg-bench px-3 py-2.5 text-[12px] text-ink-muted">
-                    {t('bootstrapStage.waitingOutput')}
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {bootstrapLogs.slice(-8).map((entry) => (
-                      <div
-                        key={entry.seq}
-                        className={cn(
-                          'flex items-start justify-between gap-2 rounded-[4px] border px-2.5 py-2 text-[11.5px]',
-                          entry.level === 'error'
-                            ? 'border-oxide-rule bg-oxide-tint'
-                            : entry.level === 'success'
-                              ? 'border-patina-rule bg-patina-tint'
-                              : 'border-rule bg-bench',
-                        )}
-                      >
-                        <div className="flex items-start gap-2 min-w-0">
-                          <span className="rounded-[3px] border border-rule bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary shrink-0">
-                            {entry.step}
-                          </span>
-                          <span className="font-mono text-ink-primary break-words">
-                            {entry.text}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[11px] text-ink-muted shrink-0 tabular-nums">
-                          {formatClock(entry.timestamp)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )
-              ) : shownEvents.length === 0 ? (
-                <div className="rounded-[4px] border border-rule bg-bench px-3 py-2.5 text-[12px] text-ink-muted">
-                  {t('inspector.noEvents')}
-                </div>
-              ) : (
-                <div className="flex flex-col gap-1.5">
-                  {shownEvents.map((ev, idx) => {
-                    const isActive = ev.state === 'running' || idx === 0;
-                    return (
-                      <div
-                        key={ev.id || `${ev.request_id}-${idx}`}
-                        className={cn(
-                          'flex items-center justify-between gap-2 rounded-[4px] border px-2.5 py-2 text-[11.5px]',
-                          isActive
-                            ? 'border-patina-rule bg-patina-tint'
-                            : 'border-rule bg-bench',
-                        )}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="rounded-[3px] border border-rule bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary shrink-0">
-                            {ev.agent || task.stageId}
-                          </span>
-                          <span className="truncate font-mono text-ink-primary">
-                            {ev.request_id || ev.id}
-                          </span>
-                        </div>
-                        <span
-                          className={cn(
-                            'font-mono text-[11px] shrink-0 tabular-nums',
-                            isActive ? 'text-patina' : 'text-ink-muted',
-                          )}
-                        >
-                          {formatClock(ev.created_at)}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
           </>
+        )}
+
+        {isBootstrapTask ? (
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[11.5px] text-ink-muted">
+              <span>{t('bootstrapStage.consoleHeading')}</span>
+              <span>{t('inspector.eventCount', { count: bootstrapLogs.length })}</span>
+            </div>
+            {bootstrapLogs.length === 0 ? (
+              <div className="rounded-[4px] border border-rule bg-bench px-3 py-2.5 text-[12px] text-ink-muted">
+                {t('bootstrapStage.waitingOutput')}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {bootstrapLogs.slice(-8).map((entry) => (
+                  <div
+                    key={entry.seq}
+                    className={cn(
+                      'flex items-start justify-between gap-2 rounded-[4px] border px-2.5 py-2 text-[11.5px]',
+                      entry.level === 'error'
+                        ? 'border-oxide-rule bg-oxide-tint'
+                        : entry.level === 'success'
+                          ? 'border-patina-rule bg-patina-tint'
+                          : 'border-rule bg-bench',
+                    )}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <span className="rounded-[3px] border border-rule bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary shrink-0">
+                        {entry.step}
+                      </span>
+                      <span className="font-mono text-ink-primary break-words">
+                        {entry.text}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-ink-muted shrink-0 tabular-nums">
+                      {formatClock(entry.timestamp)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <InvocationHistory key={JSON.stringify([run.id, task.id])} run={run} task={task}
+            tasks={tasks ?? [task]} capabilities={capabilities} onSelectTask={onSelectTask}
+            onAskInSession={onAskInSession} onOpenRework={onOpenRework} />
         )}
 
         <div className="border-t border-rule pt-4 flex flex-col gap-2">
@@ -327,9 +368,9 @@ export function DockedInspector({
           {syncLabel}
           {lastSyncedAt ? ` · ${t('workbench.updatedAt', { time: formatClock(lastSyncedAt) })}` : ''}
         </span>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {capabilities.view_messages && (
-            <Button size="sm" onClick={() => onAskInSession(task)}>
+            <Button size="sm" variant="ghost" onClick={() => onAskInSession(task)}>
               {capabilities.chat_supervisor
                 ? fault
                   ? t('inspector.diagnoseInSession')
@@ -337,16 +378,9 @@ export function DockedInspector({
                 : t('inspector.viewHistoryInSession')}
             </Button>
           )}
-          {capabilities.rework_run && !isBootstrapTask && (
-            <Button size="sm" variant="primary" onClick={() => onOpenRework(task)}>
-              {t('inspector.submitTargetedRework')}
-            </Button>
-          )}
+          {watermarkActions}
         </div>
       </div>
     </aside>
   );
 }
-
-// Keep unused icon import cleanly referenced if needed
-void ArrowRight;

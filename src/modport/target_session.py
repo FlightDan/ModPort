@@ -218,6 +218,12 @@ def command(arguments, environment):
         jvm_options = []
         for name in ('DEFAULT_JVM_OPTS', 'JAVA_OPTS', 'GRADLE_OPTS'):
             jvm_options.extend(windows_jvm_options(environment.get(name, '')))
+        temp = environment.get('MODPORT_SANDBOX_TEMP')
+        if temp:
+            if not Path(temp).is_dir():
+                raise RuntimeError('AppContainer temporary directory missing: ' + temp)
+            environment.update(TEMP=temp, TMP=temp)
+            jvm_options.append('-Djava.io.tmpdir=' + temp)
         prefix = [str(java), *jvm_options, '-classpath', str(jar),
                   'org.gradle.wrapper.GradleWrapperMain']
     else:
@@ -236,7 +242,9 @@ def main():
     arguments = command(arguments, environment)
     if os.name != 'nt':
         os.execvpe(arguments[0], arguments, environment)
-    return subprocess.call(arguments, env=environment)
+    # Explicit handles are required for the nested Windows process with close_fds.
+    return subprocess.call(arguments, env=environment, stdin=subprocess.DEVNULL,
+        stdout=sys.stdout, stderr=sys.stderr, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
 
 if __name__ == '__main__':

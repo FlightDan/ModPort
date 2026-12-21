@@ -356,21 +356,27 @@ def _has_run_data_task(workspace: Path) -> bool:
 
 def _copy_clean_checkout(checkout_dir: Path, dest_ws: Path) -> None:
     from .local_workspace_sandbox import is_sensitive_name
+    from .platform_files import win_long_path
+
+    src_root = win_long_path(checkout_dir)
+    dst_root = win_long_path(dest_ws)
 
     def ignore_nested(directory: str, names: list[str]) -> set[str]:
         ignored = {name for name in names if name == ".git" or is_sensitive_name(name)}
+        dir_lp = win_long_path(directory)
         for name in names:
-            item = Path(directory) / name
+            item = dir_lp / name
             if name not in ignored and item.is_symlink():
-                raise ValueError(f"source checkout contains forbidden symlink: {item.relative_to(checkout_dir)}")
+                raise ValueError(f"source checkout contains forbidden symlink: {item.relative_to(src_root)}")
         return ignored
 
-    for item in sorted(checkout_dir.iterdir()):
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_root.iterdir()):
         if item.name in {".git", ".modport", ".sdk-workspace-id", ".AgentAppinfo"} or is_sensitive_name(item.name):
             continue
         if item.is_symlink():
             raise ValueError(f"source checkout contains forbidden symlink: {item.name}")
-        target = dest_ws / item.name
+        target = dst_root / item.name
         if item.is_dir():
             shutil.copytree(
                 item,
@@ -462,59 +468,70 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
         "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "" if os.name == "nt" else "/bin/false",
     }
     handoff_changed_paths: list[str] = []
-    with TemporaryDirectory(prefix="modport-src-import-") as tmp:
-        stage_repo = Path(tmp) / "checkout"
-        clone_cmd = ["git", "-c", "core.longpaths=true", "clone", *(["--no-checkout"] if request.get("source_snapshot") is True else []), clone_source, str(stage_repo)]
-        clone_res = _exec(
-            clone_cmd,
-            cwd=root, log=root / "logs" / "source-clone.log", timeout=900, env=git_env, cancel_check=ctx._cancel_check,
-        )
-        if clone_res.returncode:
-            raise RuntimeError("source_clone_failed: source repository clone failed")
-        if request.get("source_snapshot") is True:
-            (stage_repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
-            (stage_repo / ".git" / "info" / "attributes").write_text(
-                "* -text -filter -ident -working-tree-encoding\n", encoding="utf-8"
-            )
-        checkout_rev = str(handoff["source"]["target_commit"]) if handoff is not None else revision
-        commit = _resolve_source_commit(stage_repo, checkout_rev, from_handoff=handoff is not None, root=root, git_env=git_env)
-        co_res = _exec(
-            ["git", "-c", "core.longpaths=true", "-C", str(stage_repo), "checkout", "--detach", commit],
-            cwd=root, log=root / "logs" / "source-checkout.log", timeout=120, env=git_env,
-        )
-        if co_res.returncode:
-            raise RuntimeError(f"source_checkout_failed: could not checkout {commit}")
-        source_commit = str(handoff["source"]["source_commit"]) if handoff is not None else commit
-        if handoff is not None:
-            ctx.git.import_repo(stage_repo, ref=source_commit, dest_ref="refs/sdk/handoff-origin")
-        imported = ctx.git.import_repo(stage_repo, ref=commit, dest_ref="refs/sdk/source")
-        ctx.base_sha = imported.head_sha
-        _copy_clean_checkout(stage_repo, ws)
-        manifest_tree = ws
-        if source_commit != commit:
-            if handoff is not None:
-                diff_res = _exec(
-                    ["git", "-C", str(stage_repo), "diff", "--no-renames", "--name-only", source_commit, commit],
-                    cwd=root, log=root / "logs" / "source-handoff-diff.log", timeout=60, env=git_env, combine_output=False,
-                )
-                if diff_res.returncode == 0:
-                    handoff_changed_paths = sorted({ln.strip() for ln in (diff_res.stdout or "").splitlines() if ln.strip()})
-            # Linked worktrees share the clone's info/attributes for frozen source snapshots.
-            origin_tree = Path(tmp) / "origin"
-            checkout = _exec(
-                ["git", "-C", str(stage_repo), "worktree", "add", "--detach", str(origin_tree), source_commit],
-                cwd=root, log=root / "logs" / "source-origin-checkout.log", timeout=120, env=git_env,
-                cancel_check=ctx._cancel_check,
-            )
-            if checkout.returncode:
-                raise RuntimeError(f"source_checkout_failed: could not checkout {source_commit}")
-            manifest_tree = Path(tmp) / "clean-origin"
-            manifest_tree.mkdir()
-            _copy_clean_checkout(origin_tree, manifest_tree)
-        source_manifest = extract_tree_manifest(manifest_tree, fallback_mod_id=mod_id)
-        from .analysis_stages import detect_source_preparation
+    with TemporaryDirectory(prefix="modport-src-import-", ignore_cleanup_errors=True) as tmp:
+        from .platform_files import win_rmtree
 
-        prep_doc = detect_source_preparation(manifest_tree, request)
+        try:
+            stage_repo = Path(tmp) / "checkout"
+            clone_cmd = ["git", "-c", "core.longpaths=true", "clone", *(["--no-checkout"] if request.get("source_snapshot") is True else []), clone_source, str(stage_repo)]
+            clone_res = _exec(
+                clone_cmd,
+                cwd=root, log=root / "logs" / "source-clone.log", timeout=900, env=git_env, cancel_check=ctx._cancel_check,
+            )
+            if clone_res.returncode:
+                raise RuntimeError("source_clone_failed: source repository clone failed")
+            if request.get("source_snapshot") is True:
+                (stage_repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+                (stage_repo / ".git" / "info" / "attributes").write_text(
+                    "* -text -filter -ident -working-tree-encoding\n", encoding="utf-8"
+                )
+            checkout_rev = str(handoff["source"]["target_commit"]) if handoff is not None else revision
+            commit = _resolve_source_commit(stage_repo, checkout_rev, from_handoff=handoff is not None, root=root, git_env=git_env)
+            co_res = _exec(
+                ["git", "-c", "core.longpaths=true", "-C", str(stage_repo), "checkout", "--detach", commit],
+                cwd=root, log=root / "logs" / "source-checkout.log", timeout=120, env=git_env,
+            )
+            if co_res.returncode:
+                raise RuntimeError(f"source_checkout_failed: could not checkout {commit}")
+            source_commit = str(handoff["source"]["source_commit"]) if handoff is not None else commit
+            if handoff is not None:
+                ctx.git.import_repo(stage_repo, ref=source_commit, dest_ref="refs/sdk/handoff-origin")
+            imported = ctx.git.import_repo(stage_repo, ref=commit, dest_ref="refs/sdk/source")
+            ctx.base_sha = imported.head_sha
+            _copy_clean_checkout(stage_repo, ws)
+            manifest_tree = ws
+            if source_commit != commit:
+                if handoff is not None:
+                    diff_res = _exec(
+                        ["git", "-c", "core.longpaths=true", "-C", str(stage_repo), "diff", "--no-renames", "--name-only", source_commit, commit],
+                        cwd=root, log=root / "logs" / "source-handoff-diff.log", timeout=60, env=git_env, combine_output=False,
+                    )
+                    if diff_res.returncode == 0:
+                        handoff_changed_paths = sorted({ln.strip() for ln in (diff_res.stdout or "").splitlines() if ln.strip()})
+                # Linked worktrees share the clone's info/attributes for frozen source snapshots.
+                origin_tree = Path(tmp) / "origin"
+                checkout = _exec(
+                    ["git", "-c", "core.longpaths=true", "-C", str(stage_repo), "worktree", "add", "--detach", str(origin_tree), source_commit],
+                    cwd=root, log=root / "logs" / "source-origin-checkout.log", timeout=120, env=git_env,
+                    cancel_check=ctx._cancel_check,
+                )
+                if checkout.returncode:
+                    raise RuntimeError(f"source_checkout_failed: could not checkout {source_commit}")
+                manifest_tree = Path(tmp) / "clean-origin"
+                manifest_tree.mkdir()
+                _copy_clean_checkout(origin_tree, manifest_tree)
+            source_manifest = extract_tree_manifest(manifest_tree, fallback_mod_id=mod_id)
+            from .analysis_stages import detect_source_preparation
+            from .shared_environment import parse_wrapper_gradle_version
+
+            try:
+                source_gradle = parse_wrapper_gradle_version(manifest_tree / "gradle/wrapper/gradle-wrapper.properties")
+            except (ValueError, OSError):
+                source_gradle = None
+            prep_doc = detect_source_preparation(manifest_tree, request)
+        finally:
+            if os.name == "nt":
+                win_rmtree(tmp, ignore_errors=True)
 
     if mode == "artifact_verification":
         input_desc_p = root / "artifacts" / "artifact-input.json"
@@ -579,6 +596,7 @@ def step_source(ctx: StepContext, request_envelope: Mapping[str, Any]) -> dict[s
 
     evidence: dict[str, Any] = {
         "source_repository": repository,
+        "source_gradle": source_gradle,
         "requested_revision": revision,
         "source_commit": source_commit,
         "imported_commit": commit,
@@ -934,16 +952,19 @@ def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any
     locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
     req_doc = locked_doc.get("request") if isinstance(locked_doc.get("request"), Mapping) else {}
     target_loader = str(env_map.get("target_loader") or req_doc.get("target_loader") or "neoforge").strip().lower()
+    from .platform_files import win_long_path
+
+    ws_lp = win_long_path(ws)
     excluded = {".git", ".gradle", ".modport", "build", "run", "runs", ".sdk-workspace-id", ".AgentAppinfo"}
     candidate_files = [
         p
-        for p in sorted(ws.rglob("*"))
+        for p in sorted(ws_lp.rglob("*"))
         if p.is_file() and not p.is_symlink()
-        and not any(part in excluded for part in p.relative_to(ws).parts)
+        and not any(part in excluded for part in p.relative_to(ws_lp).parts)
     ]
     if target_loader != "forge":
         forbidden_forge = [
-            p.relative_to(ws).as_posix()
+            p.relative_to(ws_lp).as_posix()
             for p in candidate_files
             if p.stat().st_size <= 4 * 1024 * 1024
             and "net.minecraftforge" in p.read_text(encoding="utf-8", errors="replace").lower()
@@ -952,7 +973,7 @@ def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any
             raise RuntimeError(f"forbidden_dependency: Forge imports remain in {forbidden_forge[:5]!r}")
     if target_loader != "fabric":
         fabric_forbidden = [
-            p.relative_to(ws).as_posix()
+            p.relative_to(ws_lp).as_posix()
             for p in candidate_files
             if p.name == "fabric.mod.json"
             or p.name.endswith(".accesswidener")
@@ -966,7 +987,7 @@ def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any
             raise RuntimeError(f"forbidden_dependency: Fabric descriptors or net.fabricmc references remain in {fabric_forbidden[:5]!r}")
     if target_loader != "neoforge":
         neoforge_forbidden = [
-            p.relative_to(ws).as_posix()
+            p.relative_to(ws_lp).as_posix()
             for p in candidate_files
             if p.name == "neoforge.mods.toml"
             or (
@@ -978,7 +999,7 @@ def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any
         if neoforge_forbidden:
             raise RuntimeError(f"forbidden_dependency: NeoForge descriptors or net.neoforged references remain in {neoforge_forbidden[:5]!r}")
     if target_loader == "fabric":
-        forge_desc = [p.relative_to(ws).as_posix() for p in candidate_files if p.name in {"mods.toml", "neoforge.mods.toml"}]
+        forge_desc = [p.relative_to(ws_lp).as_posix() for p in candidate_files if p.name in {"mods.toml", "neoforge.mods.toml"}]
         if forge_desc:
             raise RuntimeError(f"forbidden_dependency: Forge/NeoForge descriptors remain in {forge_desc[:5]!r}")
 
@@ -1005,9 +1026,14 @@ def execute_acceptance_preflight(ctx: StepContext, *, env: Any) -> dict[str, Any
             if declared_java != expected_java:
                 raise RuntimeError("target_toolchain_mismatch: Java toolchain does not match locked manifest")
 
-    align_doc = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
-    if align_doc and align_doc.get("status") != "passed":
-        raise RuntimeError("manifest_alignment_failed: sealed manifest alignment report did not pass")
+    try:
+        align_doc = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError(
+            "manifest_alignment_failed: sealed manifest alignment report is unreadable or invalid JSON"
+        ) from exc
+    if align_doc.get("status") != "passed":
+        raise RuntimeError("manifest_alignment_failed: sealed manifest alignment report is missing or did not pass")
     preflight_doc = {"schema_version": 1, "status": "passed", "java_version": java_ver, "forbidden_imports": []}
     _write_out_json(ws, ".modport/out/acceptance-preflight.json", preflight_doc)
     return {"status": "passed", "java_version": java_ver, "forbidden_imports": []}
@@ -1316,7 +1342,14 @@ def step_target_verify(
 
     _materialize_build_inputs_from_snapshot(ws, build)
     pref = execute_acceptance_preflight(ctx, env=env)
-    align_doc = _read_in_json(ws, ".modport/in/manifest-alignment-report.json") or {"schema_version": 1, "status": "passed"}
+    try:
+        align_doc = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError(
+            "manifest_alignment_failed: sealed manifest alignment report is unreadable or invalid JSON"
+        ) from exc
+    if align_doc.get("status") != "passed":
+        raise RuntimeError("manifest_alignment_failed: sealed manifest alignment report is missing or did not pass")
     _write_out_json(ws, ".modport/out/manifest-alignment-report.json", align_doc)
 
     locked_doc = _read_in_json(ws, ".modport/in/locked-manifest.json")
@@ -1388,7 +1421,12 @@ def step_delivery(
     if ver_map.get("preflight_status") != "passed":
         raise RuntimeError("preflight_failed: acceptance preflight did not pass")
 
-    sealed_align = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
+    try:
+        sealed_align = _read_in_json(ws, ".modport/in/manifest-alignment-report.json")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RuntimeError(
+            "manifest_alignment_failed: sealed manifest-alignment-report.json is unreadable or invalid JSON"
+        ) from exc
     if sealed_align.get("status") != "passed":
         raise RuntimeError("manifest_alignment_failed: sealed manifest-alignment-report.json did not pass")
 

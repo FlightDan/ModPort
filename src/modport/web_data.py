@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 from .contracts import FORMAT_VERSION
-from .desktop_state import read_sdk_token_breakdown_by_role_readonly, read_sdk_token_budget_readonly
+from .desktop_state import _read_driver_health_summary, read_sdk_token_breakdown_by_role_readonly, read_sdk_token_budget_readonly
 from .lifecycle import (
     _runner_health,
     driver_snapshot_from_observation,
@@ -76,6 +76,7 @@ _LABELS: dict[str, str] = {
     "preparation": "准备迁移",
     "project_init": "初始化项目",
     "environment": "准备环境",
+    "environment_repair": "环境诊断与修复",
     "baseline_build": "基线构建",
     "skill_lookup": "查找迁移知识",
     "skill_publish": "发布迁移知识",
@@ -152,7 +153,7 @@ for _scope, _name in (("contract", "契约"), ("target", "目标")):
         _LABELS[f"{_scope}_{_suffix}"] = f"{_name}{_action}"
 
 _GROUPS = (
-    ("prepare", "源码与环境准备", ("source", "environment", "probe_prepare_pipeline", "probe_prepare", "probe_adapter", "probe_validate", "probe_lock", "codemod_prepare", "skill_lookup", "skill_diff", "skill_review", "skill_publish", "skill_resolve", "mod_scan", "codemod", "background", "preparation", "project_init", "build_prepare", "early_compile", "baseline_build", "test_prepare", "test_prepare_check")),
+    ("prepare", "源码与环境准备", ("source", "environment", "environment_repair", "probe_prepare_pipeline", "probe_prepare", "probe_adapter", "probe_validate", "probe_lock", "codemod_prepare", "skill_lookup", "skill_diff", "skill_review", "skill_publish", "skill_resolve", "mod_scan", "codemod", "background", "preparation", "project_init", "build_prepare", "early_compile", "baseline_build", "test_prepare", "test_prepare_check")),
     ("analysis", "源码梳理与行为契约", ("research_cleanup", "behavior_extract", "behavior_review", "behavior_freeze", "mod_analysis", "contract_draft", "contract_verify", "contract_review", "contract_freeze")),
     ("planning", "架构适配与迁移规划", ("architect", "compile_inventory", "plan_lock", "migration_inventory", "migration_plan", "migration_tasks", "parallel_review")),
     ("implementation", "编码迁移与集成构建", ("coder", "target_integrate_build", "implementation", "goal_prepare", "development_integrate", "code_cleanup")),
@@ -181,6 +182,7 @@ _PURPOSES: dict[str, str] = {
     "early_compile": "在主规划前收集目标编译诊断，不以编译结果代替行为验收。",
     "source": "获取指定版本源码并记录提交身份。",
     "environment": "准备锁定的 Java、构建工具与加载器环境。",
+    "environment_repair": "根据构建异常选择修复操作，重新验证工具链与 MDK。",
     "mod_scan": "扫描模组使用的 API、资源与配置。",
     "mod_analysis": "分析受版本差异影响的代码与行为。",
     "migration_inventory": "列出需迁移的模块、接口与资源。",
@@ -320,6 +322,9 @@ def _format_unblock_action(raw: Mapping[str, Any]) -> dict[str, Any]:
             rec_labels.append(_target_label(role_part, disp))
     return {
         "can_unblock": bool(raw.get("can_unblock")),
+        "can_extend_budget": bool(raw.get("can_extend_budget")),
+        "time_exhausted": bool(raw.get("time_exhausted")),
+        "token_exhausted": bool(raw.get("token_exhausted")),
         "block_kind": _safe(raw.get("block_kind"), 48) or "unknown",
         "block_reason": _safe(raw.get("block_reason"), 300) or None,
         "disabled_reason": _safe(raw.get("disabled_reason"), 64) or None,
@@ -878,6 +883,9 @@ class ProgressStore:
         try:
             now = time.time()
             obs = read_driver_observation_readonly(path)
+            row["driver_health"] = _read_driver_health_summary(
+                path, path.name, {"run_id": obs.get("run_id"), "started_at": row.get("created_at")}, observation=obs,
+            )
             snapshot = driver_snapshot_from_observation(obs, now=now)
             if snapshot is None:
                 row["runner_health"] = (
@@ -905,6 +913,10 @@ class ProgressStore:
         except (OSError, ValueError, RuntimeError):
             row["runner_health"] = {"status": "unknown", "reason": "heartbeat_unavailable"}
 
+        if (row.get("driver_health") or {}).get("stalled_without_worker") and row["execution_state"] == "running":
+            row["state"] = "interrupted"
+            row["runner_health"] = {"status": "interrupted", "reason": "stalled_without_worker", "driver_alive": False}
+            row["active_steps"] = []
         ctrl = ProgressStore._read_raw_watchdog_control(path)
         if (
             ctrl is not None
@@ -946,6 +958,10 @@ class ProgressStore:
         instructions: str | None = None,
         resume_only: bool = False,
         operation_id: str | None = None,
+        additional_seconds: int | None = None,
+        additional_tokens: int | None = None,
+        additional_agent_assignments: int | None = None,
+        unlimited_budget: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             path = self._discover().get(identifier)
@@ -958,6 +974,16 @@ class ProgressStore:
 
         d_state = managed_state(header)
         inst_id = managed_instance_id(header)
+        live_model_config: Mapping[str, Any] | None = None
+        live_env: dict[str, str] | None = None
+        if d_state is not None:
+            settings_file = d_state.root / "model-settings" / "settings.json"
+            if settings_file.is_file() and not settings_file.is_symlink():
+                from .desktop_model_settings import ModelSettingsStore
+
+                ms = ModelSettingsStore(d_state.root)
+                live_model_config = ms.read().get("model_config")
+                live_env = {**ms.runtime_environment(), "MODPORT_DATA_ROOT": str(d_state.root)}
         ctrl_ctx = FileLock(d_state.root / f"control-{inst_id}.lock") if (d_state is not None and inst_id is not None) else nullcontext()
         with ctrl_ctx:
             rework_res = submit_rework_or_unblock(
@@ -967,9 +993,15 @@ class ProgressStore:
                 instructions=instructions,
                 reason="webui operator rework",
                 resume_only=resume_only,
+                model_config=live_model_config,
                 operation_id=operation_id,
+                additional_seconds=additional_seconds,
+                additional_tokens=additional_tokens,
+                additional_agent_assignments=additional_agent_assignments,
+                unlimited_budget=unlimited_budget,
             )
-            driver_res = ensure_run_driver_active(path, header["run_id"])
+            driver_kw = {"environment": live_env} if live_env is not None else {}
+            driver_res = ensure_run_driver_active(path, header["run_id"], **driver_kw)
         with self._lock:
             self._cache.pop(identifier, None)
             self._evidence_cache.pop(identifier, None)
@@ -996,6 +1028,16 @@ class ProgressStore:
             if path is None:
                 raise KeyError(identifier)
             return self._with_driver_health(self._get(identifier, path), path)
+
+    def read_invocation_detail(self, identifier: str, invocation_id: str) -> dict[str, Any]:
+        from .invocation_details import read_invocation_detail
+
+        with self._lock:
+            path = self._discover().get(identifier)
+            if path is None:
+                raise KeyError(identifier)
+            header = self._read_header(path)
+            return read_invocation_detail(path, header["run_id"], invocation_id, web=True)
 
     def _summary(self, root: Path, ref: dict[str, Any]) -> str:
         relative = ref.get("path")

@@ -212,7 +212,8 @@ def probe(argv):
     if not shutil.which(argv[0]):
         return {"status": "unknown", "reason": "probe_tool_missing"}
     try:
-        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        run_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, **run_extra)
         return {"status": "available" if result.returncode == 0 else "unavailable", "exit_code": result.returncode, "output": (result.stdout + result.stderr)[-8192:]}
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "unknown", "reason": type(exc).__name__}
@@ -475,6 +476,7 @@ def spawn(argv, **kwargs):
     if os.name == "nt":
         # Children retain the outer AppContainer token and host-owned Job.
         # The host verifies Job cleanup after this wrapper exits.
+        kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
         process = subprocess.Popen(argv, **kwargs)
     else:
         process = subprocess.Popen(argv, start_new_session=True, **kwargs)

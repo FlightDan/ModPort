@@ -12,6 +12,7 @@ import plistlib
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -62,6 +63,7 @@ _HOST_PATH_OVERRIDES = frozenset({
 
 def save_host_environment(store: DesktopState, instance_id: str, environment: Mapping[str, str] | None = None) -> Path:
     from .desktop_model_settings import provider_environment_key
+    from .git_installer import ensure_git_on_path
     from .platform_files import assert_host_owned, atomic_write, make_private_directory
 
     store.get(instance_id)
@@ -69,6 +71,11 @@ def save_host_environment(store: DesktopState, instance_id: str, environment: Ma
     source = dict(os.environ)
     if environment is not None:
         source.update(environment)
+    has_path = any(key.upper() == "PATH" for key in source)
+    if has_path:
+        ensure_git_on_path(store.root, environ=source)
+    else:
+        ensure_git_on_path(store.root, environ=source, which_fn=lambda _: None, include_system_dirs=False)
     names = {key.upper(): key for key in HOST_ENV_KEYS}
     names["PATH"] = "PATH"
     values = {
@@ -118,6 +125,40 @@ def _read_saved_host_environment(store: DesktopState, instance_id: str) -> dict[
     return dict(_load_validated_host_environment(private, path))
 
 
+_MANAGED_PROVIDER_CREDENTIAL_KEYS = frozenset({
+    "OPENAI_API_KEY",
+    "BAILIAN_API_KEY",
+    "ANTHROPIC_API_KEY",
+})
+
+
+def refresh_saved_host_environment(
+    store: DesktopState,
+    instance_id: str,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    """Merge ``environment`` onto the saved instance snapshot, pruning removed desktop provider keys."""
+    from .desktop_model_settings import PROVIDER_CONFIG_ENV, provider_environment_key
+
+    saved_env = _read_saved_host_environment(store, instance_id)
+    names = {key.upper(): key for key in HOST_ENV_KEYS}
+    names["PATH"] = "PATH"
+    refreshing_providers = bool(environment is not None and PROVIDER_CONFIG_ENV in environment)
+    merged_env = {
+        key: value
+        for key, value in saved_env.items()
+        if not (
+            refreshing_providers
+            and (provider_environment_key(key) or key in _MANAGED_PROVIDER_CREDENTIAL_KEYS)
+        )
+    }
+    for src_env in (os.environ, environment or {}):
+        for key, value in src_env.items():
+            if key.upper() in names or provider_environment_key(key):
+                merged_env[names.get(key.upper(), key)] = str(value)
+    return save_host_environment(store, instance_id, merged_env)
+
+
 def restore_host_environment(store: DesktopState, instance_id: str) -> dict[str, str]:
     from .desktop_model_settings import provider_environment_key
 
@@ -128,6 +169,12 @@ def restore_host_environment(store: DesktopState, instance_id: str) -> dict[str,
         if key in HOST_ENV_KEYS or provider_environment_key(key):
             os.environ.pop(key, None)
     os.environ.update(values)
+    from .git_installer import ensure_git_on_path
+
+    if any(key.upper() == "PATH" for key in values):
+        ensure_git_on_path(store.root, environ=os.environ)
+    else:
+        ensure_git_on_path(store.root, environ=os.environ, which_fn=lambda _: None, include_system_dirs=False)
     from .opencode_provider import ENV_FILE_ENV, load_provider_env_file
 
     if values.get(ENV_FILE_ENV):
@@ -145,6 +192,8 @@ def _driver_marker_from_history(instance_id: str, run_id: str, hist: Mapping[str
     boot = hist.get("boot_id")
     ns = hist.get("pid_namespace")
     birth = hist.get("birth") or (f"{boot}:{ticks}" if boot and ticks is not None else (str(ticks) if ticks is not None else None))
+    if isinstance(birth, str) and birth.isdecimal() and (os.name == "nt" or ns == "windows-native"):
+        birth = f"windows:{birth}"
     if type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth or (ns is not None and not isinstance(ns, str)):
         return None
     return {
@@ -216,11 +265,31 @@ class PersistentSupervisor:
                 return False, str(error)
         return False, "This desktop package supports Linux, Windows, and macOS supervision"
 
+    @staticmethod
+    def _console_python_executable(executable: str | None = None) -> str:
+        raw = executable or sys.executable
+        cand = Path(raw)
+        if cand.name.lower() == "pythonw.exe":
+            sibling = cand.with_name("python.exe")
+            if sibling.is_file():
+                return str(sibling)
+        return str(raw)
+
+    @staticmethod
+    def _windowless_python_executable(executable: str | None = None) -> str:
+        raw = executable or sys.executable
+        cand = Path(raw)
+        if cand.name.lower() in {"python.exe", "python"}:
+            sibling = cand.with_name("pythonw.exe")
+            if sibling.is_file():
+                return str(sibling)
+        return str(raw)
+
     def command(self, instance_id: str) -> list[str]:
         self.state.get(instance_id)
         source = str(Path(__file__).resolve().parents[1])
         code = "import sys; sys.path.insert(0, " + repr(source) + "); from modport.desktop_driver import main; raise SystemExit(main())"
-        return [sys.executable, "-I", "-c", code, "--data-root", str(self.state.root), "--instance", instance_id]
+        return [self._console_python_executable(), "-I", "-c", code, "--data-root", str(self.state.root), "--instance", instance_id]
 
     def worker_command(self, instance_id: str) -> list[str]:
         return [*self.command(instance_id), "--worker"]
@@ -268,22 +337,12 @@ class PersistentSupervisor:
                 raise RuntimeError("Independent watchdog is suppressed: " + str(value.get("reason") or "unknown reason"))
 
     def launch(self, instance_id: str, *, environment: Mapping[str, str] | None = None) -> dict[str, Any]:
-        from .desktop_model_settings import provider_environment_key
-
         header = self._run_header(instance_id)
         if header.get("watchdog_policy", {}).get("enabled") is False:
             raise RuntimeError("Independent watchdog policy is disabled; full supervised launch requires an enabled policy")
         root = self.state.run_dir(instance_id)
         self._assert_not_cancelled(instance_id)
-        saved_env = _read_saved_host_environment(self.state, instance_id)
-        names = {key.upper(): key for key in HOST_ENV_KEYS}
-        names["PATH"] = "PATH"
-        merged_env = dict(saved_env)
-        for src_env in (os.environ, environment or {}):
-            for key, value in src_env.items():
-                if key.upper() in names or provider_environment_key(key):
-                    merged_env[names.get(key.upper(), key)] = str(value)
-        save_host_environment(self.state, instance_id, merged_env)
+        refresh_saved_host_environment(self.state, instance_id, environment)
         atomic_json(root / "desktop-watchdog-control.json", {"instance": instance_id, "suppressed": False, "reason": "launch", "at": time.time()})
 
         try:
@@ -323,7 +382,7 @@ class PersistentSupervisor:
         if enabled:
             self._check_not_suppressed(instance_id)
         if environment is not None:
-            save_host_environment(self.state, instance_id, environment)
+            refresh_saved_host_environment(self.state, instance_id, environment)
         result = self._launch_service(instance_id, supervised=enabled)
         result["supervision_ready"] = enabled
         self.state.update_supervisor_atomic(
@@ -419,7 +478,7 @@ class PersistentSupervisor:
             node(restart, "Count", "999")
             actions = node(document, "Actions", Context="Author")
             execution = node(actions, "Exec")
-            node(execution, "Command", argv[0])
+            node(execution, "Command", self._windowless_python_executable(argv[0]))
             node(execution, "Arguments", subprocess.list2cmdline(argv[1:]))
             node(execution, "WorkingDirectory", str(self.state.root))
             ET.ElementTree(document).write(task, encoding="utf-16", xml_declaration=True)
@@ -841,6 +900,23 @@ class DesktopWatchdog:
         marker = _driver_marker_from_history(self.instance_id, self.run_id, hist) if hist else None
         if obs.get("lease_held") or is_driver_lease_held(self.root):
             return "alive", marker
+        if hist:
+            pid = hist.get("pid")
+            key = f"{hist.get('driver_epoch')}:{hist.get('acquired_at')}"
+            if hist.get("released_at") is not None or obs.get("driver_owner", True) is None:
+                return "dead", marker or {
+                    "pid": pid if type(pid) is int else 0, "birth": f"released:{key}",
+                }
+            if hist.get("host") and hist["host"] != socket.gethostname():
+                return "unknown", marker
+            if hist.get("pid_namespace") and driver_namespace_match(hist) is not True:
+                return "unknown", marker
+            if marker is None and type(pid) is int and pid > 0 and (
+                hist.get("pid_namespace") or hist.get("host") == socket.gethostname()
+            ):
+                if platform_runtime.process_birth(pid) is None:
+                    return "dead", {"pid": pid, "birth": f"legacy:{key}"}
+                return "unknown", None
         if not hist or marker is None:
             started_at = self.header.get("started_at")
             if (
@@ -930,6 +1006,14 @@ class DesktopWatchdog:
         obs_reopen_epoch = int(obs.get("reopen_epoch", 0) or 0)
         sql_cfg = read_sql_run_config_readonly(self.root, self.run_id)
         if obs_reopen_epoch > self.observed_reopen_epoch:
+            header_path = self.root / "run.json"
+            if header_path.is_file() and not header_path.is_symlink():
+                try:
+                    fresh_hdr = read_json(header_path, limit=262144)
+                    if isinstance(fresh_hdr, dict) and fresh_hdr.get("run_id") == self.run_id:
+                        self.header = fresh_hdr
+                except Exception:
+                    pass
             state_file = self.root / "desktop-watchdog-state.json"
             saved_wd = read_json(state_file, limit=65536) if state_file.is_file() and not state_file.is_symlink() else {}
             auth_cont = sql_cfg.get("continuation") if isinstance(sql_cfg.get("continuation"), Mapping) else {}
@@ -1014,8 +1098,10 @@ class DesktopWatchdog:
             )
 
         dead_id = f"{driver_marker['pid']}:{driver_marker['birth']}"
-        deadline = sql_cfg["deadline_epoch"] if "deadline_epoch" in sql_cfg else self.header.get("deadline_epoch")
-        deadline_exhausted = isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and now >= float(deadline)
+        from .lifecycle import compute_time_budget_state
+
+        tstate = compute_time_budget_state(self.root, self.run_id, self.header, obs=obs, now=now)
+        deadline_exhausted = bool(tstate["exhausted"])
         token_exhausted = bool(read_sdk_token_budget_readonly(self.root, self.run_id).get("exhausted"))
         if deadline_exhausted or token_exhausted:
             settlement_timed_out = (
@@ -1395,12 +1481,25 @@ def supervise_instance(data_root: str | Path, instance_id: str, *, poll_seconds:
         def _spawn_worker(_iid: str) -> dict[str, Any]:
             nonlocal worker_proc
             if worker_proc is None or worker_proc.poll() is not None:
-                popen_extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-                worker_proc = subprocess.Popen(
-                    supervisor.worker_command(instance_id),
-                    stdin=subprocess.DEVNULL,
-                    **popen_extra,
-                )
+                if os.name == "nt":
+                    from .platform_files import file_os as _fos
+
+                    log_path = root / "desktop-driver.log"
+                    fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
+                    with os.fdopen(fd, "ab") as log_stream:
+                        worker_proc = subprocess.Popen(
+                            supervisor.worker_command(instance_id),
+                            stdin=subprocess.DEVNULL,
+                            stdout=log_stream,
+                            stderr=log_stream,
+                            close_fds=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                else:
+                    worker_proc = subprocess.Popen(
+                        supervisor.worker_command(instance_id),
+                        stdin=subprocess.DEVNULL,
+                    )
             return {"kind": "worker_subprocess", "pid": worker_proc.pid}
 
         watchdog = DesktopWatchdog(store, instance_id, supervisor=supervisor, respawn_driver=_spawn_worker)
@@ -1561,6 +1660,26 @@ def run_instance(data_root: str | Path, instance_id: str, *, operations: Any = N
         raise
 
 
+def _ensure_driver_stdio(data_root: str, instance: str) -> Any:
+    """Attach desktop-driver.log when running under windowless pythonw.exe on Windows."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    try:
+        from .platform_files import file_os as _fos
+
+        store = DesktopState(data_root)
+        log_path = store.run_dir(instance) / "desktop-driver.log"
+        fd = _fos.open(log_path, _fos.O_CREAT | _fos.O_WRONLY | _fos.O_APPEND | _fos.O_NOFOLLOW, 0o600)
+        stream = os.fdopen(fd, "a", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
+        return stream
+    except Exception:
+        return None
+
+
 @click.command(
     context_settings={"help_option_names": ["-h", "--help"]},
     help="Supervise or drive one registered ModPort desktop instance",
@@ -1570,14 +1689,22 @@ def run_instance(data_root: str | Path, instance_id: str, *, operations: Any = N
 @click.option("--worker", is_flag=True, help="Run the SDK workflow driver worker directly")
 @click.option("--poll-seconds", type=float, default=2.0)
 def _cli(data_root: str, instance: str, worker: bool, poll_seconds: float) -> int:
-    if worker:
-        return _scheduler_exit_code(run_instance(data_root, instance))
-    store = DesktopState(data_root)
-    header_path = store.run_dir(instance) / "run.json"
-    header = read_json(header_path) if header_path.is_file() else {}
-    if header.get("watchdog_policy", {}).get("enabled") is False:
-        return _scheduler_exit_code(run_instance(data_root, instance))
-    return supervise_instance(data_root, instance, poll_seconds=poll_seconds)
+    log_handle = _ensure_driver_stdio(data_root, instance)
+    try:
+        if worker:
+            return _scheduler_exit_code(run_instance(data_root, instance))
+        store = DesktopState(data_root)
+        header_path = store.run_dir(instance) / "run.json"
+        header = read_json(header_path) if header_path.is_file() else {}
+        if header.get("watchdog_policy", {}).get("enabled") is False:
+            return _scheduler_exit_code(run_instance(data_root, instance))
+        return supervise_instance(data_root, instance, poll_seconds=poll_seconds)
+    finally:
+        if log_handle is not None:
+            try:
+                log_handle.flush()
+            except Exception:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -20,7 +21,11 @@ import httpx
 
 from dispatcher_sdk.workflows import StepContext
 
-from .atomic_resource import assert_host_entry, atomic_publish_file, hold_flock
+from .atomic_resource import assert_host_entry, atomic_publish_file, hold_flock, remove_staging_path
+from .environment_repair import (
+    CENTRAL_MIRROR_INIT, GRADLE_OPTIONS, REPAIR_ACTIONS, EnvironmentAttempt, EnvironmentFailure, classify,
+    windows_daemon_failure,
+)
 from .environment_build_cache import (
     MAVEN_METADATA,
     MAVEN_METADATA_MIRROR,
@@ -128,6 +133,11 @@ def _write_json(path: Path, value: Any) -> None:
 
 
 def _remaining_timeout(deadline_or_ctx: Any, maximum: float) -> float:
+    monotonic_deadline = getattr(deadline_or_ctx, "_deadline", None)
+    if isinstance(monotonic_deadline, (int, float)):
+        maximum = min(maximum, monotonic_deadline - time.monotonic())
+        if maximum <= 0:
+            raise TimeoutError("environment step deadline exhausted")
     deadline = None
     if isinstance(deadline_or_ctx, (int, float)) and not isinstance(deadline_or_ctx, bool):
         deadline = float(deadline_or_ctx)
@@ -283,10 +293,12 @@ def _host_environment_build_cache(request: Mapping[str, Any]):
     return EnvironmentBuildCache(Path(os.path.abspath(dep_path)).parent / "environment-cache")
 
 
-def _locked_java_executable(root: Path, manifest: LockedManifest) -> Path:
+def _locked_java_executable(root: Path, manifest: LockedManifest, *, launcher: bool = False) -> Path:
     from .shared_environment import shared_environment_layout
 
     relative = manifest.java_toolchain.get("executable", "")
+    if launcher:
+        relative = manifest.java_toolchain.get("launcher_executable", relative)
     path = Path(relative)
     if not relative or path.is_absolute() or ".." in path.parts:
         raise RuntimeError("locked Java executable escapes its verified cache")
@@ -309,7 +321,7 @@ def _locked_java_executable(root: Path, manifest: LockedManifest) -> Path:
 
 def _locked_java_home(root: Path) -> Path:
     data = json.loads((root / "artifacts" / "locked-manifest.json").read_text(encoding="utf-8"))
-    return _locked_java_executable(root, LockedManifest.from_mapping(data)).parent.parent
+    return _locked_java_executable(root, LockedManifest.from_mapping(data), launcher=True).parent.parent
 
 
 def _sandboxed_build_command(
@@ -342,6 +354,16 @@ def _sandboxed_build_command(
     from .runtime_selection import validate_runtime_selection
 
     validated_sel = validate_runtime_selection(runtime_selection) if runtime_selection is not None else None
+    locked_file = Path(root) / "artifacts/locked-manifest.json"
+    if (len(args) >= 2 and args[1] == "/workspace/gradlew" and locked_file.is_file()
+            and not locked_file.is_symlink()):
+        locked = json.loads(locked_file.read_text(encoding="utf-8"))
+        toolchain = locked.get("java_toolchain") or {}
+        if toolchain.get("launcher_executable"):
+            java_home = _locked_java_executable(Path(root), LockedManifest.from_mapping(locked), launcher=True).parent.parent
+        if toolchain.get("gradle_options"):
+            options = _gradle_repair_options(Path(root), toolchain["gradle_options"].split(","))
+            args = [*args[:2], *options, *args[2:]]
     eff_operation = operation
     if validated_sel is not None and operation is not None:
         if isinstance(operation, Mapping):
@@ -359,6 +381,26 @@ def _sandboxed_build_command(
     if eff_operation is not None or environment is not None:
         environment = normalize_sandbox_environment(eff_operation, environment)
         args = wrap_headless_display(args, environment=environment)
+    if os.name == "nt":
+        from .windows_build import build_command as _windows_build_command
+
+        return _windows_build_command(
+            root,
+            workspace,
+            args,
+            cache_name=cache_name,
+            java_home=java_home,
+            environment=environment,
+            readonly_workspace=readonly_workspace,
+            gradle_ro_cache=gradle_ro_cache,
+            operation=eff_operation,
+            timeout_seconds=timeout_seconds,
+            writable_workspace_paths=writable_workspace_paths,
+            artifact_runtime_directory=artifact_runtime_directory,
+            artifact_init_script=artifact_init_script,
+            runtime_selection=validated_sel,
+            _defer_shared_lease=_defer_shared_lease,
+        )
     if sys.platform == "darwin":
         from .macos_build import build_command as _macos_build_command
 
@@ -401,6 +443,11 @@ def _sandboxed_build_command(
     storage_support = shared_support(root, shared) if shared is not None else None
     target_runtime, effective_environment = prepare_target_runtime(root, eff_operation, environment=environment)
     try:
+        if sys.platform in {"msys", "cygwin"}:
+            raise RuntimeError(
+                "MSYS2/Cygwin Python cannot run Windows AppContainer or Linux bubblewrap; "
+                "use native Windows CPython (AppContainer) or WSL2 Linux with bubblewrap installed"
+            )
         if shutil.which("bwrap") is None:
             raise RuntimeError("bubblewrap is required for untrusted Gradle execution")
         if not re.fullmatch(r"[a-z][a-z0-9-]*", cache_name):
@@ -430,6 +477,18 @@ def _sandboxed_build_command(
                 raise RuntimeError("locked Java home is invalid")
             command.extend(["--ro-bind", str(resolved_jh), "/java-home"])
             path_value = "/java-home/bin:" + path_value
+        from .git_installer import discover_git_runtime
+
+        discovered_git = discover_git_runtime(root, which_fn=shutil.which)
+        if discovered_git is not None:
+            resolved_git_exe = discovered_git.git_executable.resolve()
+            resolved_git_home = discovered_git.git_home.resolve()
+            if not any(
+                resolved_git_exe == Path(prefix) or Path(prefix) in resolved_git_exe.parents
+                for prefix in ("/usr", "/bin", "/lib", "/lib64")
+            ) and resolved_git_home not in {Path("/"), Path("/tmp"), Path("/workspace")}:
+                command.extend(["--ro-bind", str(resolved_git_home), str(resolved_git_home)])
+                path_value = str(resolved_git_exe.parent) + ":" + path_value
         command.extend([
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/tmp/home",
             "--ro-bind" if readonly_workspace else "--bind", str(workspace), "/workspace",
@@ -769,15 +828,8 @@ _MDK_ALL_CANDIDATES: tuple[str, ...] = (
 
 
 def _read_java_release_major(home: Path) -> int | None:
-    release = home / "release"
-    if not release.is_file() or release.is_symlink():
-        return None
-    text = release.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r'^JAVA_VERSION="([^"]+)"', text, re.MULTILINE)
-    if not m:
-        return None
-    norm = normalize_java_major(m.group(1))
-    return int(norm) if norm is not None else None
+    from .java_installer import read_java_release_major
+    return read_java_release_major(home)
 
 
 def _discover_bootstrap_java_home(root: Path, gradle_version: str) -> Path | None:
@@ -803,7 +855,8 @@ def _discover_bootstrap_java_home(root: Path, gradle_version: str) -> Path | Non
     try:
         cache_gradle = shared_environment_layout(root).cache_root / "gradle"
         if cache_gradle.is_dir():
-            for exe in sorted(cache_gradle.glob("*/jdks/**/bin/java")):
+            java_bin_name = "java.exe" if os.name == "nt" else "java"
+            for exe in sorted(cache_gradle.glob(f"*/jdks/**/bin/{java_bin_name}")):
                 cand = exe.parent.parent
                 major = _read_java_release_major(cand)
                 if major is not None and gradle_supports_bootstrap_java(gradle_version, major):
@@ -829,6 +882,133 @@ def _collect_mdk_files_and_templates(mdk: Path) -> tuple[list[str], dict[str, st
             except UnicodeDecodeError:
                 pass
     return files, templates
+
+
+def _safe_rmtree(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        remove_staging_path(path)
+    except OSError:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _jdk_usable(home: Path, major: int) -> bool:
+    suffix = ".exe" if os.name == "nt" else ""
+    return (_read_java_release_major(home) == major
+            and all((home / "bin" / (name + suffix)).is_file()
+                    for name in ("java", "javac")))
+
+
+def _launcher_major(gradle: str, target: int, *, alternate: bool = False) -> int:
+    choices = list(dict.fromkeys((target, 21, 17, 11, 8)))
+    compatible = [major for major in choices if gradle_supports_bootstrap_java(gradle, major)]
+    if len(compatible) <= int(alternate):
+        raise RuntimeError(f"no compatible Gradle {gradle} launcher available")
+    return compatible[int(alternate)]
+
+
+class _InstallCancellation:
+    def __init__(self, ctx: StepContext):
+        self.ctx = ctx
+
+    def is_set(self) -> bool:
+        _remaining_timeout(self.ctx, 1)
+        check = self.ctx._cancel_check
+        return bool(check and check())
+
+
+def _prepare_jdks(ctx: StepContext, attempt: EnvironmentAttempt, gradle_home: Path,
+                  gradle: str, target: int) -> tuple[Path, Path]:
+    from .java_installer import install_java_runtime, list_java_runtimes
+    from .shared_environment import storage_root
+
+    attempt.phase = "java_preparation"
+    launcher = _launcher_major(gradle, target, alternate="alternate_launcher" in attempt.actions)
+    attempt.versions.update(target_java=str(target), gradle=gradle, launcher_java=str(launcher))
+    installed = list_java_runtimes(attempt.root)
+    paths = {}
+    for major in dict.fromkeys((target, launcher)):
+        force_private = "private_jdk" in attempt.actions
+        candidate = next((jdk.java_home for jdk in installed
+                          if jdk.major == major and jdk.has_javac and not force_private
+                          and not jdk.java_home.name.startswith(".")
+                          and _jdk_usable(jdk.java_home, major)), None)
+        if candidate is None:
+            candidate = install_java_runtime(
+                storage_root(), scope="modport", feature_version=major, managed_only=True,
+                update_os_user_env=False, cancel_event=_InstallCancellation(ctx),
+            ).runtime.java_home
+        if not _jdk_usable(candidate, major):
+            raise RuntimeError(f"Java {major} JDK has no matching release, java and javac")
+        if (candidate.parent == gradle_home / "jdks" and not candidate.name.startswith(".")
+                and candidate.resolve() == candidate and not force_private):
+            paths[major] = candidate
+        else:
+            exe = _seed_local_jdk_into_gradle_home(gradle_home, major, candidate, private=force_private)
+            paths[major] = exe.parent.parent
+    return paths[target], paths[launcher]
+
+
+def _gradle_repair_options(root: Path, actions: Sequence[str]) -> list[str]:
+    options = [option for action in actions for option in GRADLE_OPTIONS.get(action, ())]
+    if "central_mirror" in actions:
+        path = root / "artifacts/harness-wiring/modport-central.init.gradle"
+        atomic_publish_file(path, CENTRAL_MIRROR_INIT)
+        ref = str(path.resolve()) if (os.name == "nt" or sys.platform == "darwin") else "/modport-wiring/" + path.name
+        options.extend(("--init-script", ref))
+    return options
+
+
+def _seed_local_jdk_into_gradle_home(
+    gradle_home: Path, req_major: int, chosen: Path, *, private: bool = False,
+) -> Path:
+    """Publish one complete JDK for the wrapper under a cross-instance lock."""
+    from .platform_files import make_private_directory
+    from .shared_environment import storage_root
+
+    chosen = chosen.resolve()
+    if not _jdk_usable(chosen, req_major) or gradle_home.resolve().is_relative_to(chosen):
+        raise ValueError("invalid JDK import source")
+    from_cache = chosen.is_relative_to(storage_root() / "cache")
+    bin_name = "java.exe" if os.name == "nt" else "java"
+    jdks_dir = make_private_directory(gradle_home / "jdks")
+    dest = jdks_dir / (f"imported-private-{req_major}" if private else f"imported-{req_major}")
+    with hold_flock(jdks_dir / ".import-jdk.lock", timeout=120.0):
+        if dest.is_symlink() or dest.resolve() != dest.absolute():
+            raise ValueError("invalid imported JDK directory")
+        if _jdk_usable(dest, req_major):
+            return dest / "bin" / bin_name
+        if dest.exists() or dest.is_symlink():
+            raise RuntimeError(f"invalid existing Java {req_major} cache entry")
+
+        staging = jdks_dir / f".stage-imported-{req_major}-{uuid4().hex[:8]}"
+
+        def _copy_jdk_tree(src_dir: Path, dst_dir: Path) -> None:
+            if os.name == "nt":
+                assert_no_reparse(src_dir)
+            dst_dir.mkdir(mode=0o700)
+            for entry in src_dir.iterdir():
+                if os.name == "nt":
+                    assert_no_reparse(entry)
+                if from_cache and entry.is_symlink():
+                    raise ValueError("cached JDK import contains a symbolic link")
+                if entry.is_dir() and not entry.is_symlink():
+                    _copy_jdk_tree(entry, dst_dir / entry.name)
+                elif entry.is_file():
+                    target_file = dst_dir / entry.name
+                    shutil.copyfile(entry, target_file)
+                    if os.name != "nt":
+                        src_mode = entry.stat().st_mode
+                        target_file.chmod(0o700 if (src_mode & 0o111) else 0o600)
+
+        try:
+            _copy_jdk_tree(chosen, staging)
+            os.replace(staging, dest)
+        except BaseException:
+            _safe_rmtree(staging)
+            raise
+    return dest / "bin" / bin_name
 
 
 def _is_valid_materialized_mdk(mdk: Path, *, require_git: bool = False) -> bool:
@@ -939,7 +1119,7 @@ def ensure_locked_mdk_materialized(
         if _is_valid_materialized_mdk(mdk):
             return mdk
         if mdk.exists():
-            shutil.rmtree(mdk, ignore_errors=True)
+            _safe_rmtree(mdk)
 
         build_cache = _host_environment_build_cache(eff_req)
         if (
@@ -1025,7 +1205,7 @@ def ensure_locked_mdk_materialized(
                         return mdk
             finally:
                 if staging_root.exists():
-                    shutil.rmtree(staging_root, ignore_errors=True)
+                    _safe_rmtree(staging_root)
 
         can_synthesize = bool(minecraft and loader_version) and (
             mdk_repo.startswith("synthesized://") or allow_synthesize_fallback
@@ -1051,7 +1231,7 @@ def ensure_locked_mdk_materialized(
                 return mdk
             finally:
                 if staging_root.exists():
-                    shutil.rmtree(staging_root, ignore_errors=True)
+                    _safe_rmtree(staging_root)
 
     raise FileNotFoundError("locked MDK directory is missing")
 
@@ -1103,7 +1283,8 @@ def _ensure_cached_target_jars_for_locked_manifest(
         if prep_layout is None:
             return "cold_cache_warmup_unavailable: layout_unavailable"
 
-        boot_jh = _discover_bootstrap_java_home(root, gradle_version)
+        boot_jh = (_locked_java_home(root) if manifest.java_toolchain.get("launcher_executable")
+                   else _discover_bootstrap_java_home(root, gradle_version))
         if boot_jh is None and shutil.which("java") is None:
             return "cold_cache_warmup_unavailable: java_unavailable"
 
@@ -1320,7 +1501,37 @@ def _resolve_forge_version(request: Mapping[str, Any], minecraft: str) -> str:
 
 
 @triad_step("environment")
-def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
+def step_environment(ctx: StepContext, *, source: Any, repairs: list[str] | None = None) -> dict[str, Any]:
+    from .java_installer import JavaInstallCancelled
+
+    actions = tuple(repairs or ())
+    if (len(actions) > 2 or any(a not in REPAIR_ACTIONS for a in actions)
+            or len(set(actions)) != len(actions)):
+        raise ValueError("invalid environment repair action")
+    attempt = EnvironmentAttempt(run_dir_from_ctx(ctx), actions)
+    try:
+        return _prepare_environment(ctx, source, attempt)
+    except (EnvironmentFailure, JavaInstallCancelled, TimeoutError):
+        raise
+    except subprocess.TimeoutExpired as exc:
+        attempt.record("timeout", str(exc.output or exc))
+        raise
+    except (RuntimeError, ValueError, OSError, httpx.HTTPError) as exc:
+        if str(exc).startswith("Subprocess aborted") or (ctx._cancel_check and ctx._cancel_check()):
+            raise
+        message = f"{type(exc).__name__}: {exc}"
+        category = classify(message)
+        if category == "mdk_build":
+            category = attempt.phase
+        # Gradle switches cannot repair a failed host download or an invalid request.
+        if attempt.phase == "java_preparation" and category in ("network", "tls"):
+            category = "jdk_download"
+        elif attempt.phase == "preparation" and category in ("network", "dependency", "tls"):
+            category = "metadata_download"
+        raise attempt.failure(category, message) from exc
+
+
+def _prepare_environment(ctx: StepContext, source: Any, attempt: EnvironmentAttempt) -> dict[str, Any]:
     ws = ctx.workspace
     root = run_dir_from_ctx(ctx)
     src_map = _unwrap_map(source)
@@ -1330,6 +1541,19 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
     minecraft = str(request.get("target_minecraft") or src_map.get("target_minecraft") or "1.21.1")
     target_loader = normalize_loader(request.get("target_loader") or src_map.get("target_loader"), default="neoforge")
     source_commit = str(src_meta.get("source_commit") or src_map.get("source_commit") or ("0" * 40))
+
+    source_java = (normalize_java_major(src_meta.get("source_java") or src_map.get("source_java")
+                                        or request.get("source_java"))
+                   or infer_java_for_minecraft(request.get("source_minecraft")))
+    source_gradle = str(src_meta.get("source_gradle") or "")
+    attempt.versions["source_java"] = source_java
+    if source_gradle and re.fullmatch(r"[0-9][0-9a-zA-Z.+-]{0,63}", source_gradle):
+        attempt.versions["source_gradle"] = source_gradle
+        try:
+            attempt.versions["source_launcher_java"] = str(_launcher_major(source_gradle, int(source_java)))
+        except RuntimeError:
+            # Source inspection never executes the old wrapper.
+            attempt.versions["source_launcher_java"] = "unsupported"
 
     existing_locked = root / "artifacts" / "locked-manifest.json"
     handoff_locked = root / "artifacts" / "handoff" / "files" / "artifacts" / "locked-manifest.json"
@@ -1387,7 +1611,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
     git_env = {"HOME": str(git_home), "XDG_CONFIG_HOME": str(git_home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "" if os.name == "nt" else "/bin/false"}
 
     if target_loader == "neoforge":
-        metadata, _ = _resolve_neoforge_metadata(root, None, request)
+        metadata, _ = _resolve_neoforge_metadata(root, ctx, request)
         candidates = resolve_neoforge_versions(metadata, minecraft)
         if request.get("target_loader_version"):
             candidates = [c for c in candidates if c.version == request["target_loader_version"]]
@@ -1397,9 +1621,10 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
         metadata_path.write_bytes(metadata)
 
         mdk_repository = MDK_REPOSITORY_TEMPLATE.format(minecraft=minecraft)
+        provenance = root / "toolchains/mdk-origin.json"
         build_cache = _host_environment_build_cache(request)
         if mdk.exists() and not _is_valid_materialized_mdk(mdk):
-            shutil.rmtree(mdk, ignore_errors=True)
+            _safe_rmtree(mdk)
         mdk_seed = (
             build_cache.try_materialize_mdk(mdk_repository, request["mdk_revision"], mdk)
             if (not mdk.exists() and build_cache is not None and request.get("mdk_revision"))
@@ -1427,7 +1652,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
                         cloned = True
                         break
                     if stage_mdk.exists():
-                        shutil.rmtree(stage_mdk, ignore_errors=True)
+                        _safe_rmtree(stage_mdk)
                 if not cloned:
                     if request.get("mdk_revision"):
                         raise RuntimeError("mdk_clone_failed: official ModDevGradle MDK clone failed")
@@ -1458,17 +1683,33 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
                     raise RuntimeError("mdk_ref_invalid: official MDK commit resolution failed")
                 os.replace(stage_mdk, mdk)
             finally:
-                shutil.rmtree(staging_root, ignore_errors=True)
+                _safe_rmtree(staging_root)
         resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
         if resolved_mdk.returncode:
             raise RuntimeError("mdk_ref_invalid: official MDK commit resolution failed")
         mdk_commit = resolved_mdk.stdout.strip().splitlines()[-1]
+        allowed_origins = {MDK_REPOSITORY_TEMPLATE.format(minecraft=v)
+                           for v in (minecraft, minecraft.rsplit(".", 1)[0])}
+        if provenance.is_file() and not provenance.is_symlink():
+            origin = json.loads(provenance.read_text(encoding="utf-8"))
+            if (origin.get("commit") == mdk_commit
+                    and origin.get("repository") in allowed_origins | {"synthesized://neoforge-mdk"}):
+                mdk_repository = origin["repository"]
+        elif (mdk / ".git").is_dir() and mdk_repository in allowed_origins:
+            remote = _exec(["git", "config", "--local", "--get", "remote.origin.url"], cwd=mdk,
+                           log=root / "logs/mdk-origin.log", timeout=30, env=git_env)
+            if remote.returncode == 0 and remote.stdout.strip() in allowed_origins:
+                mdk_repository = remote.stdout.strip()
+        atomic_publish_file(provenance, json.dumps({"commit": mdk_commit, "repository": mdk_repository}))
         if build_cache is not None and request.get("mdk_revision") and mdk_seed is None:
             build_cache.publish_mdk_bundle(mdk, mdk_repository, mdk_commit)
 
         wrapper_props = mdk / "gradle" / "wrapper" / "gradle-wrapper.properties"
-        g_match = re.search(r"gradle-([0-9.]+)-(?:bin|all)\.zip", wrapper_props.read_text(encoding="utf-8")) if wrapper_props.exists() else None
-        gradle_version = g_match.group(1) if g_match else "8.8"
+        from .shared_environment import parse_wrapper_gradle_version
+
+        gradle_version = parse_wrapper_gradle_version(wrapper_props)
+        if not gradle_version:
+            raise RuntimeError("gradle_toolchain_unlocked: MDK wrapper has no Gradle version")
         required_java = extract_declared_java_version(mdk)
         if required_java is None:
             raise RuntimeError("java_toolchain_unlocked: official MDK does not declare a Java toolchain")
@@ -1494,7 +1735,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
         gradle_version = infer_gradle_for_target(required_java, target_loader)
         mdk_repository = f"synthesized://{target_loader}-{minecraft}"
         if mdk.exists() and not _is_valid_materialized_mdk(mdk):
-            shutil.rmtree(mdk, ignore_errors=True)
+            _safe_rmtree(mdk)
         if not mdk.exists():
             mdk.parent.mkdir(parents=True, exist_ok=True)
             staging_root = Path(tempfile.mkdtemp(prefix=".mdk-stage-", dir=mdk.parent))
@@ -1515,7 +1756,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
                 _exec(["git", "-c", "user.name=ModPort", "-c", "user.email=modport@invalid", "commit", "-m", f"synthesized {target_loader} MDK"], cwd=stage_mdk, log=root / "logs" / "mdk-init.log", timeout=60, env=git_env)
                 os.replace(stage_mdk, mdk)
             finally:
-                shutil.rmtree(staging_root, ignore_errors=True)
+                _safe_rmtree(staging_root)
         resolved_mdk = _exec(["git", "rev-parse", "HEAD"], cwd=mdk, log=root / "logs" / "mdk-resolve.log", timeout=60)
         mdk_commit = resolved_mdk.stdout.strip().splitlines()[-1] if resolved_mdk.returncode == 0 else ("0" * 40)
         boot_props = [f"-P{'loader_version' if target_loader == 'fabric' else 'forge_version'}={selected_version}"]
@@ -1528,33 +1769,47 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
     if prep_layout is None:
         raise RuntimeError("gradle_toolchain_unlocked: official MDK does not resolve a shared Gradle cache")
     gradle_home = prep_layout.gradle_user_home
-    boot_jh = _discover_bootstrap_java_home(root, gradle_version)
-    boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", *boot_props, "compileJava"]
+    target_jh, boot_jh = _prepare_jdks(ctx, attempt, gradle_home, gradle_version, int(required_java))
+    attempt.phase = "mdk_build"
+    options = _gradle_repair_options(root, attempt.actions)
     if target_loader == "forge":
-        init_ref = _forge_baseline_init(root, cache_name="gradle-cache")
-        boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", "--init-script", init_ref, *boot_props, "compileJava"]
+        options.extend(["--init-script", _forge_baseline_init(root)])
+    boot_gradle_cmd = ["bash", "/workspace/gradlew", "--no-daemon", "--stacktrace", "--console=plain",
+                       *options, *boot_props, "compileJava"]
     boot_args = _sandboxed_build_command(root, mdk, boot_gradle_cmd, java_home=boot_jh)
-    boot = _exec(boot_args, cwd=root, log=root / "logs" / "mdk-java-toolchain.log", timeout=3600, cancel_check=ctx._cancel_check)
+    started_ns = time.time_ns()
+    boot = _exec(boot_args, cwd=root, log=attempt.log, timeout=_remaining_timeout(ctx, 3600),
+                 cancel_check=ctx._cancel_check)
+    attempt.returncode = boot.returncode
     if boot.returncode:
-        raise RuntimeError(f"java_toolchain_failed: official MDK did not build with Java {required_java}")
-    java_execs = sorted((gradle_home / "jdks").glob("**/bin/java.exe" if os.name == "nt" else "**/bin/java"))
-    verified_java: Path | None = None
-    ver_out, ver_log = "", ""
-    for idx, exe in enumerate(java_execs):
-        try:
-            rel = exe.relative_to(gradle_home)
-            if not stat.S_ISREG(exe.lstat().st_mode):
-                continue
-        except (OSError, ValueError):
-            continue
-        p_log = root / "logs" / f"mdk-java-version-{idx}.log"
-        p_args = _sandboxed_build_command(root, mdk, [f"/gradle-cache/{rel.as_posix()}", "-version"])
-        probe = _exec(p_args, cwd=root, log=p_log, timeout=30, cancel_check=ctx._cancel_check)
-        if probe.returncode == 0 and _java_version_output_matches(probe.stdout, str(required_java)):
-            verified_java, ver_out, ver_log = exe, probe.stdout.strip(), project_relative(root, p_log).as_posix()
-            break
-    if verified_java is None:
-        raise RuntimeError(f"java_toolchain_unverified: Java {required_java} executable was not verified")
+        output = boot.stdout or boot.stderr or ""
+        category = "timeout" if boot.returncode == 124 else classify(output)
+        if os.name == "nt" and category in ("missing_output", "mdk_build") and "* What went wrong:" not in output:
+            fallback = windows_daemon_failure(gradle_home, gradle_version, mdk, started_ns)
+            if fallback:
+                attempt.output_source = "gradle_daemon"
+                output, category = fallback, classify(fallback)
+        raise attempt.failure(category, output)
+
+    attempt.phase = "jdk_verification"
+    bin_name = "java.exe" if os.name == "nt" else "java"
+    verified_java = target_jh / "bin" / bin_name
+    rel = verified_java.relative_to(gradle_home)
+    if (verified_java.resolve() != verified_java.absolute()
+            or not stat.S_ISREG(verified_java.lstat().st_mode)
+            or not _jdk_usable(target_jh, int(required_java))):
+        raise attempt.failure("jdk_missing", f"Java {required_java} cache entry unavailable after MDK build")
+    p_log = root / "logs" / f"mdk-java-version-{attempt.attempt_id}.log"
+    p_args = _sandboxed_build_command(root, mdk, [f"/gradle-cache/{rel.as_posix()}", "-version"], java_home=boot_jh)
+    probe = _exec(p_args, cwd=root, log=p_log, timeout=_remaining_timeout(ctx, 30), cancel_check=ctx._cancel_check)
+    attempt.returncode = probe.returncode
+    ver_out = (probe.stdout or probe.stderr or "").strip()
+    if probe.returncode or not _java_version_output_matches(ver_out, str(required_java)):
+        category = classify(ver_out)
+        raise attempt.failure("jdk_missing" if category in ("mdk_build", "missing_output") else category,
+                              f"Java {required_java} verification failed. {ver_out}")
+    ver_log = project_relative(root, p_log).as_posix()
+    attempt.phase = "manifest"
     java_digest = _hash_sandbox_java(gradle_home, verified_java.relative_to(gradle_home))
 
     mdk_rel_files, mdk_templates = _collect_mdk_files_and_templates(mdk)
@@ -1569,7 +1824,10 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
         source_commit=source_commit,
         java_version=required_java,
         java_toolchain={
-            "executable": str(verified_java.relative_to(gradle_home)),
+            **attempt.versions,
+            "executable": rel.as_posix(),
+            "launcher_executable": (boot_jh / "bin" / bin_name).relative_to(gradle_home).as_posix(),
+            "gradle_options": ",".join(a for a in attempt.actions if a in ("central_mirror", "conservative_gradle", "extend_http_timeout")),
             "java_sha256": java_digest,
             "version_output": ver_out,
             "verification_log": ver_log,
@@ -1600,6 +1858,7 @@ def step_environment(ctx: StepContext, *, source: Any) -> dict[str, Any]:
         manifest=manifest,
         from_existing_locked=False,
     )
+    attempt.record("verified")
     return {
         "minecraft_version": minecraft,
         "neoforge_version": selected_version,

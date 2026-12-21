@@ -238,6 +238,36 @@ pub async fn modport_select_java_directory(
 }
 
 #[tauri::command]
+pub async fn modport_select_git_directory(
+    app: AppHandle,
+    sidecar: State<'_, Arc<PythonSidecar>>,
+    lang_store: State<'_, LanguageStore>,
+    language: Option<String>,
+) -> Result<Value, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    let picked = rx.await.map_err(|_| "Folder selection cancelled".to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(json!({ "cancelled": true }));
+    };
+    let path_buf = file_path
+        .into_path()
+        .map_err(|_| "Selected folder path is not a local filesystem directory".to_string())?;
+    let lang = language.unwrap_or_else(|| lang_store.get());
+    forward_to_sidecar(
+        &sidecar,
+        "POST",
+        "/api/local-git",
+        Some(json!({ "path": path_buf.to_string_lossy() })),
+        &lang,
+        true,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn modport_select_instances_directory(
     app: AppHandle,
     sidecar: State<'_, Arc<PythonSidecar>>,
@@ -283,6 +313,26 @@ pub fn modport_open_java_download_page(
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| format!("Could not open Java download page: {e}"))?;
+    Ok(json!({ "opened": true }))
+}
+
+pub fn git_download_url_for_mirror(mirror: Option<&str>) -> &'static str {
+    match mirror.unwrap_or("github") {
+        "npmmirror" => "https://registry.npmmirror.com/-/binary/git-for-windows/",
+        "huaweicloud" => "https://repo.huaweicloud.com/git-for-windows/",
+        _ => "https://git-scm.com/downloads",
+    }
+}
+
+#[tauri::command]
+pub fn modport_open_git_download_page(
+    app: AppHandle,
+    mirror: Option<String>,
+) -> Result<Value, String> {
+    let url = git_download_url_for_mirror(mirror.as_deref());
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Could not open Git download page: {e}"))?;
     Ok(json!({ "opened": true }))
 }
 
@@ -399,6 +449,26 @@ mod tests {
         assert_eq!(
             java_download_url_for_mirror(Some("https://evil.example")),
             "https://adoptium.net/temurin/releases/?version=21"
+        );
+    }
+
+    #[test]
+    fn git_download_url_allowlist_maps_known_mirrors_only() {
+        assert_eq!(
+            git_download_url_for_mirror(Some("npmmirror")),
+            "https://registry.npmmirror.com/-/binary/git-for-windows/"
+        );
+        assert_eq!(
+            git_download_url_for_mirror(Some("huaweicloud")),
+            "https://repo.huaweicloud.com/git-for-windows/"
+        );
+        assert_eq!(
+            git_download_url_for_mirror(Some("github")),
+            "https://git-scm.com/downloads"
+        );
+        assert_eq!(
+            git_download_url_for_mirror(Some("https://evil.example")),
+            "https://git-scm.com/downloads"
         );
     }
 
