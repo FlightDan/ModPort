@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 import json
 import os
@@ -30,7 +30,7 @@ from .sdk_compat import open_sdk_state_readonly, sdk_state_db_path
 
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 IRREVERSIBLE_TERMINAL = frozenset({"succeeded", "cancelled"})
-ONDEMAND_CHAT_STATUSES = frozenset({"succeeded", "failed", "waiting", "parked_action_required"})
+ONDEMAND_CHAT_STATUSES = frozenset({"succeeded", "failed", "waiting", "parked_action_required", "cancelled", "interrupted", "stopped", "blocked"})
 INSTANCE_ID = re.compile(r"desktop-[a-f0-9]{32}\Z")
 CHAT_ATTACHMENT_ID = re.compile(r"[a-f0-9]{32}\Z")
 CHAT_THREAD_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -38,6 +38,49 @@ CHAT_MODEL_OVERRIDE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,175}\Z")
 CHAT_REASONING_EFFORT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}\Z")
 DEFAULT_CHAT_THREAD_ID = "default"
 MAX_JSON_BYTES = 4 * 1024 * 1024
+
+_CHAT_NODE_PREFIX_RE = re.compile(r"^\[(?:Context\s+)?Node:\s*[^\r\n]+\](?:\r?\n|\Z)")
+_CHAT_FILLER_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"请问一下|请问|帮我看看|帮我看下|帮我分析一下|帮我排查一下|帮我|麻烦看看|你好|您好"
+    r"|please\s+help\s+me\s+check|can\s+you\s+check|could\s+you\s+explain|help\s+me|hello|hi"
+    r")[\s,，:：!！?？。、-]*",
+    re.IGNORECASE,
+)
+_CHAT_MARKDOWN_STRIP_RE = re.compile(r"[#>*`]+")
+_CHAT_CLAUSE_SPLIT_RE = re.compile(r"[\r\n。！？!?；;]+")
+
+
+def strip_chat_node_citation(content: str) -> str:
+    """Remove leading desktop/TUI node citation prefix from a user chat message."""
+    return _CHAT_NODE_PREFIX_RE.sub("", str(content or "")).strip()
+
+
+def derive_fallback_thread_title(
+    content: str,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Derive a concise local fallback title from the first user message in a thread."""
+    text = strip_chat_node_citation(content)
+    if text:
+        cleaned = _CHAT_MARKDOWN_STRIP_RE.sub("", text)
+        candidate = re.sub(r"\s+", " ", " ".join(ln.strip() for ln in cleaned.splitlines() if ln.strip())).strip()
+        stripped = _CHAT_FILLER_PREFIX_RE.sub("", candidate).strip()
+        if len(stripped) >= 4:
+            candidate = stripped
+        clauses = [c.strip() for c in _CHAT_CLAUSE_SPLIT_RE.split(candidate) if c.strip()]
+        if clauses and len(clauses[0]) >= 4:
+            candidate = clauses[0]
+        candidate = re.sub(r"\s+", " ", candidate).strip()
+        if candidate:
+            return f"{candidate[:24]}…" if len(candidate) > 24 else candidate
+    if attachments:
+        first_att = attachments[0]
+        if isinstance(first_att, Mapping):
+            name = str(first_att.get("name") or "").strip()
+            if name:
+                return f"{name[:24]}…" if len(name) > 24 else name
+    return "图片消息"
 
 
 def normalize_chat_model_override(raw: Any) -> dict[str, str] | None:
@@ -1101,6 +1144,13 @@ class DesktopState:
 
             connection.execute("CREATE TABLE IF NOT EXISTS create_operations (operation_id TEXT PRIMARY KEY, "
                                "request_json TEXT NOT NULL, instance TEXT NOT NULL UNIQUE, plan_json TEXT NOT NULL)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS chat_threads ("
+                "instance TEXT NOT NULL, thread_id TEXT NOT NULL, "
+                "title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'fallback', "
+                "created REAL NOT NULL, updated REAL NOT NULL, "
+                "PRIMARY KEY (instance, thread_id))"
+            )
             migrations = {
                 "instances": {"phase": "TEXT NOT NULL DEFAULT 'ready'", "marker_json": "TEXT",
                               "desired_state": "TEXT NOT NULL DEFAULT 'running'", "control_rev": "INTEGER NOT NULL DEFAULT 0",
@@ -1630,6 +1680,10 @@ class DesktopState:
                     "SELECT instance, COUNT(*) AS cnt, MAX(created) AS latest FROM messages GROUP BY instance"
                 ).fetchall()
             }
+            threads_by_instance = self._build_chat_threads_for_instances(
+                connection,
+                [r["id"] for r in rows],
+            )
         result = []
         for record in rows:
             inst_id = record["id"]
@@ -1638,6 +1692,7 @@ class DesktopState:
                 "created_at": record["created"],
                 "message_count": cnt,
                 "last_message_at": latest,
+                "chat_threads": threads_by_instance.get(inst_id, []),
             }
             try:
                 status = self.status(inst_id)
@@ -1659,6 +1714,149 @@ class DesktopState:
                 result.append({"id": inst_id, "project_name": record["project_name"], "status": "unknown", **meta_extra})
         return result
 
+    def get_chat_thread(self, instance_id: str, thread_id: str) -> dict[str, Any] | None:
+        clean_tid = normalize_chat_thread_id(thread_id)
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT instance, thread_id, title, title_source, created, updated "
+                "FROM chat_threads WHERE instance=? AND thread_id=?",
+                (instance_id, clean_tid),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_chat_thread_title(
+        self,
+        instance_id: str,
+        thread_id: str,
+        title: str,
+        *,
+        source: str = "llm",
+        now: float | None = None,
+    ) -> bool:
+        if source not in {"llm", "fallback"}:
+            raise ValueError("Invalid chat thread title source")
+        clean_tid = normalize_chat_thread_id(thread_id)
+        clean_title = str(title or "").strip()[:80]
+        if not clean_title:
+            return False
+        ts = time.time() if now is None else float(now)
+        with self.transaction() as connection:
+            if source == "fallback":
+                cur = connection.execute(
+                    "INSERT INTO chat_threads(instance, thread_id, title, title_source, created, updated) "
+                    "VALUES (?, ?, ?, 'fallback', ?, ?) "
+                    "ON CONFLICT(instance, thread_id) DO UPDATE SET "
+                    "title=CASE WHEN chat_threads.title_source='llm' THEN chat_threads.title ELSE excluded.title END, "
+                    "title_source=CASE WHEN chat_threads.title_source='llm' THEN 'llm' ELSE 'fallback' END, "
+                    "updated=MAX(chat_threads.updated, excluded.updated)",
+                    (instance_id, clean_tid, clean_title, ts, ts),
+                )
+            else:
+                cur = connection.execute(
+                    "INSERT INTO chat_threads(instance, thread_id, title, title_source, created, updated) "
+                    "VALUES (?, ?, ?, 'llm', ?, ?) "
+                    "ON CONFLICT(instance, thread_id) DO UPDATE SET "
+                    "title=excluded.title, title_source='llm', updated=MAX(chat_threads.updated, excluded.updated)",
+                    (instance_id, clean_tid, clean_title, ts, ts),
+                )
+            return bool(cur.rowcount)
+
+    def _build_chat_threads_for_instances(
+        self,
+        connection: sqlite3.Connection,
+        instance_ids: Sequence[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        ids = [str(i) for i in instance_ids if i]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        saved_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in connection.execute(
+            f"SELECT instance, thread_id, title, title_source, created, updated "
+            f"FROM chat_threads WHERE instance IN ({placeholders})",
+            ids,
+        ).fetchall():
+            saved_map[(str(row["instance"]), str(row["thread_id"]))] = dict(row)
+        msg_cols = {
+            str(r["name"])
+            for r in connection.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        tid_expr = f"COALESCE(NULLIF(TRIM(thread_id), ''), '{DEFAULT_CHAT_THREAD_ID}')" if "thread_id" in msg_cols else f"'{DEFAULT_CHAT_THREAD_ID}'"
+        att_expr = "attachments_json" if "attachments_json" in msg_cols else "NULL AS attachments_json"
+        buckets: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in connection.execute(
+            f"SELECT instance, {tid_expr} AS tid, content, created, reply, error, {att_expr} "
+            f"FROM messages WHERE instance IN ({placeholders}) ORDER BY created ASC, rowid ASC",
+            ids,
+        ).fetchall():
+            inst_id = str(row["instance"])
+            tid = str(row["tid"] or DEFAULT_CHAT_THREAD_ID)
+            key = (inst_id, tid)
+            created_val = float(row["created"]) if row["created"] is not None else None
+            msg_inc = 1 + (1 if (row["reply"] or row["error"]) else 0)
+            entry = buckets.get(key)
+            if entry is None:
+                atts = parse_message_attachments(row["attachments_json"])
+                buckets[key] = {
+                    "instance": inst_id,
+                    "thread_id": tid,
+                    "first_content": str(row["content"] or ""),
+                    "first_attachments": atts,
+                    "turn_count": 1,
+                    "message_count": msg_inc,
+                    "created_at": created_val,
+                    "updated_at": created_val,
+                }
+            else:
+                entry["turn_count"] += 1
+                entry["message_count"] += msg_inc
+                if created_val is not None:
+                    if entry["created_at"] is None or created_val < entry["created_at"]:
+                        entry["created_at"] = created_val
+                    if entry["updated_at"] is None or created_val > entry["updated_at"]:
+                        entry["updated_at"] = created_val
+        out: dict[str, list[dict[str, Any]]] = {}
+        for (inst_id, tid), entry in buckets.items():
+            saved = saved_map.get((inst_id, tid))
+            saved_title = str(saved["title"] or "").strip() if saved else ""
+            saved_source = str(saved["title_source"] or "fallback") if saved else "fallback"
+            if saved_source == "llm" and saved_title:
+                title = saved_title
+                title_source = "llm"
+            else:
+                title = saved_title or derive_fallback_thread_title(
+                    entry["first_content"],
+                    entry["first_attachments"],
+                )
+                title_source = "fallback"
+            out.setdefault(inst_id, []).append({
+                "thread_id": tid,
+                "title": title,
+                "title_source": title_source,
+                "message_count": entry["message_count"],
+                "turn_count": entry["turn_count"],
+                "created_at": entry["created_at"],
+                "updated_at": entry["updated_at"],
+            })
+        for thread_list in out.values():
+            thread_list.sort(key=lambda item: (-(float(item["updated_at"] or 0.0)), item["thread_id"]))
+        return out
+
+    def chat_threads(self, instance_id: str) -> list[dict[str, Any]]:
+        with self.transaction() as connection:
+            return self._build_chat_threads_for_instances(connection, [instance_id]).get(instance_id, [])
+
+    def first_completed_thread_turn(self, instance_id: str, thread_id: str) -> dict[str, Any] | None:
+        clean_tid = normalize_chat_thread_id(thread_id)
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT id, content, reply, created FROM messages "
+                "WHERE instance=? AND state='completed' AND COALESCE(NULLIF(TRIM(thread_id), ''), ?) = ? "
+                "AND reply IS NOT NULL ORDER BY created ASC, rowid ASC LIMIT 1",
+                (instance_id, DEFAULT_CHAT_THREAD_ID, clean_tid),
+            ).fetchone()
+        return dict(row) if row else None
+
     def enqueue_message(
         self,
         instance_id: str,
@@ -1669,7 +1867,7 @@ class DesktopState:
         dispatch_mode: str | None = None,
         model_override: Any = None,
     ) -> dict[str, Any]:
-        self.get(instance_id)
+        record = self.get(instance_id)
         if not isinstance(content, str) or len(content) > 12000:
             raise ValueError("message must contain 1–12000 characters")
         decoded_images = decode_chat_image_uploads(images)
@@ -1680,7 +1878,7 @@ class DesktopState:
         clean_model_override = normalize_chat_model_override(model_override)
         auth_status = self._authoritative_sdk_status(instance_id)
         projection = self.status(instance_id)
-        if auth_status == "cancelled" or projection["status"] in {"cancelled", "abandoned"}:
+        if record["phase"] == "abandoned" or projection["status"] == "abandoned":
             raise ValueError("此实例已结束，不能再调度监督对话。")
         run_root = self.run_dir(instance_id)
         eff_status = auth_status or str(projection.get("status") or "")
@@ -1689,12 +1887,13 @@ class DesktopState:
         elif (
             eff_status in ONDEMAND_CHAT_STATUSES
             and (run_root / "run.json").is_file()
-            and not is_driver_lease_held(run_root)
+            and (eff_status in {"cancelled", "succeeded"} or not is_driver_lease_held(run_root))
         ):
             eff_dispatch_mode = "on_demand"
         else:
             eff_dispatch_mode = "driver"
         identifier = uuid.uuid4().hex
+        now_ts = time.time()
         attachments_meta = [
             {
                 "id": img["id"],
@@ -1704,11 +1903,10 @@ class DesktopState:
             }
             for img in decoded_images
         ]
+        initial_title = derive_fallback_thread_title(trimmed, attachments_meta)
         written_paths: list[Path] = []
         try:
             with self.transaction() as connection:
-                if self._authoritative_sdk_status(instance_id) == "cancelled":
-                    raise ValueError("此实例已结束，不能再调度监督对话。")
                 pending = connection.execute(
                     "SELECT count(*) FROM messages WHERE instance=? AND state IN ('queued','running')",
                     (instance_id,),
@@ -1734,12 +1932,18 @@ class DesktopState:
                         identifier,
                         instance_id,
                         trimmed,
-                        time.time(),
+                        now_ts,
                         json.dumps(attachments_meta, ensure_ascii=False) if attachments_meta else None,
                         clean_thread_id,
                         eff_dispatch_mode,
                         json.dumps(clean_model_override, ensure_ascii=False) if clean_model_override else None,
                     ),
+                )
+                connection.execute(
+                    "INSERT INTO chat_threads(instance, thread_id, title, title_source, created, updated) "
+                    "VALUES (?, ?, ?, 'fallback', ?, ?) "
+                    "ON CONFLICT(instance, thread_id) DO UPDATE SET updated=excluded.updated",
+                    (instance_id, clean_thread_id, initial_title, now_ts, now_ts),
                 )
         except BaseException:
             for path in written_paths:
@@ -1945,11 +2149,6 @@ class DesktopState:
                     else "driver"
                 )
                 if row_mode == "on_demand":
-                    if snapshot["state"] == "cancelled":
-                        connection.execute(
-                            "UPDATE messages SET state='failed',error=? WHERE id=?",
-                            ("实例已取消，监督消息未调度。", row["id"]),
-                        )
                     continue
                 task_id = "desktop.chat." + row["id"]
                 task = tasks.get(task_id)
@@ -2037,6 +2236,7 @@ class DesktopState:
                 "stages": {},
                 "graph": [],
                 "messages": [],
+                "chat_threads": [],
                 "supervisor": {"busy": False},
                 "elapsed_seconds": max(0.0, time.time() - float(record["created"])),
                 "observed_at": record["created"],
@@ -2083,6 +2283,7 @@ class DesktopState:
         value["id"] = instance_id
         value["execution_run_id"] = header["run_id"]
         value["messages"] = self.messages(instance_id)
+        value["chat_threads"] = self.chat_threads(instance_id)
         value["supervisor"] = {"busy": any(m["state"] in {"queued", "running"} for m in value["messages"])}
         token = read_sdk_token_budget_readonly(root, header["run_id"])
         from .lifecycle import compute_time_budget_state, effective_run_budget, read_run_config_readonly

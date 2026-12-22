@@ -7,7 +7,7 @@ import {
   useReactFlow,
   type NodeProps,
 } from '@xyflow/react';
-import { Crosshair, Minus, Plus } from 'lucide-react';
+import { Crosshair, Minus, Plus, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -22,16 +22,28 @@ import { cn } from '../ui/Primitives';
 
 function FoundryTaskNode({ data }: NodeProps<FoundryFlowNode>) {
   const { t } = useTranslation();
-  const { task, selected } = data;
+  const { task, selected, reworkedHistory } = data;
+  const isReworked = Boolean(task.reworked);
   const done = task.state === 'completed';
-  const statusText = t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
+  const foldedCount = !isReworked ? (reworkedHistory?.length ?? 0) : 0;
+  const statusText = isReworked
+    ? t('status.reworked')
+    : t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
 
   return (
     <div
-      style={{ width: DAG_NODE_WIDTH, minHeight: DAG_NODE_HEIGHT }}
+      style={{
+        width: DAG_NODE_WIDTH,
+        minHeight: foldedCount > 0 ? DAG_NODE_HEIGHT + 22 : DAG_NODE_HEIGHT,
+      }}
       className={cn(
         'rounded-[6px] border px-3 py-2.5 text-left transition-colors duration-150 select-none',
-        taskSurface(task.state, selected),
+        isReworked
+          ? cn(
+              'border-rule bg-bench/75 opacity-80',
+              selected && 'ring-1 ring-rule-strong ring-offset-1 ring-offset-canvas',
+            )
+          : taskSurface(task.state, selected),
       )}
     >
       <Handle
@@ -40,28 +52,42 @@ function FoundryTaskNode({ data }: NodeProps<FoundryFlowNode>) {
         className="!h-2 !w-2 !border-rule !bg-rule-strong"
       />
       <div className="flex items-start justify-between gap-2">
-        <StatusMark state={task.state} />
+        {isReworked ? (
+          <RotateCcw aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted" />
+        ) : (
+          <StatusMark state={task.state} />
+        )}
         <span
           className={cn(
             'text-[12.5px] font-semibold flex-1 truncate',
-            done ? 'text-ink-secondary' : task.state === 'pending' ? 'text-ink-muted' : 'text-ink-primary',
+            isReworked || done
+              ? 'text-ink-secondary'
+              : task.state === 'pending'
+                ? 'text-ink-muted'
+                : 'text-ink-primary',
           )}
         >
-          {task.label}
+          {isReworked ? `${task.label}${t('workbench.reworkedParen')}` : task.label}
         </span>
         <span
           className={cn(
             'shrink-0 text-[11px] font-medium',
-            statusColor(task.state),
+            isReworked ? 'text-ink-muted' : statusColor(task.state),
           )}
         >
           {statusText}
         </span>
       </div>
       <div className="mt-1.5 text-[11px] text-ink-muted truncate">
-        {task.errorCode && <span className={statusColor(task.state)}>{task.errorCode} · </span>}
+        {!isReworked && task.errorCode && <span className={statusColor(task.state)}>{task.errorCode} · </span>}
         {task.detail || task.stageId}
       </div>
+      {foldedCount > 0 && (
+        <div className="mt-1.5 flex items-center gap-1 border-t border-rule/70 pt-1 text-[10.5px] text-ink-muted">
+          <RotateCcw aria-hidden className="h-3 w-3 shrink-0 text-patina" />
+          <span className="truncate">{t('dag.foldedReworkedBadge', { count: foldedCount })}</span>
+        </div>
+      )}
       <Handle
         type="source"
         position={Position.Right}
@@ -94,21 +120,28 @@ function DagCanvasInner({
   const { t } = useTranslation();
   const rf = useReactFlow();
   const [zoomPct, setZoomPct] = useState(100);
+  const [showReworked, setShowReworked] = useState(false);
 
   const layout = useMemo(
-    () => buildDagLayout(tasks, selectedTaskId, DAG_CSS_VAR_COLORS),
-    [tasks, selectedTaskId],
+    () => buildDagLayout(tasks, selectedTaskId, DAG_CSS_VAR_COLORS, { showReworked }),
+    [tasks, selectedTaskId, showReworked],
   );
 
   const focusActiveNode = useCallback(() => {
-    const targetId = layout.focusNodeId;
+    let targetId = layout.focusNodeId;
+    if (layout.activeNodeIds.length > 1 && selectedTaskId) {
+      const idx = layout.activeNodeIds.indexOf(selectedTaskId);
+      if (idx >= 0) {
+        targetId = layout.activeNodeIds[(idx + 1) % layout.activeNodeIds.length];
+      }
+    }
     if (targetId) {
       onSelectTask(targetId);
       void rf.fitView({ nodes: [{ id: targetId }], padding: 0.9, duration: 220, maxZoom: 1.15 });
     } else {
       void rf.fitView({ padding: 0.25, duration: 220 });
     }
-  }, [layout.focusNodeId, onSelectTask, rf]);
+  }, [layout.activeNodeIds, layout.focusNodeId, onSelectTask, rf, selectedTaskId]);
 
   useEffect(() => {
     if (layout.nodes.length > 0) {
@@ -155,6 +188,19 @@ function DagCanvasInner({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {layout.reworkedCount > 0 && (
+            <button
+              type="button"
+              data-testid="dag-toggle-reworked"
+              onClick={() => setShowReworked((v) => !v)}
+              className="foundry-btn inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-rule bg-bench px-2.5 text-[11.5px] text-ink-secondary hover:border-rule-strong hover:bg-elevated hover:text-ink-primary"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-patina shrink-0" />
+              {showReworked
+                ? t('dag.hideReworked', { count: layout.reworkedCount })
+                : t('dag.showReworked', { count: layout.reworkedCount })}
+            </button>
+          )}
           <button
             type="button"
             onClick={focusActiveNode}

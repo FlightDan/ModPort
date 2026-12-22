@@ -358,6 +358,28 @@ export function App() {
       onSnapshot: (snapshot) => {
         setLastSyncedAt(Math.floor(Date.now() / 1000));
         queryClient.setQueryData(['run', activeRunId, locale], snapshot);
+        if (Array.isArray(snapshot.chat_threads) || Array.isArray(snapshot.messages)) {
+          queryClient.setQueryData<BootstrapResponse | undefined>(
+            ['bootstrap', locale],
+            (prev) => {
+              if (!prev || !Array.isArray(prev.recent_runs)) return prev;
+              let changed = false;
+              const nextRuns = prev.recent_runs.map((r) => {
+                if (r.id !== activeRunId) return r;
+                const nextMsgCount = Array.isArray(snapshot.messages)
+                  ? snapshot.messages.filter((m) => m.role === 'user').length
+                  : r.message_count;
+                changed = true;
+                return {
+                  ...r,
+                  ...(Array.isArray(snapshot.chat_threads) ? { chat_threads: snapshot.chat_threads } : {}),
+                  message_count: nextMsgCount,
+                };
+              });
+              return changed ? { ...prev, recent_runs: nextRuns } : prev;
+            },
+          );
+        }
       },
     });
     return () => {
@@ -471,7 +493,9 @@ export function App() {
 
   const activeRunLatestThreadId = useMemo(() => {
     const msgs = activeRun?.messages ?? [];
-    if (msgs.length === 0) return DEFAULT_SUPERVISOR_THREAD_ID;
+    if (msgs.length === 0) {
+      return normalizeSupervisorThreadId(activeRun?.chat_threads?.[0]?.thread_id);
+    }
     let latestTid = normalizeSupervisorThreadId(msgs[msgs.length - 1]?.thread_id);
     let latestTs = -1;
     for (const m of msgs) {
@@ -482,7 +506,7 @@ export function App() {
       }
     }
     return latestTid;
-  }, [activeRun?.messages]);
+  }, [activeRun?.chat_threads, activeRun?.messages]);
 
   const activeThreadIdForRun = useMemo(() => {
     if (!activeRunId) return DEFAULT_SUPERVISOR_THREAD_ID;
@@ -493,24 +517,34 @@ export function App() {
 
   const handleStartNewSupervisorChat = useCallback(
     (runId: string) => {
-      const msgs = activeRun?.id === runId ? activeRun.messages ?? [] : [];
-      const usedThreadIds = new Set(msgs.map((m) => normalizeSupervisorThreadId(m.thread_id)));
-      const existingDrafts = draftThreads[runId] ?? [];
-      const reusableBlank = existingDrafts.find((tid) => !usedThreadIds.has(tid));
-      const targetThreadId =
-        reusableBlank ??
-        (usedThreadIds.size === 0 ? DEFAULT_SUPERVISOR_THREAD_ID : createSupervisorThreadId());
-      if (!reusableBlank && targetThreadId !== DEFAULT_SUPERVISOR_THREAD_ID) {
-        setDraftThreads((prev) => ({
-          ...prev,
-          [runId]: [...(prev[runId] ?? []), targetThreadId],
-        }));
+      const cachedRun = queryClient.getQueryData<RunDetail>(['run', runId, locale]);
+      const runForCheck = activeRun?.id === runId ? activeRun : cachedRun ?? null;
+      const summaryRun = runs.find((r) => r.id === runId) ?? null;
+      const usedThreadIds = new Set<string>();
+      for (const m of runForCheck?.messages ?? []) {
+        usedThreadIds.add(normalizeSupervisorThreadId(m.thread_id));
       }
+      for (const th of runForCheck?.chat_threads ?? summaryRun?.chat_threads ?? []) {
+        usedThreadIds.add(normalizeSupervisorThreadId(th.thread_id));
+      }
+      for (const tid of draftThreads[runId] ?? []) {
+        usedThreadIds.add(normalizeSupervisorThreadId(tid));
+      }
+      const targetThreadId =
+        usedThreadIds.size === 0 ? DEFAULT_SUPERVISOR_THREAD_ID : createSupervisorThreadId();
+      setDraftThreads((prev) => {
+        const cur = prev[runId] ?? [];
+        return cur.includes(targetThreadId)
+          ? prev
+          : { ...prev, [runId]: [...cur, targetThreadId] };
+      });
+      pendingCreatedRunIdRef.current = null;
+      setActiveRunId(runId);
       setActiveThreads((prev) => ({ ...prev, [runId]: targetThreadId }));
       setSupervisorFocusNonce((n) => n + 1);
       setActiveView('supervisor');
     },
-    [activeRun?.id, activeRun?.messages, draftThreads],
+    [activeRun, draftThreads, locale, queryClient, runs],
   );
 
   const handleSendChat = useCallback(
@@ -684,6 +718,9 @@ export function App() {
         capabilities={capabilities}
         runs={runs}
         activeRunId={activeRunId}
+        activeRun={activeRun}
+        activeThreadId={activeRunId ? activeThreadIdForRun : null}
+        draftThreadsByRun={draftThreads}
         activeView={activeView}
         locale={locale}
         javaInstall={effectiveJavaInstall}
@@ -695,6 +732,13 @@ export function App() {
           setActiveRunId(rid);
           setActiveView(view);
         }}
+        onSelectSupervisorThread={(rid, tid) => {
+          pendingCreatedRunIdRef.current = null;
+          setActiveRunId(rid);
+          setActiveThreads((prev) => ({ ...prev, [rid]: tid }));
+          setActiveView('supervisor');
+        }}
+        onStartNewChat={handleStartNewSupervisorChat}
         onNavigate={(view) => {
           if (view === 'settings' && activeView !== 'settings') {
             setSettingsTab('providers');

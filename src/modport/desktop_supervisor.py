@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+import re
+import threading
 import time
 from typing import Any
 
@@ -13,9 +15,11 @@ from .desktop_state import (
     _read_delivery_summary,
     managed_instance_id,
     managed_state,
+    normalize_chat_thread_id,
     parse_message_attachments,
     read_json,
     read_sdk_token_budget_readonly,
+    strip_chat_node_citation,
 )
 from .lifecycle import compute_time_budget_state, effective_run_budget, inspect_rework_recommendation_readonly, read_run_config_readonly
 from .model_policy import resolve_model
@@ -140,9 +144,6 @@ def process_ondemand_desktop_chat(
     request = store.queued_message(instance_id, dispatch_mode="on_demand", message_id=message_id)
     if request is None:
         return False
-    if snapshot.get("state") == "cancelled":
-        store.fail_message(request["id"], "实例已取消，监督消息未调度。")
-        return False
 
     app_state = snapshot.get("application_state") or {}
     owned_app: Any = None
@@ -234,6 +235,158 @@ def _resolve_chat_supervisor_model(store: Any, header: Mapping[str, Any]) -> tup
     return frozen_model, None
 
 
+_TITLE_PREFIX_RE = re.compile(r"^(?:标题|主题|title)\s*[:：\-—]\s*", re.IGNORECASE)
+_TITLE_EDGE_CHARS = "\"'“”‘’「」『』《》*#-_` \t"
+
+
+def clean_generated_thread_title(raw: str) -> str:
+    """Sanitize a model-generated conversation title into a compact single-line label."""
+    text = redact(str(raw or "")).strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    first = lines[0]
+    first = re.sub(r"^[#>*\-\d.\s]+", "", first).strip()
+    first = _TITLE_PREFIX_RE.sub("", first).strip()
+    first = first.strip(_TITLE_EDGE_CHARS)
+    first = re.sub(r"[。.]+$", "", first).strip()
+    first = re.sub(r"\s+", " ", first).strip()
+    if not first:
+        return ""
+    return f"{first[:28]}…" if len(first) > 28 else first
+
+
+def _resolve_chat_summary_model(
+    store: Any,
+    header: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None, Mapping[str, Any] | None]:
+    """Resolve the configured `summary` (`prompt_summary`) model, honoring live desktop Settings."""
+    settings_path = getattr(store, "root", None)
+    if settings_path is not None:
+        settings_file = settings_path / "model-settings" / "settings.json"
+        if settings_file.is_file() and not settings_file.is_symlink():
+            try:
+                from .desktop_model_settings import ModelSettingsStore
+
+                live_cfg = ModelSettingsStore(settings_path).read().get("model_config")
+                if isinstance(live_cfg, Mapping):
+                    lm, le = resolve_model(live_cfg, "prompt_summary")
+                    live_model = resolve_model_id(lm)
+                    if live_model:
+                        return live_model, (str(le or "").strip() or None), live_cfg
+            except Exception:
+                pass
+    raw_policy = header.get("model_policy") if isinstance(header, Mapping) else None
+    if isinstance(raw_policy, Mapping):
+        try:
+            fm, fe = resolve_model(raw_policy, "prompt_summary")
+            frozen_model = resolve_model_id(fm)
+            if frozen_model:
+                return frozen_model, (str(fe or "").strip() or None), raw_policy
+        except Exception:
+            pass
+    return None, None, None
+
+
+def summarize_chat_thread_title(
+    store: Any,
+    instance_id: str,
+    thread_id: str,
+    *,
+    header: Mapping[str, Any] | None = None,
+    llm_invoker: Callable[[str, str], str] | None = None,
+) -> str | None:
+    """Generate and persist an LLM summary title for a thread after its first completed turn."""
+    from .platform_files import FileLock
+
+    try:
+        clean_tid = normalize_chat_thread_id(thread_id)
+    except ValueError:
+        return None
+    lock_path = store.root / f"chat-title-{instance_id}-{clean_tid}.lock"
+    try:
+        with FileLock(lock_path, blocking=False):
+            existing = store.get_chat_thread(instance_id, clean_tid) if callable(getattr(store, "get_chat_thread", None)) else None
+            if existing and existing.get("title_source") == "llm" and str(existing.get("title") or "").strip():
+                return str(existing["title"]).strip()
+            first_turn = (
+                store.first_completed_thread_turn(instance_id, clean_tid)
+                if callable(getattr(store, "first_completed_thread_turn", None))
+                else None
+            )
+            if not first_turn:
+                return None
+            user_clean = redact(strip_chat_node_citation(str(first_turn.get("content") or "")))[:600]
+            reply_clean = redact(str(first_turn.get("reply") or ""))[:800]
+            if not user_clean and not reply_clean:
+                return None
+            system_prompt = (
+                "Summarize the conversation topic into ONE very short, specific title. "
+                "Output ONLY the title text — no quotes, no prefix like 'Title:', no markdown, no trailing period. "
+                "If the conversation is in Chinese, write 6-16 Chinese characters. "
+                "If in English, write 3-7 words."
+            )
+            user_prompt = f"User:\n{user_clean or '(image attachment)'}\n\nAssistant:\n{reply_clean}"
+            if llm_invoker is not None:
+                raw_title = llm_invoker(system_prompt, user_prompt)
+            else:
+                from .desktop_driver import _read_saved_host_environment
+                from .opencode_provider import ACTIVE_CHAT_USE_LIVE_SETTINGS, ModPortModelClient
+
+                model_id, effort, policy = _resolve_chat_summary_model(store, header)
+                if not model_id or policy is None:
+                    return None
+                saved_env = _read_saved_host_environment(store, instance_id)
+                provider_env = {**saved_env, "MODPORT_DATA_ROOT": str(store.root)}
+                client = ModPortModelClient(model_policy=policy, default_timeout=20.0, env=provider_env)
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+                token = ACTIVE_CHAT_USE_LIVE_SETTINGS.set(True)
+                try:
+                    resp = client.complete_turn(
+                        messages,
+                        [],
+                        model=model_id,
+                        reasoning=effort,
+                        timeout_seconds=20.0,
+                        max_output_tokens=512,
+                    )
+                finally:
+                    ACTIVE_CHAT_USE_LIVE_SETTINGS.reset(token)
+                raw_title = str(getattr(resp, "text", None) or "").strip()
+            cleaned = clean_generated_thread_title(raw_title)
+            if len(cleaned) < 2:
+                return None
+            store.set_chat_thread_title(instance_id, clean_tid, cleaned, source="llm")
+            return cleaned
+    except BlockingIOError:
+        return None
+    except Exception:
+        return None
+
+
+def spawn_thread_title_summary(
+    store: Any,
+    instance_id: str,
+    thread_id: str,
+    *,
+    header: Mapping[str, Any] | None = None,
+) -> threading.Thread:
+    """Launch background daemon thread to summarize a Supervisor conversation title."""
+    worker = threading.Thread(
+        target=summarize_chat_thread_title,
+        kwargs={"store": store, "instance_id": instance_id, "thread_id": thread_id, "header": header},
+        name=f"modport-chat-title-{instance_id[:12]}",
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
 def _dispatch_chat(
     store,
     agent_app,
@@ -249,11 +402,11 @@ def _dispatch_chat(
     import json
 
     run_state = str(snapshot.get("state") or "")
-    is_post_delivery = on_demand and run_state == "succeeded"
+    is_ondemand_advisory = bool(on_demand)
     run_cfg = read_run_config_readonly(header["run_dir"], header.get("run_id"))
     budget = effective_run_budget(header, run_cfg)
     limit = budget.get("max_agent_assignments")
-    if not is_post_delivery:
+    if not is_ondemand_advisory:
         if request["state"] == "queued" and limit is not None and int(app.get("agent_assignments", 0) or 0) >= int(limit):
             store.fail_message(request["id"], "原有 assignment 预算已用完，监督消息未调度；没有延长预算。")
             return False
@@ -318,12 +471,46 @@ def _dispatch_chat(
         effective_model = claimed_override["model"]
     has_images = bool(claimed_payload.get("attachments"))
 
-    # For post-delivery on-demand chat after the original build deadline passed, avoid failing on the old run deadline
-    # while still attributing the invocation to root_run_id.
+    # For on-demand advisory chat (post-delivery, paused, cancelled, or budget-exhausted runs),
+    # detach from the parent build budget scope while still attributing the invocation to root_run_id.
     tstate = compute_time_budget_state(header["run_dir"], header.get("run_id"), header, now=float(clock()))
     deadline_expired = bool(tstate["exhausted"])
-    detach_parent_budget = is_post_delivery and (
-        deadline_expired
+    deadline_paused = bool(tstate["paused"])
+    sdk_parent_unusable = False
+    if is_ondemand_advisory:
+        budget_mgr = getattr(agent_app, "budget", None)
+        has_scope_fn = getattr(budget_mgr, "has_scope", None)
+        if callable(has_scope_fn):
+            parent_scope = f"run:{header['run_id']}"
+            try:
+                has_scope_val = has_scope_fn(parent_scope)
+            except Exception:
+                has_scope_val = None
+            if has_scope_val is False:
+                sdk_parent_unusable = True
+            elif has_scope_val is True:
+                snap_fn = getattr(budget_mgr, "snapshot", None)
+                if callable(snap_fn):
+                    try:
+                        b_snap = snap_fn(parent_scope)
+                    except Exception:
+                        b_snap = None
+                    if isinstance(b_snap, Mapping):
+                        b_lim = b_snap.get("limits") if isinstance(b_snap.get("limits"), Mapping) else {}
+                        b_used = b_snap.get("used") if isinstance(b_snap.get("used"), Mapping) else {}
+                        b_dl = b_lim.get("deadline")
+                        if isinstance(b_dl, (int, float)) and not isinstance(b_dl, bool) and b_dl <= float(clock()):
+                            sdk_parent_unusable = True
+                        for key in ("agent_calls", "tokens"):
+                            cap = b_lim.get(key)
+                            used = int(b_used.get(key, 0) or 0)
+                            if isinstance(cap, (int, float)) and not isinstance(cap, bool) and used >= cap:
+                                sdk_parent_unusable = True
+    detach_parent_budget = is_ondemand_advisory and (
+        run_state == "cancelled"
+        or deadline_paused
+        or deadline_expired
+        or sdk_parent_unusable
         or bool(read_sdk_token_budget_readonly(header["run_dir"], header.get("run_id")).get("exhausted"))
         or (limit is not None and int(app.get("agent_assignments", 0) or 0) >= int(limit))
     )
@@ -349,7 +536,17 @@ def _dispatch_chat(
         text = str(raw_reply).strip()
         if not text:
             raise RuntimeError("Supervisor returned an empty answer")
-        return store.complete_message(request["id"], text[:24000], task_id=task_id, claim_id=claim["claim_id"])
+        completed = store.complete_message(request["id"], text[:24000], task_id=task_id, claim_id=claim["claim_id"])
+        if completed and eff_inst:
+            try:
+                from dispatcher_sdk.agents import AgentApp
+
+                is_real_agent_app = isinstance(agent_app, AgentApp)
+            except Exception:
+                is_real_agent_app = False
+            if is_real_agent_app:
+                spawn_thread_title_summary(store, eff_inst, thread_id, header=header)
+        return completed
     except Exception as error:
         if is_multimodal_unsupported_error(error, has_images=has_images):
             store.fail_message(

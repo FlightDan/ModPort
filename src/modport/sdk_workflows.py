@@ -498,7 +498,8 @@ async def _meter_review_rework_or_park(
 @subworkflow(name="probe_prepare_pipeline")
 async def subwf_probe_prepare(ctx: WorkflowContext, *, env: Any, source: Any) -> dict[str, Any]:
     """Prepare, optionally adapt (up to 10 attempts), host-validate, cache, and lock the target-version probe."""
-    for epoch in range(0, ctx.reopen_epoch + 1):
+    start_epoch = int(ctx.effect("probe_start_epoch", lambda: int(ctx.reopen_epoch)))
+    for epoch in range(start_epoch, int(ctx.reopen_epoch) + 1):
         prep = await step_probe_prepare(env=env, source=source, epoch=epoch)
         if not bool(prep.data.get("needs_adapt")):
             locked = await step_probe_lock(env=env, source=source, bundle_source=prep)
@@ -581,19 +582,17 @@ async def subwf_probe_prepare(ctx: WorkflowContext, *, env: Any, source: Any) ->
                         "extra_feedback": extra_feedback or None,
                     },
                 )
-            else:
-                await ctx.park(
-                    f"host probe preparation failed after {MAX_PROBE_ADAPT_ATTEMPTS} adaptation attempts",
-                    report={
-                        "blocker": "host_probe_adaptation_exhausted",
-                        "attempts": MAX_PROBE_ADAPT_ATTEMPTS,
-                        "epoch": epoch,
-                        "phase": phase,
-                        "errors": list(val_data.get("errors") or ()),
-                        "extra_feedback": extra_feedback or None,
-                    },
-                )
-
+            await ctx.park(
+                f"host probe preparation failed after {MAX_PROBE_ADAPT_ATTEMPTS} adaptation attempts",
+                report={
+                    "blocker": "host_probe_adaptation_exhausted",
+                    "attempts": MAX_PROBE_ADAPT_ATTEMPTS,
+                    "epoch": epoch,
+                    "phase": phase,
+                    "errors": list(val_data.get("errors") or ()),
+                    "extra_feedback": extra_feedback or None,
+                },
+            )
     raise RuntimeError("probe_prepare_pipeline exited without locking or parking")
 
 

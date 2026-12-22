@@ -556,10 +556,109 @@ class AtomicDesktopTests(unittest.TestCase):
         finally:
             eng2.close()
 
-        # Cancelled run still rejects enqueue_message and fails queued on_demand messages
+        # Cancelled run still allows on-demand Supervisor chat while detaching parent budget
         lifecycle.cancel_run(root, instance, reason="user_cancelled")
+        snap_cancelled = read_run_snapshot_readonly(root, instance)
+        self.assertTrue(publish_snapshot(header, snap_cancelled, force=True))
+        msg_cancelled = store.enqueue_message(instance, "after cancel", thread_id="t-after-cancel")
+        self.assertEqual("t-after-cancel", msg_cancelled["thread_id"])
+        self.assertEqual("on_demand", store.get_message(msg_cancelled["id"])["dispatch_mode"])
+        store.settle_messages(snap_cancelled, instance_id=instance)
+        self.assertEqual("queued", store.get_message(msg_cancelled["id"])["state"])
+        self.assertTrue(
+            process_ondemand_desktop_chat(store, instance, message_id=msg_cancelled["id"], agent_app=fake_app)
+        )
+        self.assertIsNone(captured_calls[-1][2]["parent_budget_scope_id"])
+        self.assertFalse(captured_calls[-1][2]["charge_parent_call"])
+        self.assertEqual(instance, captured_calls[-1][2]["root_run_id"])
+
+        # Abandoned pre-run.json instance remains closed to Supervisor chat
+        abandoned_id = "desktop-" + "e" * 32
+        with store.transaction() as db:
+            db.execute(
+                "INSERT INTO instances(id, project_name, created, phase) VALUES (?, ?, ?, 'abandoned')",
+                (abandoned_id, "broken-init", time.time()),
+            )
         with self.assertRaisesRegex(ValueError, "已结束"):
-            store.enqueue_message(instance, "after cancel", thread_id="t-after-cancel")
+            store.enqueue_message(abandoned_id, "after abandon", thread_id="t-abandoned")
+
+    def test_chat_thread_fallback_and_llm_summary_titles(self) -> None:
+        from modport.desktop_state import derive_fallback_thread_title
+        from modport.desktop_supervisor import clean_generated_thread_title, summarize_chat_thread_title
+
+        store, instance, root, header = self.fixture()
+        self.assertEqual(
+            "Mixin 注入报错怎么处理",
+            derive_fallback_thread_title("[Node: coder[main]]\n请问一下 Mixin 注入报错怎么处理？谢谢"),
+        )
+        self.assertEqual(
+            "修复 Mixin 目标签名",
+            clean_generated_thread_title('标题："修复 Mixin 目标签名。"'),
+        )
+
+        msg = store.enqueue_message(
+            instance,
+            "[Node: coder[__integrate__]]\n帮我排查一下配方注册冲突导致启动崩溃的问题？",
+            thread_id="t-summary",
+        )
+        threads_initial = store.chat_threads(instance)
+        self.assertEqual(1, len(threads_initial))
+        self.assertEqual("t-summary", threads_initial[0]["thread_id"])
+        self.assertEqual("fallback", threads_initial[0]["title_source"])
+        self.assertEqual("配方注册冲突导致启动崩溃的问题", threads_initial[0]["title"])
+        self.assertEqual(threads_initial, store.status(instance)["chat_threads"])
+        recent_entry = next(r for r in store.recent() if r["id"] == instance)
+        self.assertEqual(threads_initial, recent_entry["chat_threads"])
+
+        # Complete first turn so title summarization has user + assistant content
+        claim = store.claim_message(msg["id"], {"kind": "desktop_chat"})
+        self.assertIsNotNone(claim)
+        self.assertTrue(
+            store.complete_message(
+                msg["id"],
+                "原因是 RecipeSerializer 注册表键重复，需要移除旧命名空间注册。",
+                task_id=f"desktop.chat.{msg['id']}",
+                claim_id=claim["claim_id"],
+            )
+        )
+
+        # Summary failure keeps fallback title intact
+        self.assertIsNone(
+            summarize_chat_thread_title(
+                store,
+                instance,
+                "t-summary",
+                header=header,
+                llm_invoker=Mock(side_effect=RuntimeError("network down")),
+            )
+        )
+        self.assertEqual("fallback", store.chat_threads(instance)[0]["title_source"])
+
+        # Successful summary persists LLM title and avoids re-invocation
+        llm_invoker = Mock(return_value="「配方注册冲突排查」")
+        title = summarize_chat_thread_title(
+            store,
+            instance,
+            "t-summary",
+            header=header,
+            llm_invoker=llm_invoker,
+        )
+        self.assertEqual("配方注册冲突排查", title)
+        self.assertEqual(1, llm_invoker.call_count)
+        threads_after = store.chat_threads(instance)
+        self.assertEqual("llm", threads_after[0]["title_source"])
+        self.assertEqual("配方注册冲突排查", threads_after[0]["title"])
+        self.assertEqual(
+            "配方注册冲突排查",
+            summarize_chat_thread_title(
+                store,
+                instance,
+                "t-summary",
+                header=header,
+                llm_invoker=llm_invoker,
+            ),
+        )
+        self.assertEqual(1, llm_invoker.call_count)
 
     def test_user_cancelled_run_exposes_all_active_nodes_and_supports_inplace_resume_and_targeted_node_rework(self) -> None:
         import time

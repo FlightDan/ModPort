@@ -50,6 +50,13 @@ pnpm build
 
 ## 桌面包
 
+仓库包含 Windows 沙箱所需的 `src/modport/windows_java/volume-agent.jar`。
+修改对应 Java 源码后，用 JDK 17 和本地的 `org.ow2.asm:asm:9.9.1` 重新生成它。
+
+```sh
+.venv/bin/python scripts/build_windows_volume_agent.py /path/to/asm-9.9.1.jar
+```
+
 桌面外壳位于 `src-tauri/`（Tauri v2 + Rust），构建需要 Rust stable、Node.js 22+ 与 pnpm；Linux 另需系统 WebKitGTK 4.1 开发头文件（如 `libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`librsvg2-dev`、`libayatana-appindicator3-dev`），Windows 使用系统 WebView2，macOS 使用系统 WKWebView：
 
 ```sh

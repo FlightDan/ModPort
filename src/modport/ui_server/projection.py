@@ -21,6 +21,7 @@ from ..desktop_state import (
     TERMINAL,
     _read_delivery_summary,
     _read_graph_and_live_readonly,
+    derive_fallback_thread_title,
     group_for_stage,
     parse_message_attachments,
     read_chat_attachment_bytes,
@@ -162,13 +163,15 @@ def _read_desktop_metadata_readonly(
     run_path: Path,
     *,
     redact_paths: bool = True,
-) -> tuple[str | None, list[dict[str, Any]], int, float | None]:
-    """Read project name and historical supervisor messages strictly read-only from desktop.sqlite3."""
+) -> tuple[str | None, list[dict[str, Any]], int, float | None, list[dict[str, Any]]]:
+    """Read project name, messages, and thread summaries strictly read-only from desktop.sqlite3."""
     located = _find_desktop_db_for_run(run_path)
     if located is None:
-        return None, [], 0, None
+        return None, [], 0, None, []
     db_path, inst_id = located
     uri = f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
+    saved_threads: dict[str, dict[str, Any]] = {}
+    thread_rows: list[sqlite3.Row] = []
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
@@ -197,10 +200,29 @@ def _read_desktop_metadata_readonly(
                 "WHERE instance = ? ORDER BY created DESC LIMIT 200",
                 (inst_id,),
             ).fetchall()
+            has_threads_table = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_threads'"
+                ).fetchone()
+            )
+            if has_threads_table:
+                for trow in conn.execute(
+                    "SELECT thread_id, title, title_source, created, updated "
+                    "FROM chat_threads WHERE instance = ?",
+                    (inst_id,),
+                ).fetchall():
+                    saved_threads[str(trow["thread_id"])] = dict(trow)
+            tid_expr = "COALESCE(NULLIF(TRIM(thread_id), ''), 'default')" if "thread_id" in cols else "'default'"
+            att_expr = "attachments_json" if "attachments_json" in cols else "NULL AS attachments_json"
+            thread_rows = conn.execute(
+                f"SELECT {tid_expr} AS tid, content, created, reply, error, {att_expr} "
+                "FROM messages WHERE instance = ? ORDER BY created ASC, rowid ASC",
+                (inst_id,),
+            ).fetchall()
         finally:
             conn.close()
     except (OSError, sqlite3.Error, ValueError):
-        return None, [], 0, None
+        return None, [], 0, None, []
 
     messages: list[dict[str, Any]] = []
     for row in reversed(rows):
@@ -240,14 +262,70 @@ def _read_desktop_metadata_readonly(
             if "error_model" in row_keys and row["error_model"]:
                 sup_msg["error_model"] = str(row["error_model"])
             messages.append(sup_msg)
-    return project_name, messages, msg_count, last_msg_at
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for trow in thread_rows:
+        tid = str(trow["tid"] or "default")
+        created_val = float(trow["created"]) if trow["created"] is not None else None
+        msg_inc = 1 + (1 if (trow["reply"] or trow["error"]) else 0)
+        entry = buckets.get(tid)
+        if entry is None:
+            atts = parse_message_attachments(trow["attachments_json"])
+            buckets[tid] = {
+                "thread_id": tid,
+                "first_content": str(trow["content"] or ""),
+                "first_attachments": atts,
+                "turn_count": 1,
+                "message_count": msg_inc,
+                "created_at": created_val,
+                "updated_at": created_val,
+            }
+        else:
+            entry["turn_count"] += 1
+            entry["message_count"] += msg_inc
+            if created_val is not None:
+                if entry["created_at"] is None or created_val < entry["created_at"]:
+                    entry["created_at"] = created_val
+                if entry["updated_at"] is None or created_val > entry["updated_at"]:
+                    entry["updated_at"] = created_val
+
+    chat_threads: list[dict[str, Any]] = []
+    for tid, entry in buckets.items():
+        saved = saved_threads.get(tid)
+        saved_title = str(saved["title"] or "").strip() if saved else ""
+        saved_source = str(saved["title_source"] or "fallback") if saved else "fallback"
+        if saved_source == "llm" and saved_title:
+            title = saved_title
+            title_source = "llm"
+        else:
+            title = saved_title or derive_fallback_thread_title(
+                entry["first_content"],
+                entry["first_attachments"],
+            )
+            title_source = "fallback"
+        title = redact(title)[:80]
+        if redact_paths:
+            title = _redact_artifact_paths(title)
+        chat_threads.append(
+            {
+                "thread_id": tid,
+                "title": title,
+                "title_source": title_source,
+                "message_count": entry["message_count"],
+                "turn_count": entry["turn_count"],
+                "created_at": entry["created_at"],
+                "updated_at": entry["updated_at"],
+            }
+        )
+    chat_threads.sort(key=lambda item: (-(float(item["updated_at"] or 0.0)), item["thread_id"]))
+    return project_name, messages, msg_count, last_msg_at, chat_threads
 
 
 def read_chat_attachment_safe(run_path: Path, attachment_id: str) -> dict[str, Any]:
     """Read-only viewer for chat image attachments belonging to a run."""
     if not isinstance(attachment_id, str) or not CHAT_ATTACHMENT_ID.fullmatch(attachment_id):
         raise KeyError("unknown chat attachment")
-    _, messages, _, _ = _read_desktop_metadata_readonly(run_path, redact_paths=True)
+    _, messages, _, _, _ = _read_desktop_metadata_readonly(run_path, redact_paths=True)
     matched: dict[str, Any] | None = None
     for msg in messages:
         for att in msg.get("attachments") or ():
@@ -383,6 +461,11 @@ def signature_of_run_detail(detail: Mapping[str, Any]) -> tuple[Any, ...]:
         last_msg.get("thread_id") if isinstance(last_msg, Mapping) else None,
         last_msg.get("error_code") if isinstance(last_msg, Mapping) else None,
         len(last_msg.get("attachments") or ()) if isinstance(last_msg, Mapping) else 0,
+        tuple(
+            (th.get("thread_id"), th.get("title"), th.get("title_source"), th.get("turn_count"), th.get("message_count"))
+            for th in (detail.get("chat_threads") or ())
+            if isinstance(th, Mapping)
+        ),
         tuple((ev.get("id"), ev.get("state"), ev.get("updated_at"), ev.get("target_task_id"),
                ev.get("decision_action"), ev.get("summary")) for ev in live if isinstance(ev, Mapping)),
         tuple(g.get("status") for g in gates if isinstance(g, Mapping)),
@@ -500,8 +583,12 @@ class StandaloneProjectionProvider:
             branch = None
             msg_count = 0
             last_msg_at = None
+            chat_threads: list[dict[str, Any]] = []
             if run_path is not None:
-                desk_name, _, msg_count, last_msg_at = _read_desktop_metadata_readonly(run_path, redact_paths=True)
+                desk_name, _, msg_count, last_msg_at, chat_threads = _read_desktop_metadata_readonly(
+                    run_path,
+                    redact_paths=True,
+                )
                 if desk_name:
                     project_name = desk_name
                 hdr_path = run_path / "run.json"
@@ -524,6 +611,7 @@ class StandaloneProjectionProvider:
             item["branch"] = _safe(branch, 120) or None
             item["message_count"] = msg_count
             item["last_message_at"] = last_msg_at
+            item["chat_threads"] = chat_threads
             result.append(item)
         return result
 
@@ -557,6 +645,7 @@ class StandaloneProjectionProvider:
 
         project_name = enriched.get("mod_id") or enriched.get("run_id") or run_id
         messages: list[dict[str, Any]] = []
+        chat_threads: list[dict[str, Any]] = []
         graph_nodes: list[dict[str, Any]] = []
         live_events: list[dict[str, Any]] = []
         delivery: dict[str, Any] | None = None
@@ -574,7 +663,7 @@ class StandaloneProjectionProvider:
         workspace_branch: str | None = None
 
         if run_path is not None:
-            desk_name, messages, _, _ = _read_desktop_metadata_readonly(run_path, redact_paths=True)
+            desk_name, messages, _, _, chat_threads = _read_desktop_metadata_readonly(run_path, redact_paths=True)
             if desk_name:
                 project_name = desk_name
             hdr_path = run_path / "run.json"
@@ -660,6 +749,7 @@ class StandaloneProjectionProvider:
         enriched["live_events"] = live_events
         enriched["delivery"] = delivery
         enriched["messages"] = messages
+        enriched["chat_threads"] = chat_threads
         enriched["supervisor"] = {"busy": any(m.get("state") in {"queued", "running"} for m in messages)}
         # Never leak local host workspace paths over LAN in web mode.
         enriched["workspace"] = None

@@ -483,6 +483,7 @@ class UnifiedUiServerTests(unittest.TestCase):
             "Capabilities",
             "RunDetail",
             "RunSummary",
+            "ChatThreadSummary",
             "RunArtifactResponse",
             "InvocationDetailResponse",
             "InvocationDecision",
@@ -521,6 +522,39 @@ class UnifiedUiServerTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0)
         exported = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertEqual(exported["paths"].keys(), schema["paths"].keys())
+
+    def test_sse_signature_tracks_chat_thread_title_updates(self) -> None:
+        from modport.ui_server.projection import signature_of_run_detail
+
+        base_detail = {
+            "status": "cancelled",
+            "messages": [{"id": "m1", "role": "user", "state": "completed", "thread_id": "t1"}],
+            "chat_threads": [
+                {
+                    "thread_id": "t1",
+                    "title": "配方注册冲突",
+                    "title_source": "fallback",
+                    "turn_count": 1,
+                    "message_count": 2,
+                }
+            ],
+        }
+        updated_detail = {
+            **base_detail,
+            "chat_threads": [
+                {
+                    "thread_id": "t1",
+                    "title": "修复配方注册表冲突",
+                    "title_source": "llm",
+                    "turn_count": 1,
+                    "message_count": 2,
+                }
+            ],
+        }
+        self.assertNotEqual(
+            signature_of_run_detail(base_detail),
+            signature_of_run_detail(updated_detail),
+        )
 
     def test_model_pricing_catalog_lookup_and_desktop_endpoint(self) -> None:
         from modport.model_pricing import fetch_model_prices

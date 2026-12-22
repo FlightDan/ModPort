@@ -5,6 +5,8 @@ include pyproject.toml setup.py MANIFEST.in
 include README.md README.en.md LICENSE NOTICE ATTRIBUTION.md THIRD_PARTY_NOTICES.md
 include CONTRIBUTING.md SECURITY.md
 recursive-include src/modport *.py *.md *.json *.js *.css *.html *.ts *.sh *.woff *.woff2 *.svg *.png *.ico LICENSE NOTICE
+include src/modport/windows_java/volume-agent.jar src/modport/windows_java/*.java
+include scripts/build_windows_volume_agent.py
 recursive-include tests *.py *.cjs *.mjs *.js *.json *.java
 recursive-include frontend *.json *.yaml *.ts *.tsx *.css *.html *.md *.png *.ico *.svg
 prune frontend/node_modules

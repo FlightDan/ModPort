@@ -137,11 +137,18 @@ export function DockedInspector({
     );
   }
 
-  const fault = isFaultState(task.state);
-  const isPausedCancelled = task.state === 'cancelled';
+  const isReworked = Boolean(task.reworked);
+  const fault = !isReworked && isFaultState(task.state);
+  const isPausedCancelled = !isReworked && task.state === 'cancelled';
   const mixinDiff = fault ? extractMixinDiff(task, run) : null;
-  const pillTone = toneFor(task.state);
-  const statusText = t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
+  const pillTone = isReworked ? 'neutral' : toneFor(task.state);
+  const statusText = isReworked
+    ? t('status.reworked')
+    : t(`status.${task.displayState ?? task.state}`, { defaultValue: task.state });
+  const reworkedReplacement =
+    isReworked && task.reworkedByTaskId
+      ? (tasks ?? []).find((tk) => tk.id === task.reworkedByTaskId) ?? null
+      : null;
 
   const bootstrapLogs = isBootstrapTask ? (run.bootstrap?.logs ?? []) : [];
   // Build diagnostic reports & output files list cleanly without duplicates
@@ -196,10 +203,14 @@ export function DockedInspector({
       <div className="border-b border-rule px-5 py-4 shrink-0">
         <div className="flex items-start justify-between gap-3">
           <h3 className="text-[14.5px] font-semibold text-ink-primary leading-snug break-words min-w-0">
-            {task.label}
+            {isReworked ? `${task.label}${t('workbench.reworkedParen')}` : task.label}
           </h3>
           <StatusPill tone={pillTone}>
-            <StatusMark state={task.state} />
+            {isReworked ? (
+              <RotateCcw aria-hidden className="h-3 w-3 shrink-0 text-ink-muted" />
+            ) : (
+              <StatusMark state={task.state} />
+            )}
             {statusText}
           </StatusPill>
         </div>
@@ -214,7 +225,33 @@ export function DockedInspector({
       </div>
 
       <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-5 min-h-0">
-        {fault ? (
+        {isReworked ? (
+          <>
+            <div className="rounded-[6px] border border-patina-rule/70 bg-patina-tint/50 p-3.5 flex flex-col gap-2">
+              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink-primary">
+                <RotateCcw aria-hidden className="h-3.5 w-3.5 shrink-0 text-patina" />
+                <span>{t('inspector.reworkedTitle')}</span>
+              </div>
+              <p className="text-[12px] text-ink-secondary leading-relaxed">
+                {t('inspector.reworkedDesc')}
+              </p>
+              {reworkedReplacement && onSelectTask && (
+                <button
+                  type="button"
+                  onClick={() => onSelectTask(reworkedReplacement)}
+                  className="foundry-btn self-start inline-flex items-center gap-1 rounded-[4px] border border-patina-rule bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-patina hover:bg-patina-tint"
+                >
+                  {t('inspector.jumpToLatestAttempt', { id: reworkedReplacement.label })}
+                </button>
+              )}
+            </div>
+            {task.detail && (
+              <div className="rounded-[5px] border border-rule bg-bench px-3 py-2.5 font-mono text-[11.5px] text-ink-muted leading-relaxed whitespace-pre-wrap break-words">
+                {task.detail}
+              </div>
+            )}
+          </>
+        ) : fault ? (
           <>
             <div className={cn('rounded-[6px] border p-3.5 flex flex-col gap-2.5', taskSurface(task.state))}>
               <div className={cn('flex items-center gap-2 text-[12.5px] font-semibold', statusColor(task.state))}>

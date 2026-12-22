@@ -44,7 +44,7 @@ include = ["modport", "modport.*"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-modport = ["rules/*.md", "rules/*.json", "vendor_skills/**/*", "vendor_skills/*", "ui_static/*", "ui_static/**/*", "locales/*.json"]
+modport = ["rules/*.md", "rules/*.json", "vendor_skills/**/*", "vendor_skills/*", "ui_static/*", "ui_static/**/*", "locales/*.json", "windows_java/volume-agent.jar", "windows_java/LICENSE"]
 
 [tool.unittest]
 testpaths = ["tests"]

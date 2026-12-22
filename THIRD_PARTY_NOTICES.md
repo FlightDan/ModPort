@@ -16,6 +16,10 @@ adaptation. Upstream license locations were checked on 2026-10-06.
 
 ## Runtime dependencies
 
+The Windows AppContainer JVM agent includes ASM 9.9.1 (BSD-3-Clause,
+https://asm.ow2.io/). The notice is in `src/modport/windows_java/LICENSE`
+and in the agent's `META-INF/ASM-LICENSE`.
+
 `dispatcher-sdk==0.9.0.dev2` is a separate Apache-2.0 project.
 
 > Agent Dispatcher SDK\

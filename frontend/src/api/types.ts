@@ -51,6 +51,7 @@ export type ChatAttachmentMeta = Schemas['ChatAttachmentMeta'];
 export type ChatAttachmentResponse = Schemas['ChatAttachmentResponse'];
 export type ChatImageUpload = Schemas['ChatImageUpload'];
 export type ChatMessage = Schemas['ChatMessage'];
+export type ChatThreadSummary = Schemas['ChatThreadSummary'];
 export type SupervisorState = Schemas['SupervisorState'];
 export type WorkspaceSpec = Schemas['WorkspaceSpec'];
 export type RunRequestInfo = Schemas['RunRequestInfo'];

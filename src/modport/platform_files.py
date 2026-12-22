@@ -457,11 +457,36 @@ def _security_functions():
         "GetAce": ([pointer, DWORD, pointer], BOOL),
         "ConvertStringSecurityDescriptorToSecurityDescriptorW": ([ctypes.c_wchar_p, DWORD, pointer, pointer], BOOL),
         "GetSecurityDescriptorDacl": ([pointer, pointer, pointer, pointer], BOOL),
+        "GetSecurityDescriptorControl": ([pointer, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(DWORD)], BOOL),
         "SetSecurityInfo": ([HANDLE, ctypes.c_int, DWORD, pointer, pointer, pointer, pointer], DWORD),
     }
     for name, (arguments, result) in signatures.items():
         getattr(advapi, name).argtypes, getattr(advapi, name).restype = arguments, result
+    api.CreateMutexW.argtypes = [pointer, BOOL, ctypes.c_wchar_p]
+    api.CreateMutexW.restype = HANDLE
+    api.ReleaseMutex.argtypes = [HANDLE]
+    api.ReleaseMutex.restype = BOOL
     return api, advapi
+
+
+@contextmanager
+def _windows_acl_mutex(api) -> Iterator[None]:
+    from .windows_process import win_error
+
+    mutex = api.CreateMutexW(None, False, "Local\\ModPortAppContainerACL-v1")
+    if not mutex:
+        raise win_error("CreateMutexW(ACL)")
+    owned = False
+    try:
+        outcome = api.WaitForSingleObject(mutex, 30_000)
+        if outcome not in (0, 0x80):
+            raise RuntimeError("AppContainer ACL coordination timed out")
+        owned = True
+        yield
+    finally:
+        if owned:
+            api.ReleaseMutex(mutex)
+        api.CloseHandle(mutex)
 
 
 def _sid_string(api, advapi, sid) -> str:
@@ -511,6 +536,10 @@ Unknown write ACE types fail closed.
         trusted = {host_user_key(), "S-1-5-18", "S-1-5-32-544"}
         if not owner or not dacl or _sid_string(api, advapi, owner) not in trusted:
             return False
+        # OWNER RIGHTS represents this object's current owner. Python's
+        # Windows mkdir(0o700) can put this ACE on imported JDK files.
+        # Accept it as a trustee only after checking the actual owner above.
+        trusted_writers = trusted | {"S-1-3-4"}
         count = ctypes.c_uint16.from_address(dacl.value + 4).value
         for index in range(count):
             ace = ctypes.c_void_p()
@@ -524,9 +553,52 @@ Unknown write ACE types fail closed.
                 return False
             mask = ctypes.c_uint32.from_address(ace.value + 4).value
             write_rights = 0x40000000 | 0x10000000 | 0x000D0116
-            if mask & write_rights and _sid_string(api, advapi, ace.value + 8) not in trusted:
+            if mask & write_rights and _sid_string(api, advapi, ace.value + 8) not in trusted_writers:
                 return False
         return True
+    finally:
+        if descriptor:
+            api.LocalFree(descriptor)
+
+
+def windows_handle_is_protected_private_dir(handle) -> bool:
+    """Return True if a directory already has a protected host-owned DACL (allowing active AppContainer ACEs)."""
+    api, advapi = _security_functions()
+    owner, dacl, descriptor = (ctypes.c_void_p() for _ in range(3))
+    code = advapi.GetSecurityInfo(handle, 1, 1 | 4, ctypes.byref(owner), None,
+                                 ctypes.byref(dacl), None, ctypes.byref(descriptor))
+    if code:
+        from .windows_process import win_error
+        raise win_error("GetSecurityInfo(private directory)", code)
+    try:
+        user_sid = host_user_key()
+        trusted = {user_sid, "S-1-5-18", "S-1-5-32-544"}
+        if not owner or not dacl or _sid_string(api, advapi, owner) not in trusted:
+            return False
+        control, revision = ctypes.c_uint16(), ctypes.c_uint32()
+        if not advapi.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+            return False
+        if not (control.value & 0x0004) or not (control.value & 0x1000):
+            return False
+        trusted_writers = trusted | {"S-1-3-4"}
+        write_rights = 0x40000000 | 0x10000000 | 0x000D0116
+        saw_user_full = False
+        count = ctypes.c_uint16.from_address(dacl.value + 4).value
+        for index in range(count):
+            ace = ctypes.c_void_p()
+            if not advapi.GetAce(dacl, index, ctypes.byref(ace)):
+                return False
+            ace_type = ctypes.c_uint8.from_address(ace.value).value
+            flags = ctypes.c_uint8.from_address(ace.value + 1).value
+            if ace_type != 0:
+                return False
+            mask = ctypes.c_uint32.from_address(ace.value + 4).value
+            sid_str = _sid_string(api, advapi, ace.value + 8)
+            if sid_str == user_sid and not (flags & 8) and (mask & 0x001301BF) == 0x001301BF:
+                saw_user_full = True
+            if (mask & write_rights) and sid_str not in trusted_writers and not sid_str.startswith("S-1-15-2-"):
+                return False
+        return saw_user_full
     finally:
         if descriptor:
             api.LocalFree(descriptor)
@@ -568,21 +640,24 @@ def make_private_directory(path: Path | str) -> Path:
         return path
     from .windows_process import check, BOOL, win_error
     api, advapi = _security_functions()
-    descriptor, dacl = ctypes.c_void_p(), ctypes.c_void_p()
-    sddl = f"D:P(A;OICI;FA;;;{host_user_key()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-    check(advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1,
-          ctypes.byref(descriptor), None), "ConvertStringSecurityDescriptorToSecurityDescriptorW")
-    try:
-        present, defaulted = BOOL(), BOOL()
-        check(advapi.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present),
-              ctypes.byref(dacl), ctypes.byref(defaulted)), "GetSecurityDescriptorDacl")
-        with pinned_windows_path(path, access=0x40000 | 0x20000 | 0x80) as handle:
+    with _windows_acl_mutex(api), pinned_windows_path(path, access=0x40000 | 0x20000 | 0x80) as handle:
+        if windows_handle_is_protected_private_dir(handle):
+            return path
+        descriptor, dacl = ctypes.c_void_p(), ctypes.c_void_p()
+        sddl = f"D:P(A;OICI;FA;;;{host_user_key()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        check(advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1,
+              ctypes.byref(descriptor), None), "ConvertStringSecurityDescriptorToSecurityDescriptorW")
+        try:
+            present, defaulted = BOOL(), BOOL()
+            check(advapi.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present),
+                  ctypes.byref(dacl), ctypes.byref(defaulted)), "GetSecurityDescriptorDacl")
             code = advapi.SetSecurityInfo(handle, 1, 4 | 0x80000000, None, None, dacl, None)
             if code:
                 raise win_error("SetSecurityInfo(private directory)", code)
-    finally:
-        api.LocalFree(descriptor)
-    assert_host_owned(path)
+        finally:
+            api.LocalFree(descriptor)
+        if not windows_handle_is_host_owned(handle):
+            raise UnsafePathError("path is not protected by a host-owned Windows DACL")
     return path
 
 

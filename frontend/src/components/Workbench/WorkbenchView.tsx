@@ -124,13 +124,17 @@ export function WorkbenchView({
       if (exact) return exact;
     }
     const phaseTasks = tasks.filter((tk) => tk.phase === activePhase);
+    const activePhaseTasks = phaseTasks.filter((tk) => !tk.reworked);
+    const activeAll = tasks.filter((tk) => !tk.reworked);
     return (
-      phaseTasks.find((tk) => tk.state === 'running') ??
-      phaseTasks.find((tk) => isFaultState(tk.state)) ??
-      phaseTasks.find((tk) => tk.state === 'queued') ??
+      activePhaseTasks.find((tk) => tk.state === 'running') ??
+      activePhaseTasks.find((tk) => isFaultState(tk.state)) ??
+      activePhaseTasks.find((tk) => tk.state === 'queued') ??
+      activePhaseTasks[0] ??
       phaseTasks[0] ??
-      tasks.find((tk) => isFaultState(tk.state)) ??
-      tasks.find((tk) => tk.state === 'running') ??
+      activeAll.find((tk) => isFaultState(tk.state)) ??
+      activeAll.find((tk) => tk.state === 'running') ??
+      activeAll[0] ??
       tasks[0] ??
       null
     );
@@ -174,7 +178,7 @@ export function WorkbenchView({
   const hasFaultWithStoppedDriver =
     !showBootstrap &&
     run.driver_health?.lease_held === false &&
-    workflowTasks.some((tk) => isFaultState(tk.state));
+    workflowTasks.some((tk) => !tk.reworked && isFaultState(tk.state));
   const isBlockedOrPaused =
     runStatus === 'cancelled' ||
     runStatus === 'failed' ||

@@ -895,8 +895,10 @@ class StructuredRoleAdapter(DurableAgentRuntime):
                         files[rel] = fp.read_text(encoding="utf-8")
             missing = [rel for rel in req_files if rel not in files or not files[rel].strip()]
             if missing:
+                agent_reason = str(parsed.get("reason") or "").strip()[:240]
+                suffix = f" (reason: {agent_reason})" if agent_reason else ""
                 raise AdapterError(
-                    f"probe_adapter missing required probe files: {missing!r}",
+                    f"probe_adapter missing required probe files: {missing!r}{suffix}",
                     code="missing_probe_artifact",
                 )
             bundle_doc = {

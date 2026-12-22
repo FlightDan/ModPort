@@ -917,6 +917,67 @@
         "title": "ChatResponse",
         "type": "object"
       },
+      "ChatThreadSummary": {
+        "properties": {
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
+          "message_count": {
+            "default": 0,
+            "title": "Message Count",
+            "type": "integer"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "title_source": {
+            "default": "fallback",
+            "enum": [
+              "llm",
+              "fallback"
+            ],
+            "title": "Title Source",
+            "type": "string"
+          },
+          "turn_count": {
+            "default": 0,
+            "title": "Turn Count",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "thread_id",
+          "title"
+        ],
+        "title": "ChatThreadSummary",
+        "type": "object"
+      },
       "CreateRunRequest": {
         "properties": {
           "async_submit": {
@@ -4556,6 +4617,13 @@
           "budget": {
             "$ref": "#/components/schemas/RunBudget"
           },
+          "chat_threads": {
+            "items": {
+              "$ref": "#/components/schemas/ChatThreadSummary"
+            },
+            "title": "Chat Threads",
+            "type": "array"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -5049,6 +5117,13 @@
             ],
             "default": null,
             "title": "Branch"
+          },
+          "chat_threads": {
+            "items": {
+              "$ref": "#/components/schemas/ChatThreadSummary"
+            },
+            "title": "Chat Threads",
+            "type": "array"
           },
           "created_at": {
             "anyOf": [

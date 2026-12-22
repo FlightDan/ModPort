@@ -558,6 +558,10 @@ class WebTests(unittest.TestCase):
             instructions="fix mixin",
             resume_only=False,
             operation_id=None,
+            additional_seconds=None,
+            additional_tokens=None,
+            additional_agent_assignments=None,
+            unlimited_budget=None,
         )
         self.store.submit_rework.side_effect = ValueError("cannot rework /secret/private/dir")
         status, _, data = self.request("POST", "/api/runs/one/rework", {})

@@ -15,7 +15,15 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { BootstrapResponse, Capabilities, GitInstallStatus, JavaInstallStatus, RunSummary } from '../../api/types';
+import type {
+  BootstrapResponse,
+  Capabilities,
+  GitInstallStatus,
+  JavaInstallStatus,
+  RunDetail,
+  RunSummary,
+} from '../../api/types';
+import { resolveSupervisorThreads } from '../../lib/chatThreads';
 import type { SettingsTabId } from '../Settings/SettingsView';
 import { cn } from '../ui/Primitives';
 
@@ -28,6 +36,9 @@ export function SidebarRail({
   capabilities,
   runs,
   activeRunId,
+  activeRun,
+  activeThreadId,
+  draftThreadsByRun,
   activeView,
   locale,
   javaInstall,
@@ -35,6 +46,8 @@ export function SidebarRail({
   mobileOpen,
   onCloseMobile,
   onSelectRun,
+  onSelectSupervisorThread,
+  onStartNewChat,
   onNavigate,
   onOpenSettingsTab,
   onRefresh,
@@ -48,6 +61,9 @@ export function SidebarRail({
   capabilities: Capabilities;
   runs: RunSummary[];
   activeRunId: string | null;
+  activeRun?: RunDetail | null;
+  activeThreadId?: string | null;
+  draftThreadsByRun?: Record<string, string[]>;
   activeView: ActiveView;
   locale: 'zh-CN' | 'en';
   javaInstall?: JavaInstallStatus | null;
@@ -55,6 +71,8 @@ export function SidebarRail({
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onSelectRun: (runId: string, view: 'workbench' | 'supervisor') => void;
+  onSelectSupervisorThread?: (runId: string, threadId: string) => void;
+  onStartNewChat?: (runId: string) => void;
   onNavigate: (view: ActiveView) => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
   onRefresh: () => void;
@@ -191,33 +209,66 @@ export function SidebarRail({
             ) : (
               runs.map((run) => {
                 const isSelected = run.id === activeRunId;
+                const projectLabel = run.project_name || run.mod_id || run.id;
+                const canStartChat = Boolean(
+                  capabilities.chat_supervisor && onStartNewChat && run.status !== 'abandoned',
+                );
                 const statusKey = `status.${run.status || 'unknown'}`;
                 const statusText = t(statusKey, { defaultValue: run.status || 'unknown' });
                 return (
                   <div key={run.id} className="flex flex-col gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectRun(run.id, 'workbench');
-                        onCloseMobile();
-                      }}
+                    <div
                       className={cn(
-                        'flex w-full items-center justify-between gap-1.5 rounded-[4px] border border-transparent px-2 py-1.5 text-left text-[12px] transition-colors',
+                        'group/run flex w-full items-center justify-between gap-1 rounded-[4px] border border-transparent px-2 py-1.5 text-[12px] transition-colors',
                         isSelected
                           ? 'text-ink-primary font-semibold'
                           : 'text-ink-secondary hover:bg-bench hover:text-ink-primary',
                       )}
                     >
-                      <span className="inline-flex items-center gap-2 min-w-0">
-                        <StatusMark state={run.status} run />
-                        <span className="truncate">{run.project_name || run.mod_id || run.id}</span>
-                      </span>
+                      <div className="flex flex-1 items-center gap-1 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectRun(run.id, 'workbench');
+                            onCloseMobile();
+                          }}
+                          className="inline-flex items-center gap-2 min-w-0 max-w-full text-left"
+                        >
+                          <StatusMark state={run.status} run />
+                          <span className="truncate">{projectLabel}</span>
+                        </button>
+                        {canStartChat && (
+                          <button
+                            type="button"
+                            data-testid={`sidebar-new-chat-${run.id}`}
+                            aria-label={t('sidebar.newSupervisorChatFor', { project: projectLabel })}
+                            title={t('sidebar.newSupervisorChat')}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              onStartNewChat?.(run.id);
+                              onCloseMobile();
+                            }}
+                            className="foundry-btn inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[3px] text-ink-muted/60 opacity-75 md:opacity-0 transition-opacity group-hover/run:opacity-80 group-focus-within/run:opacity-80 hover:!opacity-100 hover:bg-patina-tint hover:text-patina focus-visible:!opacity-100"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                       {run.target_minecraft && (
-                        <span className="shrink-0 font-mono text-[11px] text-ink-muted">
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          aria-hidden="true"
+                          onClick={() => {
+                            onSelectRun(run.id, 'workbench');
+                            onCloseMobile();
+                          }}
+                          className="shrink-0 font-mono text-[11px] font-normal text-ink-muted"
+                        >
                           {run.target_minecraft}
-                        </span>
+                        </button>
                       )}
-                    </button>
+                    </div>
 
                     {isSelected && (
                       <div className="ml-2 flex flex-col gap-0.5 border-l border-rule pl-2.5">
@@ -245,28 +296,79 @@ export function SidebarRail({
                           </span>
                         </button>
 
-                        {capabilities.view_messages && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onSelectRun(run.id, 'supervisor');
-                              onCloseMobile();
-                            }}
-                            className={cn(
-                              'flex w-full items-center justify-between gap-2 rounded-[4px] border px-2 py-1 text-[12px] transition-colors',
-                              activeView === 'supervisor'
-                                ? 'border-patina-rule bg-patina-tint text-ink-primary font-medium'
-                                : 'border-transparent text-ink-secondary hover:bg-bench hover:text-ink-primary',
-                            )}
-                          >
-                            <span>{t('sidebar.supervisor')}</span>
-                            {(run.message_count ?? 0) > 0 && (
-                              <span className="font-mono text-[11px] text-ink-muted">
-                                {t('sidebar.msgCount', { count: run.message_count })}
-                              </span>
-                            )}
-                          </button>
-                        )}
+                        {capabilities.view_messages && (() => {
+                          const runThreads = resolveSupervisorThreads({
+                            messages: activeRun?.id === run.id ? activeRun.messages : undefined,
+                            threadSummaries:
+                              (activeRun?.id === run.id ? activeRun.chat_threads : undefined) ??
+                              run.chat_threads,
+                            draftThreadIds: draftThreadsByRun?.[run.id] ?? [],
+                            includeDefaultWhenEmpty: false,
+                            labels: {
+                              newTitle: t('supervisor.newConversationTitle'),
+                              imageOnly: t('supervisor.imageOnlyConversation'),
+                            },
+                          });
+                          if (runThreads.length === 0) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectRun(run.id, 'supervisor');
+                                  onCloseMobile();
+                                }}
+                                className={cn(
+                                  'flex w-full items-center justify-between gap-2 rounded-[4px] border px-2 py-1 text-[12px] transition-colors',
+                                  activeView === 'supervisor'
+                                    ? 'border-patina-rule bg-patina-tint text-ink-primary font-medium'
+                                    : 'border-transparent text-ink-secondary hover:bg-bench hover:text-ink-primary',
+                                )}
+                              >
+                                <span>{t('sidebar.supervisor')}</span>
+                                {(run.message_count ?? 0) > 0 && (
+                                  <span className="font-mono text-[11px] text-ink-muted">
+                                    {t('sidebar.msgCount', { count: run.message_count })}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          }
+                          const currentTid = activeThreadId ?? runThreads[0]?.id;
+                          return runThreads.map((th) => {
+                            const isThreadActive = activeView === 'supervisor' && currentTid === th.id;
+                            return (
+                              <button
+                                key={th.id}
+                                type="button"
+                                data-sidebar-thread-id={th.id}
+                                aria-current={isThreadActive ? 'true' : undefined}
+                                onClick={() => {
+                                  if (onSelectSupervisorThread) {
+                                    onSelectSupervisorThread(run.id, th.id);
+                                  } else {
+                                    onSelectRun(run.id, 'supervisor');
+                                  }
+                                  onCloseMobile();
+                                }}
+                                className={cn(
+                                  'flex w-full items-center justify-between gap-2 rounded-[4px] border px-2 py-1 text-[12px] transition-colors',
+                                  isThreadActive
+                                    ? 'border-patina-rule bg-patina-tint text-ink-primary font-medium'
+                                    : 'border-transparent text-ink-secondary hover:bg-bench hover:text-ink-primary',
+                                )}
+                              >
+                                <span className="truncate min-w-0 text-left" title={th.title}>
+                                  {th.title}
+                                </span>
+                                <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+                                  {th.turnCount > 0
+                                    ? t('sidebar.msgCount', { count: th.turnCount })
+                                    : t('supervisor.newConversationBadge')}
+                                </span>
+                              </button>
+                            );
+                          });
+                        })()}
                       </div>
                     )}
                   </div>

@@ -1,5 +1,5 @@
 import { StatusMark, statusColor, taskSurface } from './StatusMark';
-import { Check, ChevronRight, Terminal, X } from 'lucide-react';
+import { Check, ChevronRight, RotateCcw, Terminal, X } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { BillingSettings, BootstrapStep, RunDetail } from '../../api/types';
@@ -8,6 +8,7 @@ import {
   BOOTSTRAP_NODE0_ID,
   RAIL_PHASES,
   isFaultState,
+  markReworkedTasks,
   type RailPhaseId,
   type WorkbenchPhaseId,
   type WorkbenchTask,
@@ -31,35 +32,40 @@ export function TaskListPane({
 }) {
   const { t } = useTranslation();
   const [priorOpen, setPriorOpen] = useState(true);
+  const [reworkedOpen, setReworkedOpen] = useState(false);
 
   const isBootstrapPhase = activePhase === 'bootstrap';
   const activePhaseIndex = isBootstrapPhase
     ? -1
     : RAIL_PHASES.indexOf(activePhase as RailPhaseId);
-  const currentTasks = tasks
-    .filter((tk) => tk.phase === activePhase)
+  const normalizedTasks = markReworkedTasks(tasks);
+  const phaseTasks = normalizedTasks.filter((tk) => tk.phase === activePhase);
+  const activeCurrentTasks = phaseTasks
+    .filter((tk) => !tk.reworked)
     .sort((a, b) => {
       const rank = (s: WorkbenchTask['state']) =>
         s === 'failed' || s === 'blocked' ? 0 : s === 'running' ? 1 : s === 'queued' ? 2 : 3;
       return rank(a.state) - rank(b.state);
     });
+  const reworkedTasks = phaseTasks.filter((tk) => tk.reworked);
 
   const priorCompleted =
     activePhaseIndex <= 0
       ? []
-      : tasks.filter(
+      : normalizedTasks.filter(
           (tk) =>
             tk.phase !== 'bootstrap' &&
             RAIL_PHASES.indexOf(tk.phase as RailPhaseId) < activePhaseIndex &&
             tk.state === 'completed',
         );
 
-  const runningCount = currentTasks.filter((tk) => tk.state === 'running').length;
-  const blockedCount = currentTasks.filter((tk) => tk.state === 'blocked' && tk.displayState !== 'waiting').length;
-  const waitingCount = currentTasks.filter((tk) => tk.displayState === 'waiting').length;
-  const queuedCount = currentTasks.filter((tk) => tk.state === 'queued').length;
-  const failedCount = currentTasks.filter((tk) => tk.state === 'failed').length;
-  const completedCount = currentTasks.filter((tk) => tk.state === 'completed').length;
+  const runningCount = activeCurrentTasks.filter((tk) => tk.state === 'running').length;
+  const blockedCount = activeCurrentTasks.filter((tk) => tk.state === 'blocked' && tk.displayState !== 'waiting').length;
+  const waitingCount = activeCurrentTasks.filter((tk) => tk.displayState === 'waiting').length;
+  const queuedCount = activeCurrentTasks.filter((tk) => tk.state === 'queued').length;
+  const failedCount = activeCurrentTasks.filter((tk) => tk.state === 'failed').length;
+  const completedCount = activeCurrentTasks.filter((tk) => tk.state === 'completed').length;
+  const reworkedCount = reworkedTasks.length;
 
   const roleUsage = (run.token_by_role ?? []).slice(0, 4);
   const cacheRatio = run.budget?.token_breakdown?.cache_hit_ratio;
@@ -99,19 +105,22 @@ export function TaskListPane({
             {completedCount > 0 && (
               <span className="text-patina">{t('workbench.completedCount', { count: completedCount })}</span>
             )}
-            {runningCount === 0 && waitingCount === 0 && queuedCount === 0 && failedCount === 0 && blockedCount === 0 && completedCount === 0 && (
-              <span className="text-ink-muted">{t('workbench.taskCount', { count: currentTasks.length })}</span>
+            {reworkedCount > 0 && (
+              <span className="text-ink-muted">{t('workbench.reworkedCount', { count: reworkedCount })}</span>
+            )}
+            {runningCount === 0 && waitingCount === 0 && queuedCount === 0 && failedCount === 0 && blockedCount === 0 && completedCount === 0 && reworkedCount === 0 && (
+              <span className="text-ink-muted">{t('workbench.taskCount', { count: phaseTasks.length })}</span>
             )}
           </div>
         </div>
 
-        {currentTasks.length === 0 ? (
+        {activeCurrentTasks.length === 0 && reworkedTasks.length === 0 ? (
           <div className="rounded-[6px] border border-rule bg-bench px-4 py-6 text-[12.5px] text-ink-muted">
             {t('workbench.noTasksInStage')}
           </div>
         ) : (
           <div className="flex flex-col gap-2.5">
-            {currentTasks.map((task) => {
+            {activeCurrentTasks.map((task) => {
               const selected = task.id === selectedTaskId;
               const fault = isFaultState(task.state);
               const running = task.state === 'running';
@@ -287,6 +296,77 @@ export function TaskListPane({
                 </button>
               );
             })}
+          </div>
+        )}
+
+        {reworkedTasks.length > 0 && (
+          <div
+            data-testid="tasklist-reworked-group"
+            className="mt-1 rounded-[6px] border border-rule bg-bench/60 px-3.5 py-2.5"
+          >
+            <button
+              type="button"
+              aria-expanded={reworkedOpen}
+              onClick={() => setReworkedOpen((v) => !v)}
+              className="flex w-full flex-wrap items-center justify-between gap-2 text-left text-[12px] text-ink-secondary hover:text-ink-primary"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <ChevronRight
+                  data-open={reworkedOpen ? 'true' : 'false'}
+                  className="foundry-chevron h-3.5 w-3.5 shrink-0"
+                />
+                <RotateCcw aria-hidden className="h-3.5 w-3.5 shrink-0 text-patina" />
+                <span className="font-medium text-ink-secondary">
+                  {t('workbench.reworkedGroupTitle', { count: reworkedTasks.length })}
+                </span>
+              </span>
+              <span className="text-[11.5px] text-ink-muted">
+                {t('workbench.reworkedHealthyHint')}
+              </span>
+            </button>
+
+            <div
+              aria-hidden={!reworkedOpen}
+              data-open={reworkedOpen ? 'true' : 'false'}
+              className="foundry-accordion"
+            >
+              <div className="foundry-accordion-inner">
+                <div className="mt-2.5 flex flex-col gap-1.5 border-t border-rule/60 pt-2">
+                  {reworkedTasks.map((task) => {
+                    const isSelected = selectedTaskId === task.id;
+                    return (
+                      <button
+                        key={task.id}
+                        type="button"
+                        tabIndex={reworkedOpen ? 0 : -1}
+                        onClick={() => onSelectTask(task.id)}
+                        className={cn(
+                          'flex w-full flex-col gap-1 rounded-[5px] border border-rule bg-canvas/75 px-3 py-2 text-left text-[12px] transition-colors hover:border-rule-strong hover:bg-elevated/60',
+                          isSelected && 'ring-1 ring-rule-strong ring-offset-1 ring-offset-canvas',
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-2 min-w-0">
+                            <RotateCcw aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                            <span className="truncate font-medium text-ink-secondary">
+                              {`${task.label}${t('workbench.reworkedParen')}`}
+                            </span>
+                          </span>
+                          <span className="shrink-0 text-[11px] font-medium text-ink-muted">
+                            {t('status.reworked')}
+                          </span>
+                        </div>
+                        {task.detail && (
+                          <span className="truncate pl-5 font-mono text-[11px] text-ink-muted">
+                            {task.detail}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
           </div>
         )}
 

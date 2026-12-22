@@ -31,6 +31,10 @@ export interface WorkbenchTask {
   paths: string[];
   artifacts: GraphArtifactRef[];
   updatedAt: number | null;
+  reworked?: boolean;
+  reworkedByTaskId?: string | null;
+  seriesKey?: string | null;
+  rawState?: string | null;
 }
 
 const PREPARATION_STAGES = new Set([
@@ -151,6 +155,112 @@ export function isFaultState(state: NormalizedTaskState): boolean {
   return state === 'failed' || state === 'blocked';
 }
 
+const EPOCH_ATTEMPT_RE = /^([A-Za-z0-9_]+)\.e(\d+)_([ar])(\d+)$/;
+const HASH_ATTEMPT_RE = /^(.+)#(\d+)$/;
+
+function parseTaskSeries(id: string): { seriesKey: string; order: [number, number] } | null {
+  const ea = id.match(EPOCH_ATTEMPT_RE);
+  if (ea) {
+    return { seriesKey: ea[1], order: [Number(ea[2]), Number(ea[4])] };
+  }
+  const h = id.match(HASH_ATTEMPT_RE);
+  if (h) {
+    return { seriesKey: h[1], order: [0, Number(h[2])] };
+  }
+  return null;
+}
+
+export function markReworkedTasks(tasks: WorkbenchTask[]): WorkbenchTask[] {
+  const cloned = tasks.map((tk) => ({
+    ...tk,
+    reworked: false,
+    reworkedByTaskId: null as string | null,
+    seriesKey: null as string | null,
+  }));
+  const parsedById = new Map<string, { seriesKey: string; order: [number, number] }>();
+  const seriesKeys = new Set<string>();
+  for (const tk of cloned) {
+    const parsed = parseTaskSeries(tk.id);
+    if (parsed) {
+      parsedById.set(tk.id, parsed);
+      seriesKeys.add(parsed.seriesKey);
+    }
+  }
+
+  const groups = new Map<string, Array<{ task: WorkbenchTask; order: [number, number] }>>();
+  for (const tk of cloned) {
+    let parsed = parsedById.get(tk.id);
+    if (!parsed && seriesKeys.has(tk.id)) {
+      parsed = { seriesKey: tk.id, order: [-1, 0] };
+    }
+    if (!parsed) continue;
+    const list = groups.get(parsed.seriesKey) ?? [];
+    list.push({ task: tk, order: parsed.order });
+    groups.set(parsed.seriesKey, list);
+  }
+
+  for (const [seriesKey, group] of groups.entries()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => a.order[0] - b.order[0] || a.order[1] - b.order[1]);
+    const latest = group[group.length - 1].task;
+    for (let i = 0; i < group.length - 1; i += 1) {
+      const entry = group[i].task;
+      if (
+        entry.state === 'failed' ||
+        entry.state === 'cancelled' ||
+        entry.state === 'blocked' ||
+        entry.rawState === 'superseded'
+      ) {
+        entry.reworked = true;
+        entry.reworkedByTaskId = latest.id;
+        entry.seriesKey = seriesKey;
+      }
+    }
+  }
+
+  const probeLockTask = cloned.find(
+    (tk) =>
+      tk.stageId === 'probe_lock' &&
+      (tk.state === 'completed' || tk.state === 'running' || tk.state === 'queued'),
+  );
+  const hasActiveProbeAdapter = cloned.some(
+    (tk) =>
+      tk.stageId === 'probe_adapter' &&
+      (tk.state === 'running' || tk.state === 'queued' || tk.state === 'completed'),
+  );
+  const activeProbePrepareTask = cloned.find(
+    (tk) => tk.stageId === 'probe_prepare' && (tk.state === 'running' || tk.state === 'queued'),
+  );
+  const completedEnvTask = cloned.find(
+    (tk) => tk.stageId === 'environment' && tk.state === 'completed',
+  );
+
+  for (const tk of cloned) {
+    if (tk.stageId === 'probe_adapter' && (tk.state === 'failed' || tk.state === 'cancelled')) {
+      if (probeLockTask) {
+        tk.reworked = true;
+        tk.reworkedByTaskId = probeLockTask.id;
+      } else if (!hasActiveProbeAdapter && activeProbePrepareTask) {
+        tk.reworked = true;
+        tk.reworkedByTaskId = activeProbePrepareTask.id;
+      }
+    }
+    if (
+      tk.stageId === 'environment_repair' &&
+      (tk.state === 'failed' || tk.state === 'cancelled') &&
+      completedEnvTask
+    ) {
+      tk.reworked = true;
+      tk.reworkedByTaskId = completedEnvTask.id;
+    }
+    if (tk.rawState === 'superseded') {
+      tk.reworked = true;
+    }
+  }
+
+  return cloned;
+}
+
 export function extractWorkbenchTasks(run: RunDetail | null | undefined): WorkbenchTask[] {
   if (!run) return [];
   const byId = new Map<string, WorkbenchTask>();
@@ -188,6 +298,7 @@ export function extractWorkbenchTasks(run: RunDetail | null | undefined): Workbe
       paths: node.paths ?? [],
       artifacts: node.artifacts ?? [],
       updatedAt: node.updated_at ?? null,
+      rawState: raw ?? null,
     });
   }
 
@@ -212,10 +323,11 @@ export function extractWorkbenchTasks(run: RunDetail | null | undefined): Workbe
       paths: [],
       artifacts: [],
       updatedAt: null,
+      rawState: raw ?? null,
     });
   }
 
-  return Array.from(byId.values());
+  return markReworkedTasks(Array.from(byId.values()));
 }
 
 export function computePhaseStates(
@@ -232,11 +344,13 @@ export function computePhaseStates(
   for (const phase of RAIL_PHASES) {
     const members = tasks.filter((t) => t.phase === phase);
     if (!members.length) continue;
-    if (members.some((t) => t.state === 'failed')) result[phase] = 'failed';
-    else if (members.some((t) => t.state === 'blocked')) result[phase] = 'blocked';
-    else if (members.some((t) => t.state === 'running')) result[phase] = 'running';
-    else if (members.some((t) => t.state === 'queued')) result[phase] = 'queued';
-    else if (members.every((t) => t.state === 'completed')) result[phase] = 'completed';
+    const activeMembers = members.filter((t) => !t.reworked);
+    const effective = activeMembers.length > 0 ? activeMembers : members;
+    if (effective.some((t) => t.state === 'failed')) result[phase] = 'failed';
+    else if (effective.some((t) => t.state === 'blocked')) result[phase] = 'blocked';
+    else if (effective.some((t) => t.state === 'running')) result[phase] = 'running';
+    else if (effective.some((t) => t.state === 'queued')) result[phase] = 'queued';
+    else if (effective.every((t) => t.state === 'completed')) result[phase] = 'completed';
   }
   const runStatus = run?.status || run?.state;
   if (runStatus === 'succeeded' || run?.delivery?.all_hard_gates_passed) {

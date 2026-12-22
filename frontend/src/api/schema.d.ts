@@ -1385,6 +1385,39 @@ export interface components {
              */
             thread_id?: string;
         };
+        /** ChatThreadSummary */
+        ChatThreadSummary: {
+            /**
+             * Created At
+             * @default null
+             */
+            created_at?: number | null;
+            /**
+             * Message Count
+             * @default 0
+             */
+            message_count?: number;
+            /** Thread Id */
+            thread_id: string;
+            /** Title */
+            title: string;
+            /**
+             * Title Source
+             * @default fallback
+             * @enum {string}
+             */
+            title_source?: "llm" | "fallback";
+            /**
+             * Turn Count
+             * @default 0
+             */
+            turn_count?: number;
+            /**
+             * Updated At
+             * @default null
+             */
+            updated_at?: number | null;
+        };
         /** CreateRunRequest */
         CreateRunRequest: {
             /**
@@ -3074,6 +3107,8 @@ export interface components {
             /** @default null */
             bootstrap?: components["schemas"]["BootstrapProgress"] | null;
             budget?: components["schemas"]["RunBudget"];
+            /** Chat Threads */
+            chat_threads?: components["schemas"]["ChatThreadSummary"][];
             /**
              * Created At
              * @default null
@@ -3266,6 +3301,8 @@ export interface components {
              * @default null
              */
             branch?: string | null;
+            /** Chat Threads */
+            chat_threads?: components["schemas"]["ChatThreadSummary"][];
             /**
              * Created At
              * @default null

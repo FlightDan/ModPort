@@ -232,6 +232,23 @@ def prepare_mdk_probe_workspace(
     return dest, _extract_mdk_mod_id(dest)
 
 
+def _is_host_sandbox_or_cache_failure(log_text: str) -> bool:
+    if not log_text:
+        return False
+    if any(
+        marker in log_text
+        for marker in (
+            "native sandbox unavailable:",
+            "AppContainer temporary directory missing:",
+            "Could not create cache directory:",
+        )
+    ):
+        return True
+    return "gradle-launch.py" in log_text and any(
+        err in log_text for err in ("PermissionError:", "[WinError 5]", "OSError:")
+    )
+
+
 def _run_mdk_compile_tasks(
     root: Path,
     mdk_ws: Path,
@@ -287,7 +304,11 @@ def _run_mdk_compile_tasks(
     return {
         "status": "passed" if completed.returncode == 0 else "failed",
         "exit_code": int(completed.returncode),
-        "error_code": None if completed.returncode == 0 else "compile_failed",
+        "error_code": (
+            None
+            if completed.returncode == 0
+            else ("build_sandbox_unavailable" if _is_host_sandbox_or_cache_failure(log_text) else "compile_failed")
+        ),
         "log_tail": log_text[-_LOG_TAIL_CHARS:],
         "log_path": str(log_path),
     }
@@ -489,6 +510,9 @@ def validate_probe_candidate(
             err_code = str(summary.get("error_code") or "")
             if err_code in HOST_BLOCKER_PROBE_PHASES and summary.get("process_executed") is False:
                 return err_code
+            if summary.get("status") != "passed" and not summary.get("loaded_mods"):
+                if _is_host_sandbox_or_cache_failure(_read_log_tail(root, summary)):
+                    return "build_sandbox_unavailable"
             return None
 
         # 2. Baseline server probe

@@ -34,6 +34,8 @@ import {
   type PendingChatImage,
 } from '../components/Supervisor/SupervisorView';
 import { StatusMark, toneFor } from '../components/Workbench/StatusMark';
+import { DagTopologyPane } from '../components/Workbench/DagTopologyPane';
+import { TaskListPane } from '../components/Workbench/TaskListPane';
 import { WorkbenchView } from '../components/Workbench/WorkbenchView';
 import '../i18n';
 import enLocale from '../i18n/locales/en.json';
@@ -58,7 +60,7 @@ import {
   safeContributionUrl,
 } from '../lib/format';
 import { loadSelfCheckState, toggleSelfCheckItem } from '../lib/selfCheck';
-import type { WorkbenchTask } from '../lib/stageMap';
+import { computePhaseStates, markReworkedTasks, type WorkbenchTask } from '../lib/stageMap';
 
 function flattenKeys(obj: Record<string, unknown>, prefix = ''): Record<string, string> {
   const out: Record<string, string> = {};
@@ -420,7 +422,15 @@ describe('DAG layout and local self-check persistence', () => {
     const layout = buildDagLayout(tasks, 'task-mixin');
     expect(layout.nodes).toHaveLength(3);
     expect(layout.edges).toHaveLength(2);
-    expect(layout.focusNodeId).toBe('task-mixin');
+    expect(layout.focusNodeId).toBe('task-tracks');
+    expect(layout.activeNodeIds).toEqual(['task-tracks']);
+
+    const faultOnlyTasks = tasks.map((t) =>
+      t.id === 'task-tracks' ? { ...t, state: 'completed' as const } : t,
+    );
+    const faultOnlyLayout = buildDagLayout(faultOnlyTasks, null);
+    expect(faultOnlyLayout.focusNodeId).toBe('task-mixin');
+    expect(faultOnlyLayout.activeNodeIds).toEqual(['task-mixin']);
 
     const envNode = layout.nodes.find((n) => n.id === 'env_prepare')!;
     const mixinNode = layout.nodes.find((n) => n.id === 'task-mixin')!;
@@ -432,6 +442,128 @@ describe('DAG layout and local self-check persistence', () => {
     expect(faultEdge.style?.stroke).toBe('#c95c57');
     expect(runEdge.style?.stroke).toBe('#4ba391');
     expect(runEdge.animated).toBe(true);
+  });
+
+  it('auto-folds reworked probe_adapter attempts in stage status, DAG layout, DagTopologyPane, and TaskListPane', () => {
+    const mkAttempt = (
+      attempt: number,
+      state: WorkbenchTask['state'],
+    ): WorkbenchTask => ({
+      id: `probe_adapter.e0_a${attempt}`,
+      stageId: 'probe_adapter',
+      phase: 'preparation',
+      label: `probe_adapter.e0_a${attempt}`,
+      objective: null,
+      state,
+      detail: state === 'failed' ? 'missing_probe_artifact' : 'probe_adapter',
+      errorCode: null,
+      attempts: 1,
+      activeAgents: state === 'running' ? 1 : 0,
+      dependencies: ['probe_prepare'],
+      paths: [],
+      artifacts: [],
+      updatedAt: attempt,
+    });
+
+    const tasks: WorkbenchTask[] = [
+      {
+        id: 'probe_prepare',
+        stageId: 'probe_prepare',
+        phase: 'preparation',
+        label: 'probe_prepare',
+        objective: null,
+        state: 'completed',
+        detail: 'probe_prepare',
+        errorCode: null,
+        attempts: 1,
+        activeAgents: 0,
+        dependencies: [],
+        paths: [],
+        artifacts: [],
+        updatedAt: 0,
+      },
+      mkAttempt(1, 'failed'),
+      mkAttempt(2, 'failed'),
+      mkAttempt(3, 'failed'),
+      mkAttempt(4, 'failed'),
+      mkAttempt(5, 'failed'),
+      mkAttempt(6, 'running'),
+    ];
+
+    const annotated = markReworkedTasks(tasks);
+    expect(annotated.filter((t) => t.reworked).map((t) => t.id)).toEqual([
+      'probe_adapter.e0_a1',
+      'probe_adapter.e0_a2',
+      'probe_adapter.e0_a3',
+      'probe_adapter.e0_a4',
+      'probe_adapter.e0_a5',
+    ]);
+    expect(annotated.find((t) => t.id === 'probe_adapter.e0_a6')?.reworked).toBe(false);
+
+    const run: RunDetail = { id: 'run-probe', status: 'running', state: 'running' };
+    expect(computePhaseStates(run, annotated).preparation).toBe('running');
+
+    const folded = buildDagLayout(tasks, null);
+    expect(folded.reworkedCount).toBe(5);
+    expect(folded.nodes.map((n) => n.id).sort()).toEqual(['probe_adapter.e0_a6', 'probe_prepare']);
+    expect(folded.focusNodeId).toBe('probe_adapter.e0_a6');
+    expect(folded.activeNodeIds).toEqual(['probe_adapter.e0_a6']);
+    const e0a6Node = folded.nodes.find((n) => n.id === 'probe_adapter.e0_a6')!;
+    expect(e0a6Node.data.reworkedHistory).toHaveLength(5);
+
+    const expanded = buildDagLayout(tasks, null, undefined, { showReworked: true });
+    expect(expanded.nodes).toHaveLength(7);
+    expect(expanded.focusNodeId).toBe('probe_adapter.e0_a6');
+
+    const prevRO = globalThis.ResizeObserver;
+    class ResizeObserverStub {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = ResizeObserverStub as unknown as typeof ResizeObserver;
+    try {
+      const onSelectTask = vi.fn();
+      const { unmount: unmountDag } = render(
+        <DagTopologyPane tasks={tasks} selectedTaskId={null} onSelectTask={onSelectTask} />,
+      );
+      expect(screen.getByText('已折叠 5 次历史尝试（已返工 · 流程正常）')).toBeInTheDocument();
+      expect(screen.queryByText(/probe_adapter\.e0_a1（已返工）/)).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '定位活跃' }));
+      expect(onSelectTask).toHaveBeenCalledWith('probe_adapter.e0_a6');
+
+      const toggleBtn = screen.getByTestId('dag-toggle-reworked');
+      fireEvent.click(toggleBtn);
+      expect(screen.getByText('probe_adapter.e0_a1（已返工）')).toBeInTheDocument();
+      fireEvent.click(toggleBtn);
+      expect(screen.queryByText('probe_adapter.e0_a1（已返工）')).not.toBeInTheDocument();
+      unmountDag();
+
+      const onSelectList = vi.fn();
+      render(
+        <TaskListPane
+          run={run}
+          billing={null}
+          activePhase="preparation"
+          tasks={tasks}
+          selectedTaskId={null}
+          onSelectTask={onSelectList}
+        />,
+      );
+      expect(screen.queryByText('5 失败')).not.toBeInTheDocument();
+      expect(screen.getByText('5 已返工')).toBeInTheDocument();
+      expect(screen.getByText('已自动开启新尝试继续推进，流程正常没坏，无需人工处理')).toBeInTheDocument();
+      const group = screen.getByTestId('tasklist-reworked-group');
+      const groupToggle = within(group).getByRole('button', { name: /历史尝试（已返工 · 5 项）/ });
+      expect(groupToggle).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(groupToggle);
+      expect(groupToggle).toHaveAttribute('aria-expanded', 'true');
+      expect(within(group).getByText('probe_adapter.e0_a1（已返工）')).toBeInTheDocument();
+    } finally {
+      globalThis.ResizeObserver = prevRO;
+      cleanup();
+    }
   });
 
   it('stores local self-check toggles isolated per runId', () => {
@@ -3073,7 +3205,7 @@ describe('DeliveryView unified warning box and post-delivery Supervisor multi-th
     expect(startIssueReworkSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps Supervisor composer enabled on succeeded runs, supports creating and switching threads, and locks cancelled runs', async () => {
+  it('keeps Supervisor composer enabled on succeeded and cancelled runs, supports creating threads, and locks abandoned runs', async () => {
     const sendSpy = vi.fn().mockResolvedValue(true);
     const succeededRun: RunDetail = {
       id: 'run-succeeded-chat',
@@ -3151,7 +3283,7 @@ describe('DeliveryView unified warning box and post-delivery Supervisor multi-th
     const rail = screen.getByRole('complementary', { name: '项目上下文' });
     expect(within(rail).getByText('对话记录')).toBeInTheDocument();
     expect(within(rail).getByText('新对话')).toBeInTheDocument();
-    expect(within(rail).getByText('构建阶段为什么跳过了一个 mixin？')).toBeInTheDocument();
+    expect(within(rail).getByText('构建阶段为什么跳过了一个 mixin')).toBeInTheDocument();
 
     // Sending from the new thread forwards the new thread_id
     const newTextarea = screen.getByPlaceholderText(/向 Supervisor 提问/);
@@ -3165,12 +3297,28 @@ describe('DeliveryView unified warning box and post-delivery Supervisor multi-th
     fireEvent.click(within(rail).getByRole('button', { name: /构建阶段为什么跳过了一个 mixin/ }));
     expect(screen.getByText('该 Mixin 已由事件监听器替代。')).toBeInTheDocument();
 
-    // Cancelled runs remain locked from new chat messages
+    // Cancelled runs keep Supervisor chat enabled with paused context guidance
     rerender(
       <MultiThreadHarness
         run={{
           ...succeededRun,
           status: 'cancelled',
+          messages: [],
+        }}
+      />,
+    );
+    expect(screen.getByTestId('supervisor-context-strip')).toHaveTextContent(
+      zhLocale.supervisor.pausedContextBanner,
+    );
+    expect(screen.getByPlaceholderText(/向 Supervisor 提问/)).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: '新建对话' })).toBeEnabled();
+
+    // Abandoned runs remain locked from new chat messages
+    rerender(
+      <MultiThreadHarness
+        run={{
+          ...succeededRun,
+          status: 'abandoned',
           messages: [],
         }}
       />,
@@ -4110,5 +4258,144 @@ describe('App automatic navigation after creating a project', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'new-mod' })).toBeInTheDocument();
     });
+  });
+
+  it('creates multiple Supervisor threads via sidebar watermark + button on cancelled runs and shows summarized titles', async () => {
+    const runId = 'desktop-cccc2222222222222222222222222222';
+    vi.spyOn(getBridge(), 'getLanguage').mockResolvedValue('zh-CN');
+    vi.spyOn(getBridge(), 'getUpdateStatus').mockResolvedValue({
+      status: 'idle',
+      currentVersion: '2.0.0',
+      latestVersion: null,
+      releaseUrl: null,
+      checkedAt: null,
+      errorCode: null,
+    });
+    vi.spyOn(getBridge(), 'subscribeRunEvents').mockReturnValue(() => {});
+
+    const threadSummaries = [
+      {
+        thread_id: 'default',
+        title: '配方注册冲突排查',
+        title_source: 'llm' as const,
+        turn_count: 1,
+        message_count: 2,
+        created_at: 1700000100,
+        updated_at: 1700000110,
+      },
+      {
+        thread_id: 't-fallback-1',
+        title: 'Mixin 注入签名不匹配',
+        title_source: 'fallback' as const,
+        turn_count: 1,
+        message_count: 2,
+        created_at: 1700000050,
+        updated_at: 1700000060,
+      },
+    ];
+
+    vi.spyOn(api, 'bootstrap').mockResolvedValue({
+      mode: 'desktop',
+      auth_state: 'authenticated',
+      capabilities: fullCaps,
+      app_version: '2.0.0',
+      workflow_version: 1,
+      environment: { ready: true, checks: [] },
+      model_config: {
+        default: { model: 'openai/gpt-5.4', reasoning_effort: 'high' },
+        roles: {},
+        stages: {},
+      },
+      recent_runs: [
+        {
+          id: runId,
+          project_name: 'inmis',
+          status: 'cancelled',
+          target_minecraft: '26.1',
+          message_count: 2,
+          chat_threads: threadSummaries,
+        },
+      ],
+    });
+    vi.spyOn(api, 'getRun').mockResolvedValue({
+      id: runId,
+      project_name: 'inmis',
+      status: 'cancelled',
+      elapsed_seconds: 12,
+      stages: {},
+      graph: [],
+      live_events: [],
+      chat_threads: threadSummaries,
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          state: 'completed',
+          created: 1700000100,
+          thread_id: 'default',
+          content: '[Node: coder]\n请问配方注册为什么崩溃？',
+        },
+        {
+          id: 'm1.reply',
+          role: 'supervisor',
+          state: 'completed',
+          created: 1700000110,
+          thread_id: 'default',
+          content: 'RecipeSerializer 注册键重复。',
+        },
+        {
+          id: 'm2',
+          role: 'user',
+          state: 'completed',
+          created: 1700000050,
+          thread_id: 't-fallback-1',
+          content: 'Mixin 注入签名不匹配怎么修？',
+        },
+        {
+          id: 'm2.reply',
+          role: 'supervisor',
+          state: 'completed',
+          created: 1700000060,
+          thread_id: 't-fallback-1',
+          content: '更新 target 描述符即可。',
+        },
+      ],
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const sidebar = await screen.findByRole('complementary', { name: zhLocale.app.navAria });
+    // Sidebar renders summarized conversation titles instead of a single generic "Supervisor 对话" row
+    expect(await within(sidebar).findByRole('button', { name: /配方注册冲突排查/ })).toBeInTheDocument();
+    expect(within(sidebar).getByRole('button', { name: /Mixin 注入签名不匹配/ })).toBeInTheDocument();
+    expect(within(sidebar).queryByRole('button', { name: 'Supervisor 对话' })).toBeNull();
+
+    // Clicking the watermark + button twice creates two distinct blank conversation threads
+    const newChatBtn = within(sidebar).getByTestId(`sidebar-new-chat-${runId}`);
+    fireEvent.click(newChatBtn);
+    await waitFor(() => {
+      expect(within(sidebar).getAllByRole('button', { name: /新对话/ })).toHaveLength(1);
+    });
+    expect(screen.getByPlaceholderText(/向 Supervisor 提问/)).not.toBeDisabled();
+    expect(screen.getByTestId('supervisor-context-strip')).toHaveTextContent(
+      zhLocale.supervisor.pausedContextBanner,
+    );
+
+    fireEvent.click(newChatBtn);
+    await waitFor(() => {
+      expect(within(sidebar).getAllByRole('button', { name: /新对话/ })).toHaveLength(2);
+    });
+
+    // Clicking a summarized thread row switches directly to that thread
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Mixin 注入签名不匹配/ }));
+    expect(await screen.findByText('更新 target 描述符即可。')).toBeInTheDocument();
+    expect(screen.getByTestId('supervisor-active-thread-title')).toHaveTextContent(
+      'Mixin 注入签名不匹配',
+    );
   });
 });

@@ -25,7 +25,14 @@ import type {
   ModelConfig,
   RunDetail,
 } from '../../api/types';
-import { formatClock, formatDuration, formatTokens, generateUuidHex } from '../../lib/format';
+import {
+  DEFAULT_SUPERVISOR_THREAD_ID,
+  createSupervisorThreadId,
+  normalizeSupervisorThreadId,
+  parseUserMessageCitation,
+  resolveSupervisorThreads,
+} from '../../lib/chatThreads';
+import { formatClock, formatDuration, formatTokens } from '../../lib/format';
 import {
   RAIL_PHASES,
   computePhaseStates,
@@ -36,16 +43,11 @@ import {
 } from '../../lib/stageMap';
 import { Button, StatusPill, cn } from '../ui/Primitives';
 
-export const DEFAULT_SUPERVISOR_THREAD_ID = 'default';
-
-export function normalizeSupervisorThreadId(raw: string | null | undefined): string {
-  const trimmed = (raw || '').trim();
-  return trimmed || DEFAULT_SUPERVISOR_THREAD_ID;
-}
-
-export function createSupervisorThreadId(): string {
-  return `t-${generateUuidHex().slice(0, 12)}`;
-}
+export {
+  DEFAULT_SUPERVISOR_THREAD_ID,
+  createSupervisorThreadId,
+  normalizeSupervisorThreadId,
+};
 
 const KNOWN_ALLOWLISTED_ARTIFACTS = new Set([
   'manifest-alignment-report.json',
@@ -260,14 +262,6 @@ function extractReferencedArtifact(text: string): string | null {
   return match ? match[1] : null;
 }
 
-function parseUserMessageCitation(content: string): { citedNode: string | null; body: string } {
-  const match = content.match(/^\[Node:\s*([^\]]+)\]\n([\s\S]*)$/);
-  if (!match) {
-    return { citedNode: null, body: content };
-  }
-  return { citedNode: match[1].trim(), body: match[2] };
-}
-
 function taskPriorityRank(state: NormalizedTaskState): number {
   if (state === 'failed' || state === 'blocked') return 0;
   if (state === 'running') return 1;
@@ -466,66 +460,20 @@ export function SupervisorView({
   const allMessages = useMemo(() => run?.messages ?? [], [run?.messages]);
   const draftThreadIds = controlledDraftThreads ?? localDraftThreadIds;
 
-  const threads = useMemo(() => {
-    const byId = new Map<string, ChatMessage[]>();
-    for (const msg of allMessages) {
-      const tid = normalizeSupervisorThreadId(msg.thread_id);
-      const list = byId.get(tid);
-      if (list) list.push(msg);
-      else byId.set(tid, [msg]);
-    }
-    const orderRank = new Map<string, number>();
-    draftThreadIds.forEach((tid, idx) => {
-      const norm = normalizeSupervisorThreadId(tid);
-      if (!byId.has(norm)) {
-        byId.set(norm, []);
-      }
-      orderRank.set(norm, idx + 1);
-    });
-    if (byId.size === 0) {
-      byId.set(DEFAULT_SUPERVISOR_THREAD_ID, []);
-    }
-
-    const list = Array.from(byId.entries()).map(([id, msgs]) => {
-      const firstUser = msgs.find((m) => m.role === 'user') ?? null;
-      const parsedFirst = firstUser ? parseUserMessageCitation(firstUser.content) : null;
-      const rawSnippet = parsedFirst?.body.replace(/\s+/g, ' ').trim() || '';
-      const firstAtt = firstUser?.attachments?.[0]?.name || '';
-      const title =
-        rawSnippet
-          ? rawSnippet.length > 36
-            ? `${rawSnippet.slice(0, 36)}…`
-            : rawSnippet
-          : firstAtt
-            ? firstAtt
-            : msgs.length === 0
-              ? t('supervisor.newConversationTitle')
-              : t('supervisor.imageOnlyConversation');
-      const turnCount = msgs.filter((m) => m.role === 'user').length;
-      const latestCreated = msgs.reduce(
-        (acc, m) => (typeof m.created === 'number' && m.created > acc ? m.created : acc),
-        0,
-      );
-      const isBlankDraft = msgs.length === 0 && orderRank.has(id);
-      return {
-        id,
-        messages: msgs,
-        title,
-        turnCount,
-        latestCreated,
-        draftRank: orderRank.get(id) ?? 0,
-        isBlankDraft,
-      };
-    });
-
-    list.sort((a, b) => {
-      if (a.isBlankDraft !== b.isBlankDraft) return a.isBlankDraft ? -1 : 1;
-      if (a.isBlankDraft && b.isBlankDraft) return b.draftRank - a.draftRank;
-      if (b.latestCreated !== a.latestCreated) return b.latestCreated - a.latestCreated;
-      return a.id.localeCompare(b.id);
-    });
-    return list;
-  }, [allMessages, draftThreadIds, t]);
+  const threads = useMemo(
+    () =>
+      resolveSupervisorThreads({
+        messages: allMessages,
+        threadSummaries: run?.chat_threads,
+        draftThreadIds,
+        includeDefaultWhenEmpty: true,
+        labels: {
+          newTitle: t('supervisor.newConversationTitle'),
+          imageOnly: t('supervisor.imageOnlyConversation'),
+        },
+      }),
+    [allMessages, draftThreadIds, run?.chat_threads, t],
+  );
 
   const rawSelectedThread =
     controlledThreadId !== undefined ? controlledThreadId : localActiveThreadId;
@@ -570,7 +518,7 @@ export function SupervisorView({
   }
 
   const runStatus = run.status || run.state || 'unknown';
-  const chatClosed = runStatus === 'cancelled' || runStatus === 'abandoned';
+  const chatClosed = runStatus === 'abandoned';
   const busy = Boolean(run.supervisor?.busy);
   const canChat = Boolean(capabilities.chat_supervisor) && !chatClosed && !busy && !sending;
   const threadHasPending = messages.some((m) => m.state === 'queued' || m.state === 'running');
@@ -613,14 +561,9 @@ export function SupervisorView({
       setMobileRailOpen(false);
       return;
     }
-    const existingBlank = threads.find((th) => th.messages.length === 0);
-    if (existingBlank) {
-      setLocalActiveThreadId(existingBlank.id);
-    } else {
-      const nextId = createSupervisorThreadId();
-      setLocalDraftThreadIds((prev) => [...prev, nextId]);
-      setLocalActiveThreadId(nextId);
-    }
+    const nextId = createSupervisorThreadId();
+    setLocalDraftThreadIds((prev) => [...prev, nextId]);
+    setLocalActiveThreadId(nextId);
     setLocalFocusNonce((n) => n + 1);
     setMobileRailOpen(false);
   }
@@ -1295,6 +1238,15 @@ export function SupervisorView({
           <h1 className="text-[15.5px] font-semibold tracking-[-0.015em] text-ink-primary">
             {t('supervisor.title')}
           </h1>
+          {activeThread && !activeThread.isBlankDraft && activeThread.messages.length > 0 && (
+            <span
+              data-testid="supervisor-active-thread-title"
+              title={activeThread.title}
+              className="rounded-[4px] border border-patina-rule/60 bg-patina-tint/60 px-2 py-0.5 text-[11.5px] font-medium text-patina truncate max-w-[240px]"
+            >
+              {activeThread.title}
+            </span>
+          )}
           <span
             title={versionRoute ? `${projectLabel} · ${versionRoute}` : projectLabel}
             className="rounded-[4px] border border-rule bg-bench px-2 py-0.5 font-mono text-[11px] text-ink-secondary truncate max-w-[260px]"
@@ -1375,7 +1327,9 @@ export function SupervisorView({
         >
           {runStatus === 'succeeded'
             ? t('supervisor.postDeliveryContextBanner')
-            : t('supervisor.contextBanner')}
+            : runStatus === 'cancelled'
+              ? t('supervisor.pausedContextBanner')
+              : t('supervisor.contextBanner')}
         </div>
       )}
 

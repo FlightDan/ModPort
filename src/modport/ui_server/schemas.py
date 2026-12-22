@@ -215,6 +215,16 @@ class BootstrapDefaults(BaseModel):
     validation_scope: Literal["full", "compile_package"] = "full"
 
 
+class ChatThreadSummary(BaseModel):
+    thread_id: str
+    title: str
+    title_source: Literal["llm", "fallback"] = "fallback"
+    message_count: int = 0
+    turn_count: int = 0
+    created_at: float | None = None
+    updated_at: float | None = None
+
+
 class RunSummary(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -232,6 +242,7 @@ class RunSummary(BaseModel):
     updated_at: float | None = None
     message_count: int = 0
     last_message_at: float | None = None
+    chat_threads: list[ChatThreadSummary] = Field(default_factory=list)
 
 
 class RunListResponse(BaseModel):
@@ -571,6 +582,7 @@ class RunDetail(BaseModel):
     driver_health: DriverHealthSummary | None = None
     unblock_action: UnblockAction | None = None
     messages: list[ChatMessage] = Field(default_factory=list)
+    chat_threads: list[ChatThreadSummary] = Field(default_factory=list)
     supervisor: SupervisorState = Field(default_factory=SupervisorState)
     workspace: WorkspaceSpec | None = None
     workspace_branch: str | None = None

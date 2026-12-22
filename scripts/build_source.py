@@ -19,6 +19,7 @@ PROJECT_FILES = (
     'pyproject.toml', 'setup.py', 'MANIFEST.in', 'README.md', 'README.en.md', 'LICENSE', 'NOTICE',
     'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md', 'CONTRIBUTING.md', 'SECURITY.md',
     'scripts/build_source.py', 'scripts/build_desktop.py', 'scripts/export_openapi.py',
+    'scripts/build_windows_volume_agent.py',
     'scripts/lint_repo_invariants.py', 'scripts/run_robustness.py',
     'docs/README.md', 'docs/WORKFLOW.md', 'docs/EVIDENCE_PROTOCOL.md',
     'docs/DESKTOP.md', 'docs/BUILDING.md', 'docs/WIKI_KNOWLEDGE.md',
@@ -66,7 +67,8 @@ def copy_source_tree(root: Path, relative: str, destination: Path):
             source = parent / name
             if name == '.env' or name.startswith('.env.') or source.suffix in {'.pem', '.key'}:
                 continue
-            if source.suffix in SOURCE_SUFFIXES or name in {'LICENSE', 'NOTICE'}:
+            if (source.suffix in SOURCE_SUFFIXES or name in {'LICENSE', 'NOTICE'}
+                    or source == root / 'src/modport/windows_java/volume-agent.jar'):
                 copy_file(source, destination / source.relative_to(base), root=root)
 
 

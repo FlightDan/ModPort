@@ -226,8 +226,9 @@ class _AppContainer:
             names = [] if network == "none" else ["S-1-15-3-1", "S-1-15-3-3"]
             for value in names:
                 self.capability_sids.append(api.sid(value))
-            self.capabilities = (SID_AND_ATTRIBUTES * len(names))(
-                *(SID_AND_ATTRIBUTES(sid, 4) for sid in self.capability_sids))
+            # Windows requires a null pointer for a zero-capability profile.
+            self.capabilities = ((SID_AND_ATTRIBUTES * len(names))(
+                *(SID_AND_ATTRIBUTES(sid, 4) for sid in self.capability_sids)) if names else None)
             result = api.user.CreateAppContainerProfile(self.name, self.name,
                 "ModPort isolated project command", self.capabilities, len(names),
                 ctypes.byref(self.package_sid))
@@ -327,8 +328,11 @@ def _grant_objects(spec: WindowsSandboxSpec) -> list[tuple[Path, bool]]:
     return sorted(objects.items(), key=lambda item: len(item[0].parts))
 
 
+_ACL_ACCESS = 0x20000 | 0x40000 | 0x80  # READ_CONTROL, WRITE_DAC, FILE_READ_ATTRIBUTES
+
+
 def _duplicate_grant_handle(api, path: Path, *, protect_root: bool):
-    with pinned_windows_path(path, access=0x20000 | 0x40000 | 0x80,
+    with pinned_windows_path(path, access=_ACL_ACCESS,
                              share_delete=not protect_root) as handle:
         duplicate = HANDLE()
         current = api.kernel.GetCurrentProcess()
@@ -349,6 +353,35 @@ def _appcontainer_paths(profile: Path, name: str) -> dict[str, str]:
             "MODPORT_SANDBOX_TEMP": temp}
 
 
+def _volume_metadata(kernel, paths: Sequence[Path]) -> str:
+    """Expose filesystem properties, never a volume label or serial number."""
+    query = kernel.GetVolumeInformationW
+    query.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, DWORD, ctypes.c_void_p,
+                      ctypes.POINTER(DWORD), ctypes.POINTER(DWORD), ctypes.c_wchar_p, DWORD]
+    query.restype = BOOL
+    limits = []
+    for drive in sorted({p.drive.upper() for p in paths}):
+        if not re.fullmatch(r"[A-Z]:", drive):
+            raise SandboxUnavailableError("Java sandbox requires local drive paths")
+        maximum, flags = DWORD(), DWORD()
+        filesystem = ctypes.create_unicode_buffer(261)
+        if not query(drive + "\\", None, 0, None, ctypes.byref(maximum), ctypes.byref(flags),
+                     filesystem, len(filesystem)):
+            raise win_error(f"GetVolumeInformationW({drive})")
+        if not 0 < maximum.value <= 65535:
+            raise SandboxUnavailableError(f"invalid filename component limit on {drive}")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", filesystem.value):
+            raise SandboxUnavailableError(f"invalid filesystem type on {drive}")
+        limits.append(f"{drive}{maximum.value}:{flags.value:08x}:{filesystem.value}")
+    return ",".join(limits)
+
+
+def _java_options(options: str, temp: Path, agent: Path, limits: str) -> str:
+    if "=" in str(agent):
+        raise SandboxUnavailableError("Java agent path cannot contain '='")
+    return f'{options} "-Djava.io.tmpdir={temp}" "-javaagent:{agent}={limits}"'.strip()
+
+
 def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                         max_output_bytes: int = 1024 * 1024,
                         on_chunk=None) -> ProcessCapture:
@@ -361,6 +394,7 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
     assert_no_reparse(spec.private_root)
     objects = _grant_objects(spec)
     container = _AppContainer(api, spec.network_policy)
+    agent = spec.private_root / f"volume-{uuid4().hex}.jar"
     granted = []
     cleanup_errors = []
     process = None
@@ -379,12 +413,26 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
         publish()
         with ExitStack() as paths:
             try:
+                if spec.java_home is not None:
+                    # Only this invocation's JAR is readable, never the private
+                    # command record or a volume root.
+                    atomic_write(agent, (Path(__file__).parent / "windows_java/volume-agent.jar").read_bytes())
+                    objects.append((agent, True))
                 with api.acl_mutex():
                     roots = {mount.source for mount in spec.mounts}
                     for path, readonly in objects:
+                        directory = path.is_dir()
+                        if not readonly and not directory and path not in roots:
+                            # Even a FILE_SHARE_DELETE metadata handle prevents
+                            # MoveFileEx from replacing a cache entry. Pin only
+                            # for the grant. Revisit mutable leaves by their
+                            # final names after the entire Job has exited.
+                            with pinned_windows_path(path, access=_ACL_ACCESS, share_delete=True) as handle:
+                                api.change_grant(handle, container.package_sid, MODIFY,
+                                                 remove=False, directory=False)
+                            continue
                         handle = _duplicate_grant_handle(api, path, protect_root=path in roots)
                         paths.callback(api.kernel.CloseHandle, handle)
-                        directory = path.is_dir()
                         # Register before mutation so a partial grant failure
                         # still attempts targeted SID revocation.
                         granted.append((handle, directory))
@@ -430,7 +478,9 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                 # Propagate the same directory to the Gradle daemon and worker JVMs.
                 if spec.java_home is not None:
                     options = environment.get("JAVA_TOOL_OPTIONS", "")
-                    environment["JAVA_TOOL_OPTIONS"] = f'{options} "-Djava.io.tmpdir={temp}"'.strip()
+                    volumes = _volume_metadata(api.kernel, [profile, *(m.source for m in spec.mounts)])
+                    environment["JAVA_TOOL_OPTIONS"] = _java_options(options, temp, agent, volumes)
+                    record["volume_metadata"] = volumes
                 argv = translate_sandbox_paths(spec.argv, spec.mounts)
                 if not Path(argv[0]).is_absolute():
                     raise ValueError("native sandbox executable must be absolute")
@@ -456,24 +506,29 @@ def run_windows_sandbox(spec: WindowsSandboxSpec, *, timeout: float,
                     record["process_cleanup_confirmed"] = True
                     with api.acl_mutex():
                         # Parents first: remove inheritable grants before
-                        # revoking explicit child ACEs. Existing handles remain
-                        # valid even if the build deleted/renamed a child.
+                        # revoking pinned directory and read-only child ACEs.
                         for handle, directory in granted:
                             try:
                                 api.change_grant(handle, container.package_sid, 0,
                                                  remove=True, directory=directory)
                             except Exception as exc:
                                 cleanup_errors.append(str(exc))
-                        # Cover newly created files and protected child DACLs.
-                        try:
-                            for mount in spec.mounts:
+                        # Cover replaced, renamed and new files, including
+                        # protected child DACLs, under every pinned mount.
+                        for mount in spec.mounts:
+                            try:
                                 for path in _walk_grant_tree(mount.source):
-                                    with pinned_windows_path(path, access=0x20000 | 0x40000 | 0x80,
+                                    with pinned_windows_path(path, access=_ACL_ACCESS,
                                                              share_delete=True) as handle:
                                         api.change_grant(handle, container.package_sid, 0,
                                                          remove=True, directory=path.is_dir())
-                        except Exception as exc:
-                            cleanup_errors.append(str(exc))
+                            except Exception as exc:
+                                cleanup_errors.append(str(exc))
+                        if spec.java_home is not None:
+                            try:
+                                agent.unlink(missing_ok=True)
+                            except OSError as exc:
+                                cleanup_errors.append(str(exc))
                     record["permissions_cleanup_confirmed"] = not cleanup_errors
                 else:
                     cleanup_errors.append("process cleanup unconfirmed; AppContainer grants retained")

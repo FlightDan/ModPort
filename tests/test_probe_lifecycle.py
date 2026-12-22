@@ -455,6 +455,98 @@ class ProbeLifecycleValidationTests(unittest.TestCase):
             bundle = json.loads((ws / ".modport/out/probe-candidate-bundle.json").read_text(encoding="utf-8"))
             self.assertEqual(set(_valid_26_probe_files()), set(bundle["files"]))
 
+    def test_validate_probe_candidate_classifies_sandbox_and_cache_failures_as_host_blocker(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, manifest = self._make_mdk_run(base / "r-cache")
+            files = _valid_26_probe_files()
+            srv_log = root / "logs" / "srv-perm.log"
+            srv_log.parent.mkdir(parents=True, exist_ok=True)
+            srv_log.write_text(
+                'File "gradle-launch.py", line 138, in command\n'
+                "PermissionError: [WinError 5] Access is denied: 'cache\\\\build\\\\outer'\n",
+                encoding="utf-8",
+            )
+            srv_fail = {
+                "status": "failed",
+                "error_code": "neoforge_server_probe_failed",
+                "process_executed": True,
+                "loaded_mods": [],
+                "log_path": str(srv_log),
+            }
+            with (
+                patch("modport.probe_lifecycle.compile_probe_against_mdk", return_value={"status": "passed", "exit_code": 0}),
+                patch("modport.probe_lifecycle.run_server_probe", return_value=srv_fail),
+            ):
+                res = validate_probe_candidate(root, files, manifest=manifest, execution_id="val-perm")
+            self.assertEqual("failed", res["status"])
+            self.assertEqual("build_sandbox_unavailable", res["phase"])
+
+            ctx = make_step_context(root, ticket_id="probe-prep-host", role="probe_prepare")
+            (ctx.workspace / ".modport/in").mkdir(parents=True, exist_ok=True)
+            (ctx.workspace / ".modport/in/locked-manifest.json").write_text(
+                json.dumps(manifest.to_dict()), encoding="utf-8"
+            )
+            with (
+                patch("modport.probe_lifecycle.read_cached_probe", return_value=None),
+                patch("modport.probe_lifecycle.validate_probe_candidate", return_value=res),
+            ):
+                prep_out = step_probe_prepare(
+                    ctx,
+                    env={"minecraft_version": "26.4", "neoforge_version": "26.4.0.19-beta", "target_loader": "neoforge"},
+                    source={"target_loader": "neoforge", "target_minecraft": "26.4"},
+                )
+            self.assertTrue(prep_out["host_blocker"])
+            self.assertEqual("build_sandbox_unavailable", prep_out["phase"])
+
+            comp_proc = subprocess.CompletedProcess(
+                ["gradle"], 1,
+                stdout="FAILURE: Could not create cache directory: C:\\Users\\u\\.modport\\cache\\gradle-build-cache\n",
+                stderr="",
+            )
+            with (
+                patch("modport.build_environment._locked_java_home", return_value=base / "jdk"),
+                patch("modport.build_environment._sandboxed_build_command", return_value=["gradle"]),
+                patch("modport.build_environment._exec", return_value=comp_proc),
+            ):
+                from modport.probe_lifecycle import _run_mdk_compile_tasks
+                comp_res = _run_mdk_compile_tasks(
+                    root, root / "toolchains/mdk",
+                    init_text="", init_name="cache-err.init.gradle",
+                    tasks=[":compileModportProbeJava"],
+                    log_path=root / "logs/comp-cache.log",
+                    execution_id="val-cache", manifest=manifest,
+                )
+            self.assertEqual("build_sandbox_unavailable", comp_res["error_code"])
+
+    def test_structured_role_adapter_preserves_reason_on_missing_probe_files(self) -> None:
+        from dispatcher_sdk.agents.ports import RuntimeRequest
+        from dispatcher_sdk.core.errors import AdapterError
+        from modport.agent_runtime import StructuredRoleAdapter
+
+        adapter = StructuredRoleAdapter()
+        with TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            (ws / ".modport/in").mkdir(parents=True, exist_ok=True)
+            (ws / ".modport/in/probe-contract.json").write_text(
+                json.dumps(probe_contract_document("neoforge", "26.4")), encoding="utf-8"
+            )
+            req = RuntimeRequest(
+                invocation_id="inv-reason",
+                agent="probe_adapter",
+                config={},
+                prompt="",
+                input={"prep": {"target_loader": "neoforge"}},
+                workspace=str(ws),
+                state_dir=tmp,
+                session_id="sess:probe_adapter",
+                deadline=None,
+            )
+            with self.assertRaises(AdapterError) as cm:
+                adapter._finalize_output(req, '{"status": "blocked", "reason": "Gradle could not create cache dir"}')
+            self.assertEqual("missing_probe_artifact", cm.exception.code)
+            self.assertIn("(reason: Gradle could not create cache dir)", str(cm.exception))
+
     def test_scan_log_resource_errors_fatal_only_ignores_mdk_model_warnings_but_catches_crashes(self) -> None:
         mdk_warn_log = (
             "[02:00:13] [resourceLoad/WARN] [minecraft/ModelManager]: "
@@ -894,6 +986,74 @@ class ProbeWorkflowIntegrationTests(unittest.TestCase):
             parked = done.snapshot.get("parked_report") or {}
             self.assertEqual("host_probe_environment_blocked", parked.get("blocker"))
             self.assertEqual("build_sandbox_unavailable", parked.get("phase"))
+
+    def test_subwf_probe_prepare_runs_only_current_reopen_epoch(self) -> None:
+        from dispatcher_sdk.workflows import workflow
+        from modport.sdk_workflows import step_environment, step_source, subwf_probe_prepare
+
+        src_out = {
+            "mod_id": "demo", "source_commit": "a" * 40, "source_minecraft": "1.20.1", "target_minecraft": "26.1",
+            "source_loader": "fabric", "target_loader": "neoforge", "workflow_mode": "migration",
+        }
+        env_out = {"minecraft_version": "26.1", "neoforge_version": "26.1.2.130", "java_version": 25, "gradle_version": "9.2.1"}
+        adapter_tickets: list[str] = []
+        env_calls = [0]
+
+        def handle_env(ctx: StepContext, **_kw):
+            env_calls[0] += 1
+            write_fixture_declared_artifacts(ctx)
+            if env_calls[0] == 1:
+                raise RuntimeError("environment_transient: initial setup interrupted")
+            return dict(env_out)
+
+        def handle_prep(ctx: StepContext, **_kw):
+            write_fixture_declared_artifacts(ctx)
+            return {
+                "status": "needs_adapt", "source": "host_template_failed", "needs_adapt": True,
+                "target_loader": "neoforge", "target_minecraft": "26.1", "loader_version": "26.1.2.130",
+                "phase": "compile", "errors": ["compile error"],
+            }
+
+        def handle_adapter(ctx: StepContext, **_kw):
+            adapter_tickets.append(str(ctx.ticket_id))
+            write_fixture_declared_artifacts(ctx)
+            return {"status": "submitted", "target_loader": "neoforge", "files_written": ["A.java"]}
+
+        def handle_validate(ctx: StepContext, **_kw):
+            write_fixture_declared_artifacts(ctx)
+            return {"status": "failed", "phase": "compile", "errors": ["still fails"]}
+
+        @workflow(name="probe_epoch_scope_wf")
+        async def probe_epoch_scope_wf(ctx, req: dict):
+            s = await step_source(req)
+            e = await step_environment(source=s)
+            return (await subwf_probe_prepare(env=e, source=s)).data
+
+        with TemporaryDirectory() as tmp:
+            eng = open_modport_workflow_engine(
+                Path(tmp) / "epoch-scope",
+                handlers=registry(
+                    overrides={
+                        "source": lambda ctx, *_a, **_k: (write_fixture_declared_artifacts(ctx), dict(src_out))[1],
+                        "environment": handle_env,
+                        "probe_prepare": handle_prep,
+                        "probe_adapter": handle_adapter,
+                        "probe_validate": handle_validate,
+                    }
+                ),
+                enable_dbos=False,
+            )
+            try:
+                r1 = eng.run(probe_epoch_scope_wf, {"run_id": "ep-1"}, run_id="ep-1", raise_on_park=False)
+                self.assertEqual("failed", r1.status)
+                eng.reopen_run("ep-1", reason="reopen env 1", reset_stage=None, release_waits=True, allow_cancelled=False)
+                r2 = eng.run(probe_epoch_scope_wf, {"run_id": "ep-1"}, run_id="ep-1", raise_on_park=False)
+                self.assertEqual("parked_action_required", r2.status)
+                self.assertEqual(MAX_PROBE_ADAPT_ATTEMPTS, len(adapter_tickets))
+                self.assertTrue(all("[e1_a" in tid for tid in adapter_tickets), adapter_tickets)
+                self.assertFalse(any("[e0_a" in tid for tid in adapter_tickets), adapter_tickets)
+            finally:
+                eng.close()
 
     def test_v1_pre_probe_frozen_definition_and_envelope_remain_fully_compatible(self) -> None:
         req = MigrationRequest(

@@ -140,7 +140,7 @@ def shared_support(root: Path | str, layout: Any) -> Path:
     atomic_publish_file(directory / "shared.init.gradle", _SHARED_INIT.encode("utf-8"))
     atomic_publish_file(directory / "gradle-launch.py", target_session_support_files()["gradle-launch.py"].encode("utf-8"))
     for path in (*layout.lease_paths, layout.project_build_root):
-        if path is not None:
+        if path is not None and not path.is_dir():
             _shared_directory(layout.storage_root, path)
     return directory
 
